@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
@@ -60,7 +61,7 @@ const sessionId = ProviderSessionId.make("session:delegated-request");
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerCore = Layer.mergeAll(
   layerDatabase,
-  ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+  ProjectionStore.layer.pipe(Layer.provide(Layer.mergeAll(layerDatabase, NodeCrypto.layerDigest))),
   EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
   ProviderReplayHarness.layerWithRegistry(
     { name: "delegated-request-timeout" },

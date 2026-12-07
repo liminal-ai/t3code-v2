@@ -494,8 +494,42 @@ const recordPendingRequest = (
     );
     const sink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
+    const requestId = RuntimeRequestId.make(`request:${threadId}:${request.kind}:${run.ordinal}`);
+    const messageQuestionCard =
+      request.kind === "user_input" && request.answeredBy === "message"
+        ? [
+            {
+              id: EventId.make(`event:${threadId}:${request.kind}:${run.ordinal}:card`),
+              type: "turn-item.updated" as const,
+              threadId,
+              nodeId: run.rootNodeId!,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make(`item:${threadId}:${request.kind}:${run.ordinal}`),
+                type: "user_input_request" as const,
+                threadId,
+                runId: run.id,
+                nodeId: run.rootNodeId!,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 100,
+                status: "waiting" as const,
+                title: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                requestId,
+                questions: [{ id: "path", header: "Path", question: "Which path?", options: [] }],
+                responseMode: "message" as const,
+              },
+            },
+          ]
+        : [];
     yield* sink.write({
       events: [
+        ...messageQuestionCard,
         {
           id: EventId.make(`event:${threadId}:${request.kind}:${run.ordinal}`),
           type: "runtime-request.updated",
@@ -503,7 +537,7 @@ const recordPendingRequest = (
           nodeId: run.rootNodeId!,
           occurredAt: now,
           payload: {
-            id: RuntimeRequestId.make(`request:${threadId}:${request.kind}:${run.ordinal}`),
+            id: requestId,
             nodeId: run.rootNodeId!,
             providerTurnId: request.answeredBy === "live" ? turn!.id : null,
             nativeRequestRef: null,
