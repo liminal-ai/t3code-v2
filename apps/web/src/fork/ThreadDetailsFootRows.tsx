@@ -1,9 +1,11 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 
-import { ThreadDetailsSection } from "../components/chat/ThreadDetailsSection";
+import { cn } from "../lib/utils";
 import { ThreadAgentRow } from "./ThreadAgentRow";
 import { LimbaseCompactionRow } from "./threadSettings/LimbaseCompactionRow";
+
+const RULE_AFTER_SHOWN_BLOCKS = "[div:has([data-thread-details-block]:not(:empty))~&]:border-t";
 
 /**
  * The fork's rows at the foot of the thread details card, under the context row.
@@ -35,13 +37,15 @@ export function ThreadDetailsFootRows(props: {
   );
   if (!props.standalone) return rows;
   return (
-    <ThreadDetailsSection
-      headingId="thread-details-fork-heading"
-      title="Thread"
-      showHeading={false}
+    <section
+      aria-label="Thread"
       data-thread-details-fork=""
+      className={cn(
+        "border-border/65 px-2 pt-2 pb-2.5 has-[>div:empty]:hidden",
+        RULE_AFTER_SHOWN_BLOCKS,
+      )}
     >
       {rows}
-    </ThreadDetailsSection>
+    </section>
   );
 }

@@ -73,6 +73,7 @@ vi.mock(import("~/hooks/useSettings"), async (importOriginal) => {
     useClientSettings: ((selector: (settings: unknown) => unknown) =>
       selector({
         threadDetailsItems: state.showContext ? { context: true } : {},
+        threadDetailsOrder: [],
         threadDetailsUsageEnabled: false,
       })) as never,
   };
@@ -145,7 +146,6 @@ function Panel({ height }: { height: number }) {
         lane: { padding: 48, minChatWidth: 640 },
         layout: resolveChatCanvasLayout({ container, preview: null }),
         previewKey: null,
-        registerTimeline: noop,
         measureDetailsCard: noop,
         detailsCardTopInset: 0,
         preferredDetailsCard: placement,
@@ -183,6 +183,7 @@ function Panel({ height }: { height: number }) {
         onAddProjectScript={scriptResult}
         onUpdateProjectScript={scriptResult}
         onDeleteProjectScript={scriptResult}
+        taskList={null}
         usage={
           {
             providerInstanceId: null,

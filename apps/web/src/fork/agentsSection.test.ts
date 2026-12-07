@@ -56,6 +56,7 @@ describe("the Agents section", () => {
         target: target!,
         pinnedOrder: ["p1"],
         pinnedKeysById: new Map([["p1", "m"]]),
+        reorderableKeys: new Set(["g1", "p1", "a1", "a2"]),
         activeOrder: ["a1", "a2"],
         activeKeysById: new Map([
           ["a1", "f"],
