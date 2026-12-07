@@ -31,4 +31,4 @@ Preconditions:
 - A tab that is already on `/pair` ignores a new `#token=` in the URL, because only the hash changes and the page does not reload. Paste the token into the form, or reload.
 - A server restart on a fresh `.t3` invalidates every old session. A tab from before the restart lands on the pairing page.
 - `pair` prints the URL into a mode 0600 file, never to the terminal. Never paste a token or pairing URL into a commit, PR or reply.
-- The startup URL carries admin scopes, which Settings > Connections needs. `bin.ts pair` mints standard scopes.
+- The startup URL carries admin scopes, which Settings > Environments needs. `bin.ts pair` mints standard scopes.

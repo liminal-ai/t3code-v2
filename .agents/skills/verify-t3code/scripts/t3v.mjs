@@ -45,7 +45,7 @@ const git = (...args) =>
   NodeChildProcess.execFileSync("git", args, { cwd: import.meta.dirname, encoding: "utf8" }).trim();
 const worktree = git("rev-parse", "--show-toplevel");
 const mainCheckout = NodePath.dirname(
-  NodePath.resolve(worktree, git("rev-parse", "--git-common-dir")),
+  git("rev-parse", "--path-format=absolute", "--git-common-dir"),
 );
 const runName = flag("run") ?? process.env.T3V_RUN ?? "verify-t3code";
 const runDir = NodePath.join(mainCheckout, ".pstack", "runs", runName);
@@ -149,6 +149,7 @@ async function up() {
   const log = NodeFS.openSync(files.devLog, "w", 0o600);
   const child = NodeChildProcess.spawn("vp", ["run", "dev"], {
     cwd: worktree,
+    env: { ...process.env, T3CODE_HOME: NodePath.join(worktree, ".t3") },
     detached: true,
     stdio: ["ignore", log, log],
   });
@@ -372,7 +373,13 @@ async function browserOpen() {
   const pairingUrl = NodeFS.readFileSync(files.pairingUrl, "utf8").trim();
   await withPage(async (page) => {
     await page.goto(pairingUrl);
-    await page.getByRole("navigation", { name: "Threads" }).waitFor({ timeout: 60_000 });
+    const threads = page.getByRole("navigation", { name: "Threads" });
+    const welcomeStart = page.getByRole("button", { name: /^Start( without an agent)?$/ });
+    await threads.or(welcomeStart).first().waitFor({ timeout: 60_000 });
+    if (!(await threads.isVisible())) {
+      await welcomeStart.and(page.locator(":enabled")).first().click();
+      await threads.waitFor({ timeout: 60_000 });
+    }
   });
   NodeFS.rmSync(files.pairingUrl);
   console.log(`browser pid ${child.pid}, paired, on ${webOrigin()}`);
