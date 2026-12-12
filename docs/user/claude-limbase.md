@@ -2,8 +2,9 @@
 
 A Claude instance can run its threads on Limbase, the memory service on this machine. Limbase keeps
 every message of a thread. When the thread's context reaches 700,000 tokens, Limbase compacts it to
-a view of about 100,000 tokens. The compact happens inside the running Claude Code process, so the
-session, its background commands and its subagents go on. Claude Code's own summary never runs on
+a view of about 100,000 tokens. A compact usually happens inside the running Claude Code process, so
+the session, its background commands and its subagents go on. **Known costs** lists the cases that
+start a new process instead. Claude Code's own summary never runs on
 these threads. A thread can therefore run for millions of tokens. The agent gets two tools,
 `get_turns` and `get_messages`, to read back any part of the thread that the view folded.
 
@@ -12,9 +13,12 @@ these threads. A thread can therefore run for millions of tokens. The agent gets
 1. Run a Limbase service on this machine. Its home folder holds `config/membase.json`, which names
    the service's socket. The Limbase repository's `docs/runbooks/local-install.md` shows how to install
    and start it.
-   Upgrade the Limbase service and T3 Code's bundled Limbase host together: the commit in
-   `vendor/limbase/pin.json` is the service version the host expects. A host and a service on
-   different contract versions fail every step on a Limbase thread, and the error names both.
+   The commit in `vendor/limbase/pin.json` is the service version that T3 Code's bundled Limbase
+   host expects. Upgrade the Limbase service to that commit first, then T3 Code. A host and a service
+   on different contract versions fail every step on a Limbase thread, and the error names both. An
+   older service can speak the same contract version and still miss the attachment details that the
+   host sends, or refuse the rebuild that `/compact` asks for. That `/compact` then fails with `this
+   Limbase service is too old to rebuild the view for /compact`.
 2. Install the Claude Code version that the bundled Limbase host is tested on, in a folder of its
    own, so that it never updates itself:
 
@@ -67,6 +71,10 @@ A Limbase thread compacts when its context passes **Compact at**, and the compac
   Limbase's default for the model when the instance sets none. A saved value reaches the thread's
   Limbase thread at once. A thread that has not run a turn yet has no Limbase thread: T3 keeps the
   value and gives it to the Limbase thread when the first turn creates it.
+- **Apply a new Down to at once.** After you change **Down to**, send `/compact` in the thread.
+  Limbase builds the view again at the new target from the whole thread. The thread does not have
+  to reach **Compact at** first, and the agent does not answer the command. A larger **Down to**
+  gives a larger view, and the agent is told that Limbase rebuilt its view.
 - **A refused value.** When a guard or Limbase refuses a value, the field keeps it with the reason
   under it, and the row's values turn red. Closing the popover keeps both, so the row stays red
   until you clear the field or save a value that is accepted. Moving to another thread drops it.
@@ -85,11 +93,20 @@ change a thread's bounds for good, change them in the details panel or on the in
 ## What you see
 
 - **A compact.** The thread shows a **Context compacted** row, and the turn goes on in the same
-  Claude Code process. Background commands and subagents keep running. The agent is told once, with
+  Claude Code process, except in the cases that **Known costs** lists. Background commands and
+  subagents keep running. The agent is told once, with
   the context's size before and after and the background tasks still running.
-- **`/compact`.** Compacts through Limbase, the same way. Claude Code's own summary does not run.
-  When Limbase has nothing to fold yet, nothing changes, and the thread shows **Context compaction
-  failed** with `skipped: limbase: the view this session holds is current`.
+- **`/compact`.** Limbase builds the view again at the thread's current **Down to**, from the whole
+  thread. Claude Code's own summary does not run. The thread shows **Context compacted**. A second
+  `/compact` with nothing new installs the same view again, and fails nothing.
+- **A `/compact` that Limbase cannot rebuild.** When Limbase cannot read what it plans from, such as
+  the thread's summaries or the skills it loaded, or the new view would not install, the session
+  keeps the view it has. The thread shows **Context compaction failed** with `skipped: limbase:
+  kept the view this session holds:`, the reason, and `/compact again to retry.`
+- **A view without summaries or skills.** An automatic compact still installs when Limbase could
+  not read the summaries of the compacted turns or the skills loaded in them. The agent is told the
+  view is degraded, and may tell you. Run the `limbase thread status` command that the agent quotes,
+  and follow its advice before you send `/compact` again.
 - **Each step.** Limbase saves each step before the next request. Each step waits about 0.2 seconds
   for that.
 - **A step that Limbase fails.** The run fails, and the thread shows a provider error that starts
@@ -120,7 +137,9 @@ change a thread's bounds for good, change them in the details panel or on the in
 ## Known costs
 
 - An edit from an earlier message, or a compact that Claude Code did not take, starts a new Claude
-  Code process from Limbase. Background work still running then, such as a background shell command,
+  Code process from Limbase. So does a `/compact` whose view brings back an image or other media that
+  the running Claude Code cannot restore in place: Claude Code takes the view, and the next message
+  starts a new process under the same session id. The agent is told which background tasks stopped. Background work still running then, such as a background shell command,
   a dev server or a background subagent, stops. A restart of T3 Code stops it too, as on any Claude
   thread. A compact that Claude Code did not take also fails the step it happened in, with `limbase:
   stopped at view: the CLI did not compact at PostToolBatch`, and the agent hears at the next
