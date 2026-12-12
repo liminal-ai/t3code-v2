@@ -1763,12 +1763,7 @@ describe("ClaudeAdapterV2 Limbase background compaction", () => {
       runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
       backgroundCompaction: Effect.succeed(true),
     });
-    const providerThread = yield* runtime.ensureThread({
-      threadId,
-      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-      runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
-    });
-    return { runtime, providerThread };
+    return { runtime, threadId };
   });
 
   it.effect("offers no background compaction on an instance with a Limbase home", () =>
@@ -1792,7 +1787,12 @@ describe("ClaudeAdapterV2 Limbase background compaction", () => {
   it.effect("never prepares or applies a copy of a row bound to a Limbase thread", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { runtime, providerThread } = yield* openRuntime(DEFAULT_CLAUDE_SETTINGS);
+        const { runtime, threadId } = yield* openRuntime(DEFAULT_CLAUDE_SETTINGS);
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+        });
         const limbaseRow = {
           ...providerThread,
           nativeThreadRef: {

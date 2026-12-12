@@ -11358,13 +11358,41 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               error: { code: -32600, message: `thread not found: ${nativeThreadId}` },
             },
           },
-          resumeWithTmpDir(5),
-          resumed(5),
-          resourceRead(6),
+          {
+            type: "expect_outbound",
+            label: "read the thread's saved cwd",
+            frame: {
+              id: 5,
+              method: "thread/read",
+              params: { threadId: nativeThreadId, includeTurns: false },
+            },
+          },
+          {
+            type: "emit_inbound",
+            label: "thread's saved cwd",
+            frame: { id: 5, result: { thread: { id: nativeThreadId, cwd: projectA.cwd } } },
+          },
+          {
+            type: "expect_outbound",
+            label: "read that project's MCP servers",
+            frame: {
+              id: 6,
+              method: "config/read",
+              params: { cwd: projectA.cwd, includeLayers: false },
+            },
+          },
+          {
+            type: "emit_inbound",
+            label: "project config",
+            frame: { id: 6, result: { config: {}, origins: {} } },
+          },
+          resumeWithTmpDir(7),
+          resumed(7),
+          resourceRead(8),
           {
             type: "emit_inbound",
             label: "MCP resource read succeeds",
-            frame: { id: 6, result: { contents: [] } },
+            frame: { id: 8, result: { contents: [] } },
           },
         ],
       });
