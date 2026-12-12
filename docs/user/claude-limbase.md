@@ -74,7 +74,7 @@ A Limbase thread compacts when its context passes **Compact at**, and the compac
 - **Apply a new Down to at once.** After you change **Down to**, send `/compact` in the thread.
   Limbase builds the view again at the new target from the whole thread. The thread does not have
   to reach **Compact at** first, and the agent does not answer the command. A larger **Down to**
-  gives a larger view, and the agent is told that Limbase rebuilt its view.
+  can bring back earlier messages and attachments. If the view grows, Claude gets a rebuild notice.
 - **A refused value.** When a guard or Limbase refuses a value, the field keeps it with the reason
   under it, and the row's values turn red. Closing the popover keeps both, so the row stays red
   until you clear the field or save a value that is accepted. Moving to another thread drops it.
@@ -97,8 +97,8 @@ change a thread's bounds for good, change them in the details panel or on the in
   subagents keep running. The agent is told once, with
   the context's size before and after and the background tasks still running.
 - **`/compact`.** Limbase builds the view again at the thread's current **Down to**, from the whole
-  thread. Claude Code's own summary does not run. The thread shows **Context compacted**. A second
-  `/compact` with nothing new installs the same view again, and fails nothing.
+  thread. Claude Code's own summary does not run. The thread shows **Context compacted**. If the current
+  view already fits the plan, the command succeeds without creating another view revision.
 - **A `/compact` that Limbase cannot rebuild.** When Limbase cannot read what it plans from, such as
   the thread's summaries or the skills it loaded, or the new view would not install, the session
   keeps the view it has. The thread shows **Context compaction failed** with `skipped: limbase:
@@ -139,7 +139,8 @@ change a thread's bounds for good, change them in the details panel or on the in
 - An edit from an earlier message, or a compact that Claude Code did not take, starts a new Claude
   Code process from Limbase. So does a `/compact` whose view brings back an image or other media that
   the running Claude Code cannot restore in place: Claude Code takes the view, and the next message
-  starts a new process under the same session id. The agent is told which background tasks stopped. Background work still running then, such as a background shell command,
+  starts a new process under the same session id. Claude is told which background tasks stopped.
+  Background work still running then, such as a background shell command,
   a dev server or a background subagent, stops. A restart of T3 Code stops it too, as on any Claude
   thread. A compact that Claude Code did not take also fails the step it happened in, with `limbase:
   stopped at view: the CLI did not compact at PostToolBatch`, and the agent hears at the next
