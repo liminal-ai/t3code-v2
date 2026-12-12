@@ -376,90 +376,80 @@ export function buildSidebarThreadMenuItems(
   state: SidebarThreadMenuState,
   resolve: MessageResolver = m,
 ): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
-  const isAgent = state.isAgent === true;
-  const status = withAgentMenuItems(
-    [
-      ...(state.supports.pinning
-        ? [
-            state.isPinned
-              ? {
-                  id: "unpin" as const,
-                  label: resolve(msg({ context: "verb, unpin the thread" })`Unpin`),
-                }
-              : {
-                  id: "pin" as const,
-                  label: resolve(msg({ context: "verb, pin the thread" })`Pin`),
-                },
-          ]
-        : []),
-      ...(state.supports.snooze
-        ? [
-            state.isSnoozed
-              ? {
-                  id: "unsnooze" as const,
-                  label: resolve(msg({ context: "verb, wake a snoozed thread" })`Wake`),
-                }
-              : {
-                  id: "snooze" as const,
-                  label: resolve(msg({ context: "verb, snooze the thread" })`Snooze`),
-                  disabled: !state.canSnoozeNow,
-                  children: snoozeChildren(state.snoozePresets, resolve),
-                },
-          ]
-        : []),
-      ...(state.supports.settlement
-        ? [
-            state.isSettled
-              ? {
-                  id: "unsettle" as const,
-                  label: resolve(msg({ context: "verb, un-settle the thread" })`Un-settle`),
-                }
-              : {
-                  id: "settle" as const,
-                  label: resolve(msg({ context: "verb, settle the thread" })`Settle`),
-                },
-          ]
-        : []),
-      ...(state.hasCompletedRun && !state.isRunning
-        ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")) }]
-        : []),
-    ],
-    isAgent,
-  );
-  const organize = withAgentMenuItems(
-    [
-      ...(state.grouped !== undefined
-        ? [
-            {
-              id: "group" as const,
-              label: state.grouped ? resolve(msg("Move to group…")) : resolve(msg("Add to group…")),
-            },
-            ...(state.grouped
-              ? [{ id: "ungroup" as const, label: resolve(msg("Remove from group")) }]
-              : []),
-          ]
-        : []),
-      ...(state.canMoveWorkspace
-        ? [
-            {
-              id: "move-workspace" as const,
-              label: resolve(msg("Move to project…")),
-              disabled: state.isRunning,
-            },
-          ]
-        : []),
-      ...(state.canTurnIntoProject
-        ? [
-            {
-              id: "turn-into-project" as const,
-              label: resolve(msg("Turn into project")),
-              disabled: state.isRunning,
-            },
-          ]
-        : []),
-    ],
-    isAgent,
-  );
+  const status: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
+    ...(state.supports.pinning
+      ? [
+          state.isPinned
+            ? {
+                id: "unpin" as const,
+                label: resolve(msg({ context: "verb, unpin the thread" })`Unpin`),
+              }
+            : { id: "pin" as const, label: resolve(msg({ context: "verb, pin the thread" })`Pin`) },
+        ]
+      : []),
+    ...(state.supports.snooze
+      ? [
+          state.isSnoozed
+            ? {
+                id: "unsnooze" as const,
+                label: resolve(msg({ context: "verb, wake a snoozed thread" })`Wake`),
+              }
+            : {
+                id: "snooze" as const,
+                label: resolve(msg({ context: "verb, snooze the thread" })`Snooze`),
+                disabled: !state.canSnoozeNow,
+                children: snoozeChildren(state.snoozePresets, resolve),
+              },
+        ]
+      : []),
+    ...(state.supports.settlement
+      ? [
+          state.isSettled
+            ? {
+                id: "unsettle" as const,
+                label: resolve(msg({ context: "verb, un-settle the thread" })`Un-settle`),
+              }
+            : {
+                id: "settle" as const,
+                label: resolve(msg({ context: "verb, settle the thread" })`Settle`),
+              },
+        ]
+      : []),
+    ...(state.hasCompletedRun && !state.isRunning
+      ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")) }]
+      : []),
+  ];
+  const organize: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
+    ...(state.grouped !== undefined
+      ? [
+          {
+            id: "group" as const,
+            label: state.grouped ? resolve(msg("Move to group…")) : resolve(msg("Add to group…")),
+          },
+          ...(state.grouped
+            ? [{ id: "ungroup" as const, label: resolve(msg("Remove from group")) }]
+            : []),
+        ]
+      : []),
+    ...(state.canMoveWorkspace
+      ? [
+          {
+            id: "move-workspace" as const,
+            label: resolve(msg("Move to project…")),
+            disabled: state.isRunning,
+          },
+        ]
+      : []),
+    ...(state.canTurnIntoProject
+      ? [
+          {
+            id: "turn-into-project" as const,
+            label: resolve(msg("Turn into project")),
+            disabled: state.isRunning,
+          },
+        ]
+      : []),
+  ];
   const handOff: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     ...(state.canContinueElsewhere
       ? [
@@ -475,8 +465,9 @@ export function buildSidebarThreadMenuItems(
       ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest…")) }]
       : []),
   ];
+  const isAgent = state.isAgent === true;
   const groupedItems = joinMenuGroups([
-    status,
+    withAgentMenuItems(status, isAgent),
     [
       {
         id: "rename",
@@ -499,7 +490,7 @@ export function buildSidebarThreadMenuItems(
           id: "organize",
           label: resolve(msg({ context: "submenu, organize the thread" })`Organize`),
         },
-        organize,
+        withAgentMenuItems(organize, isAgent),
       ),
     ],
     [
