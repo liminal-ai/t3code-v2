@@ -1065,10 +1065,8 @@ function layerClaudeProviderAdapterRegistryReplay(
         IdAllocator.layer,
         ProviderInstallationGate.layer,
         Layer.mock(ForkSettings.ForkSettingsStore)({}),
-        NodeServices.layer,
-        NodeCrypto.layer,
         layerServerConfig,
-      ),
+      ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
     ),
   );
 }

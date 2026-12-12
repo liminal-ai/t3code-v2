@@ -77,6 +77,7 @@ const JSON_MAX_BODY_BYTES = 16 * 1024;
 
 class BadRequest extends Schema.TaggedError<BadRequest>()("LimbaseMigrationBadRequest", {
   detail: Schema.String,
+  cause: Schema.optional(Schema.Defect()),
 }) {}
 const isBadRequest = Schema.is(BadRequest);
 
@@ -86,7 +87,7 @@ const readBody = Effect.fn("LimbaseMigration.readBody")(function* <S extends Sch
   const request = yield* HttpServerRequest.HttpServerRequest;
   const json = yield* request.json.pipe(
     Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(JSON_MAX_BODY_BYTES)),
-    Effect.mapError(() => new BadRequest({ detail: "The body is not JSON." })),
+    Effect.mapError((cause) => new BadRequest({ detail: "The body is not JSON.", cause })),
   );
   return yield* Schema.decodeEffect(schema)(json).pipe(
     Effect.mapError((error) => new BadRequest({ detail: error.message })),
