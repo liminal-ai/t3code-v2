@@ -1,3 +1,4 @@
+// oxlint-disable t3code/no-mock-soup-in-tests -- fork suite written before upstream banned mocks in new tests (#53201), like the suites upstream allowlists.
 import {
   createSdkMcpServer,
   type Options,
@@ -734,6 +735,18 @@ it.layer(NodeServices.layer)("Limbase", (it) => {
         assert.deepEqual(held.get("th_kept"), { trigger: 700_000, target: 100_000 });
       }),
   );
+
+  it("keeps upstream's background compaction off Limbase instances and threads", () => {
+    const plain = decodeSettings({});
+    const limbase = decodeSettings({ limbaseHome: "/home/test/.limbase" });
+    assert.isTrue(Limbase.allowsBackgroundCompaction(plain));
+    assert.isTrue(Limbase.allowsBackgroundCompaction(plain, providerThread()));
+    assert.isFalse(Limbase.allowsBackgroundCompaction(limbase));
+    assert.isFalse(Limbase.allowsBackgroundCompaction(limbase, providerThread()));
+    assert.isFalse(
+      Limbase.allowsBackgroundCompaction(plain, providerThread({ limbaseThreadId: "th_1" })),
+    );
+  });
 
   it("resumes a stopped Limbase thread with a prompt, and a plain one natively", () => {
     const input = (nativeMetadata?: { readonly limbaseThreadId: string }) =>

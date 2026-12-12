@@ -38,8 +38,25 @@ describe("the Agents section", () => {
       section: "active",
       pinnedOrder: [],
       activeOrder: ["a1", "a2", "p1"],
+      group: null,
+      rows: ["a1", "a2", "p1"],
     });
     expect(resolveSidebarDropVerb("active", "agents")).toBeNull();
+  });
+
+  it("takes no thread group heading or grouped row", () => {
+    const grouped: readonly SidebarListItem[] = [
+      marker("pinned-header"),
+      marker("pinned-divider"),
+      { kind: "group", key: "heading", section: "active", group: "G" },
+      { kind: "thread", key: "m1", section: "active", group: "G" },
+      row("a1", "active"),
+      marker("agents-header"),
+      row("g1", "agents"),
+      marker("working-header"),
+    ];
+    expect(resolveSidebarDropTarget(grouped, "heading", "g1")).toBeNull();
+    expect(resolveSidebarDropTarget(grouped, "m1", "g1")).toBeNull();
   });
 
   it.each([

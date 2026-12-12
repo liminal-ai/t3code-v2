@@ -24,7 +24,7 @@ import { BindingResult, LIMBASE_MIGRATION_ROUTE_PREFIX, LimbaseIds } from "./Lim
 
 export class LimbaseMigrationCliError extends Schema.TaggedError<LimbaseMigrationCliError>()(
   "LimbaseMigrationCliError",
-  { detail: Schema.String },
+  { detail: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {
   override readonly [Runtime.errorReported] = false;
   override get message(): string {
@@ -164,10 +164,11 @@ export const readLimbaseIds = Effect.fn("LimbaseMigrationCli.readLimbaseIds")(fu
       if (!isOk(status)) return fail(lookupFailure(status, text));
       return decodeLimbaseIds(text).pipe(
         Effect.mapError(
-          () =>
+          (cause) =>
             new LimbaseMigrationCliError({
               detail:
                 "The server sent an unexpected answer. Update the t3 CLI to match the server.",
+              cause,
             }),
         ),
       );
@@ -227,9 +228,10 @@ const printBinding = Effect.fn("LimbaseMigrationCli.printBinding")(function* (
   if (json) return yield* Console.log(text);
   const result = yield* decodeBindingResult(text).pipe(
     Effect.mapError(
-      () =>
+      (cause) =>
         new LimbaseMigrationCliError({
           detail: "The server sent an unexpected answer. Update the t3 CLI to match the server.",
+          cause,
         }),
     ),
   );

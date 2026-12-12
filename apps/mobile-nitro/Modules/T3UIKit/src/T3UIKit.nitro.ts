@@ -99,9 +99,10 @@ export declare class T3UIKit extends HybridObject {
   dismiss(): void;
 
   /**
-   * Presents `content` (its React root already rendered) as a page sheet with medium and large
-   * detents. An empty title leaves the bar and its close button out; an empty placeholder leaves
-   * the search field out. A sheet presented over another stacks on iOS and replaces it on Android.
+   * Presents `content` (its rendered React root) as a page sheet. An empty title drops the bar,
+   * an empty placeholder the search field. `onConfirm` puts a checkmark in the bar (so it needs a
+   * title) that calls it and closes the sheet; close then cancels. A sheet over another stacks on
+   * iOS and replaces it on Android.
    */
   presentSheet(
     content: ViewController,
@@ -109,6 +110,7 @@ export declare class T3UIKit extends HybridObject {
     searchPlaceholder: string,
     onSearchTextChanged: (text: string) => void,
     onDismiss: () => void,
+    onConfirm?: () => void,
   ): void;
 
   /** Dismisses the topmost sheet. */
@@ -202,14 +204,13 @@ export declare class T3UIKit extends HybridObject {
   ): Promise<string | undefined>;
 
   /**
-   * apps/mobile's undo toast: a glass capsule with a checkmark, `message` and an `actionTitle`
-   * button, above the top screen's bottom bars. Swiping it away calls `onDismiss`; one at a
-   * time, so showing another replaces it without calling the old `onDismiss`. An empty
-   * `actionTitle` leaves out the button.
+   * apps/mobile's toast: `message`, an optional `actionTitle` button, swipe to dismiss. Showing
+   * another replaces it without its `onDismiss`. `inSidebar` keeps it in a visible sidebar column.
    */
   showToast(
     message: string,
     actionTitle: string,
+    inSidebar: boolean,
     onAction: () => void,
     onDismiss: () => void,
   ): void;

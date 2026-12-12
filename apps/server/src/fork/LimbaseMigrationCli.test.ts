@@ -1,4 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- the test answers the CLI from a real HTTP server.
+// oxlint-disable t3code/no-mock-soup-in-tests -- fork suite written before upstream banned mocks in new tests (#53201), like the suites upstream allowlists.
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 

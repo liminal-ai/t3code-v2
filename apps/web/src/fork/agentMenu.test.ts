@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import type { ContextMenuItem } from "@t3tools/contracts";
+
 import {
+  buildSidebarThreadMenuItems,
   buildThreadActionMenuItems,
+  type SidebarThreadMenuState,
   type ThreadActionMenuState,
 } from "../components/threadActionMenu.logic";
 
 const state: ThreadActionMenuState = {
   canOperate: true,
   branch: null,
-  projectFilter: null,
   isPinned: true,
   isSettled: false,
   autoSettleEnabled: true,
@@ -29,6 +32,22 @@ const state: ThreadActionMenuState = {
 
 const ids = (input: ThreadActionMenuState) =>
   buildThreadActionMenuItems(input).map((item) => item.id);
+
+const sidebarState: SidebarThreadMenuState = {
+  ...state,
+  supports: {
+    settlement: true,
+    snooze: true,
+    pinning: true,
+    titleRegeneration: true,
+  },
+  confirmsDelete: false,
+};
+
+const allIds = (items: ReadonlyArray<ContextMenuItem>): string[] =>
+  items.flatMap((item) => [item.id, ...allIds(item.children ?? [])]);
+
+const GROUP_IDS = ["groups", "group", "group:g1", "ungroup"];
 
 describe("agent menu items", () => {
   it("puts Pin as agent directly under the pin item", () => {
@@ -62,5 +81,55 @@ describe("agent menu items", () => {
   it("needs operate access", () => {
     const items = buildThreadActionMenuItems({ ...state, isAgent: true, canOperate: false });
     expect(items.find((item) => item.id === "agent-unpin")?.disabled).toBe(true);
+  });
+});
+
+describe("agent items in the sidebar row menu", () => {
+  it("puts a text-only Pin as agent right after Pin or Unpin", () => {
+    const items = buildSidebarThreadMenuItems({ ...sidebarState, isPinned: false });
+    expect(items.slice(0, 4).map((item) => item.id)).toEqual([
+      "pin",
+      "agent-pin",
+      "snooze",
+      "settle",
+    ]);
+    expect(items[1]).toEqual({ id: "agent-pin", label: "Pin as agent" });
+    expect(
+      buildSidebarThreadMenuItems(sidebarState)
+        .slice(0, 2)
+        .map((item) => item.id),
+    ).toEqual(["unpin", "agent-pin"]);
+  });
+
+  it("gives an agent Unpin agent and no pin, settle, snooze or group item", () => {
+    const grouped = { ...sidebarState, grouped: true, canMoveWorkspace: true };
+    expect(allIds(buildSidebarThreadMenuItems(grouped))).toEqual(
+      expect.arrayContaining(["group", "ungroup"]),
+    );
+    const items = buildSidebarThreadMenuItems({ ...grouped, isAgent: true });
+    expect(items[0]).toEqual({ id: "agent-unpin", label: "Unpin agent" });
+    const agentIds = allIds(items);
+    for (const id of ["pin", "unpin", "agent-pin", "settle", "unsettle", "snooze", "unsnooze"]) {
+      expect(agentIds).not.toContain(id);
+    }
+    for (const id of GROUP_IDS) expect(agentIds).not.toContain(id);
+    // With the group items gone, Move to project is Organize's only entry and shows directly.
+    expect(agentIds).toContain("move-workspace");
+    expect(agentIds).not.toContain("organize");
+  });
+});
+
+describe("agent items and thread groups in the title menu", () => {
+  it("drops the group items from an agent's menu", () => {
+    const grouped = {
+      ...state,
+      grouped: true,
+      groups: [{ id: "g1", name: "Group one" }],
+    };
+    expect(allIds(buildThreadActionMenuItems(grouped))).toEqual(
+      expect.arrayContaining(["groups", "group:g1", "ungroup"]),
+    );
+    const agentIds = allIds(buildThreadActionMenuItems({ ...grouped, isAgent: true }));
+    for (const id of GROUP_IDS) expect(agentIds).not.toContain(id);
   });
 });

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - a pure module; hashing needs no service.
+// oxlint-disable effecttsgo/node-builtin-import -- a pure module; hashing needs no service.
 /**
  * Moves a Claude thread onto its migrated copy in Limbase and back (LH-336): the manifest
  * `limbase migrate` copies from, and the bind and unbind plans. Neither writes the original row.

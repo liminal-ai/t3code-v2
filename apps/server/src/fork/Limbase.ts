@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the adapter's methods run with no FileSystem service.
+// oxlint-disable effecttsgo/node-builtin-import -- the adapter's methods run with no FileSystem service.
 /**
  * Runs the Claude threads of an instance whose `limbaseHome` is set on Limbase. Each such thread gets
  * one Limbase thread, whose id rides on the provider-thread row, and its SDK `query` goes through
@@ -497,6 +497,18 @@ export const queryFor = Effect.fn("Limbase.queryFor")(function* (
   };
   return hosted;
 });
+
+/**
+ * Whether upstream's background compaction may touch an instance, or a thread on it. Limbase
+ * compacts its threads onto its own view, and a copy Claude compacted would replace the session
+ * Limbase serves, so an instance with a Limbase home and a row bound to a Limbase thread never get it.
+ */
+export const allowsBackgroundCompaction = (
+  settings: ClaudeSettings | undefined,
+  providerThread?: OrchestrationV2ProviderThread,
+) =>
+  (settings?.limbaseHome ?? "") === "" &&
+  providerThread?.nativeMetadata?.limbaseThreadId === undefined;
 
 export const sessionFileHoldsUnsentLines = (providerThread: OrchestrationV2ProviderThread) =>
   providerThread.nativeMetadata?.limbaseThreadId !== undefined;
