@@ -102,6 +102,24 @@ describe("redactCommandSecrets", () => {
     );
   });
 
+  it("redacts a live token cut off at the end of a streamed update", () => {
+    assert.equal(
+      redactCommandSecrets(`Bearer ${TOKEN.slice(0, -1)}`, [TOKEN]),
+      `Bearer ${REDACTED}`,
+    );
+    assert.equal(
+      redactCommandSecrets(`Bearer ${TOKEN.slice(0, 8)}`, [TOKEN]),
+      `Bearer ${REDACTED}`,
+    );
+    for (const text of [
+      `Bearer ${TOKEN.slice(0, 7)}`,
+      `Bearer ${TOKEN.slice(0, 20)}\nnext line`,
+      `Bearer ${TOKEN.slice(1, 20)}`,
+    ]) {
+      assert.equal(redactCommandSecrets(text, [TOKEN]), text);
+    }
+  });
+
   it("leaves other variables and normal output alone", () => {
     const text = [
       "T3CODE_THREAD_ID=thread-123",
@@ -216,7 +234,7 @@ const layerStores = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
 );
 const layerIngestor = ProviderEventIngestor.layer.pipe(
   Layer.provideMerge(McpProviderSessions.layer),
-  Layer.provide(
+  Layer.provideMerge(
     Layer.mergeAll(
       EventSink.layer.pipe(Layer.provide(Layer.mergeAll(layerStores, layerDatabase))),
       layerStores,
@@ -231,28 +249,24 @@ const layerIngestor = ProviderEventIngestor.layer.pipe(
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
-describe("ProviderEventIngestor redacts the thread's live MCP bearer", () => {
-  it.effect("stores a command that prints the bearer without its variable name redacted", () =>
-    Effect.gen(function* () {
-      const sessions = yield* McpProviderSessions.McpProviderSessions;
-      const instanceId = ProviderInstanceId.make("antigravity");
-      yield* sessions.set({
-        environmentId: EnvironmentId.make("env-command-secret"),
-        threadId,
-        providerSessionId: "provider-session-command-secret",
-        providerInstanceId: instanceId,
-        endpoint: "http://127.0.0.1:43123/mcp",
-        authorizationHeader: `Bearer ${TOKEN}`,
-        browserToolsAvailable: false,
-      });
-      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
-      const turnItem: OrchestrationV2TurnItem = {
-        ...baseFields,
-        id: TurnItemId.make("echo-token"),
-        type: "command_execution",
-        input: 'echo "$T3_ACP_MCP_AUTHORIZATION"',
-        output: `Bearer ${TOKEN}\n`,
-      };
+const instanceId = ProviderInstanceId.make("antigravity");
+
+const ingestWithLiveBearer = (turnItems: ReadonlyArray<OrchestrationV2TurnItem>) =>
+  Effect.gen(function* () {
+    const sessions = yield* McpProviderSessions.McpProviderSessions;
+    yield* sessions.set({
+      environmentId: EnvironmentId.make("env-command-secret"),
+      threadId,
+      providerSessionId: "provider-session-command-secret",
+      providerInstanceId: instanceId,
+      endpoint: "http://127.0.0.1:43123/mcp",
+      authorizationHeader: `Bearer ${TOKEN}`,
+      browserToolsAvailable: false,
+    });
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    const store = yield* EventStore.EventStoreV2;
+    const stored: Array<OrchestrationV2TurnItem> = [];
+    for (const turnItem of turnItems) {
       const events = yield* ingestor.normalize({
         providerSessionId: ProviderSessionId.make("provider-session-command-secret"),
         providerInstanceId: instanceId,
@@ -263,10 +277,55 @@ describe("ProviderEventIngestor redacts the thread's live MCP bearer", () => {
           turnItem,
         },
       });
+      for (const { event } of yield* store.append({ events })) {
+        if (event.type === "turn-item.updated") stored.push(event.payload);
+      }
+    }
+    return stored;
+  }).pipe(Effect.provide(layerIngestor));
+
+describe("ProviderEventIngestor redacts the thread's live MCP bearer", () => {
+  it.effect("stores a command that prints the bearer without its variable name redacted", () =>
+    Effect.gen(function* () {
+      const turnItem: OrchestrationV2TurnItem = {
+        ...baseFields,
+        id: TurnItemId.make("echo-token"),
+        type: "command_execution",
+        input: 'echo "$T3_ACP_MCP_AUTHORIZATION"',
+        output: `Bearer ${TOKEN}\n`,
+      };
+      assert.deepEqual(yield* ingestWithLiveBearer([turnItem]), [
+        { ...turnItem, output: "Bearer [redacted]\n" },
+      ]);
+    }),
+  );
+
+  it.effect("stores no part of a bearer split across streamed updates", () =>
+    Effect.gen(function* () {
+      const running: OrchestrationV2TurnItem = {
+        ...baseFields,
+        id: TurnItemId.make("split-token"),
+        type: "command_execution",
+        status: "running",
+        completedAt: null,
+        input: "printenv T3_ACP_MCP_AUTHORIZATION",
+        output: `Bearer ${TOKEN.slice(0, -1)}`,
+      };
+      const completed: OrchestrationV2TurnItem = {
+        ...running,
+        status: "completed",
+        completedAt: now,
+        output: `Bearer ${TOKEN}\n`,
+      };
+      const stored = yield* ingestWithLiveBearer([running, completed]);
       assert.deepEqual(
-        events.flatMap((event) => (event.type === "turn-item.updated" ? [event.payload] : [])),
-        [{ ...turnItem, output: "Bearer [redacted]\n" }],
+        stored.map((item) => (item.type === "command_execution" ? item.output : null)),
+        ["Bearer [redacted]", "Bearer [redacted]\n"],
       );
-    }).pipe(Effect.provide(layerIngestor)),
+      const serialized = JSON.stringify(stored);
+      for (let length = 8; length <= TOKEN.length; length++) {
+        assert.notInclude(serialized, TOKEN.slice(0, length));
+      }
+    }),
   );
 });

@@ -7,6 +7,7 @@ export const REDACTED = "[redacted]";
 const AUTHORIZATION_ASSIGNMENT = /(T3_ACP_MCP_AUTHORIZATION[\s"'\\:=]*Bearer[ \t]+)[\w.~+/=-]+/gi;
 const INSTANCE_SECRET_FLAG = /(--instance-secret(?:=|[ \t]+)(?:\\?["'])?)(?!-)[^\s"'\\]+/g;
 const SHORTEST_TOKEN_SAFE_TO_REPLACE = 32;
+const SHORTEST_TOKEN_PREFIX_TO_REDACT = 8;
 
 const TOOL_RESULT_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set([
   "command_execution",
@@ -15,9 +16,18 @@ const TOOL_RESULT_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set(
   "web_search",
 ]);
 
+function redactTrailingTokenPrefix(text: string, token: string): string {
+  for (let length = token.length - 1; length >= SHORTEST_TOKEN_PREFIX_TO_REDACT; length--) {
+    if (text.endsWith(token.slice(0, length))) return text.slice(0, -length) + REDACTED;
+  }
+  return text;
+}
+
 export function redactCommandSecrets(text: string, tokens: ReadonlyArray<string> = []): string {
   let redacted = text;
-  for (const token of tokens) redacted = redacted.replaceAll(token, REDACTED);
+  for (const token of tokens) {
+    redacted = redactTrailingTokenPrefix(redacted.replaceAll(token, REDACTED), token);
+  }
   return redacted
     .replace(AUTHORIZATION_ASSIGNMENT, `$1${REDACTED}`)
     .replace(INSTANCE_SECRET_FLAG, `$1${REDACTED}`);
