@@ -33,9 +33,14 @@ const BriefObject = Schema.NullOr(Schema.Struct({ __typename: Schema.String }));
 const decodeGovernanceResponse = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
-      data: Schema.Struct({
-        repository: Schema.NullOr(Schema.Struct({ onDefault: BriefObject, onBase: BriefObject })),
-      }),
+      data: Schema.NullOr(
+        Schema.Struct({
+          repository: Schema.NullOr(Schema.Struct({ onDefault: BriefObject, onBase: BriefObject })),
+        }),
+      ),
+      errors: Schema.optional(
+        Schema.Array(Schema.Struct({ message: Schema.optional(Schema.String) })),
+      ),
     }),
   ),
 );
@@ -44,8 +49,15 @@ export const readGovernance = Effect.fn("MergeBriefGuard.readGovernance")(functi
   runner: ProcessRunner.ProcessRunner["Service"],
   input: { readonly host: string; readonly repository: string; readonly baseBranch: string },
 ) {
-  const [owner, name] = input.repository.split("/");
-  if (owner === undefined || name === undefined) {
+  const parts = input.repository.split("/");
+  const [owner, name] = parts;
+  if (
+    parts.length !== 2 ||
+    owner === undefined ||
+    owner === "" ||
+    name === undefined ||
+    name === ""
+  ) {
     return {
       _tag: "Unknown",
       reason: `${input.repository} is not an owner/name repository.`,
@@ -76,12 +88,11 @@ export const readGovernance = Effect.fn("MergeBriefGuard.readGovernance")(functi
     return { _tag: "Unknown", reason: result.failure.message } as const;
   }
   const { code, stdout, stderr } = result.success;
-  const repository =
-    code === 0
-      ? (Option.getOrUndefined(decodeGovernanceResponse(stdout))?.data.repository ?? null)
-      : null;
+  const response = code === 0 ? Option.getOrUndefined(decodeGovernanceResponse(stdout)) : undefined;
+  const errors = response?.errors ?? [];
+  const repository = errors.length === 0 ? (response?.data?.repository ?? null) : null;
   if (repository === null) {
-    const said = stderr.trim().split("\n")[0];
+    const said = errors[0]?.message ?? stderr.trim().split("\n")[0];
     return {
       _tag: "Unknown",
       reason: said === undefined || said === "" ? `gh exited ${code ?? "without a code"}.` : said,

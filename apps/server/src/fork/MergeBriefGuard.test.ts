@@ -73,8 +73,34 @@ it.layer(layerTest)("MergeBriefGuard", (it) => {
         _tag: "Unknown",
         reason: "gh exited 0.",
       });
+      yield* gh.answer({
+        response: JSON.stringify({
+          data: { repository: { onDefault: null, onBase: null } },
+          errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }],
+        }),
+      });
+      assert.deepEqual(yield* governanceOf(gh.command), {
+        _tag: "Unknown",
+        reason: "API rate limit exceeded",
+      });
       yield* gh.answer({ response: "not json" });
       assert.equal((yield* governanceOf(gh.command))._tag, "Unknown");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("cannot confirm a repository that is not owner/name", () =>
+    Effect.gen(function* () {
+      const gh = yield* makeFakeGh;
+      yield* gh.briefs(false, false);
+      const runner = yield* ProcessRunner.ProcessRunner;
+      for (const repository of ["acme", "acme/", "/app", "acme/app/extra"]) {
+        const governance = yield* MergeBriefGuard.readGovernance(runner, {
+          ...input,
+          repository,
+        }).pipe(Effect.provideService(MergeBriefGuard.GhCommand, gh.command));
+        assert.equal(governance._tag, "Unknown", repository);
+      }
+      assert.isNull(yield* gh.args);
     }).pipe(Effect.scoped),
   );
 
