@@ -30,6 +30,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import * as MergeBriefGuard from "../../../fork/MergeBriefGuard.ts";
 import * as GitManager from "../../../git/GitManager.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
@@ -439,6 +440,7 @@ const make = Effect.gen(function* () {
   const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const refuseGovernedMerge = yield* MergeBriefGuard.makeMergeRefuser;
 
   const projects = yield* ProjectService.ProjectService;
   const random = yield* SecureRandom.SecureRandom;
@@ -1533,6 +1535,7 @@ const make = Effect.gen(function* () {
     pull_request_merge: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
         const { target, ref } = yield* locate(input);
+        yield* refuseGovernedMerge(target, ref);
         const stack = input.stack === true ? yield* stackMergeScope(ref, input) : {};
         yield* pullRequests
           .runAction({

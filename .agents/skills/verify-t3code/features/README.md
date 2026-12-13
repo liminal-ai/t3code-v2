@@ -50,4 +50,5 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [A Claude thread on Limbase](./limbase-thread.md) covers a Limbase instance's turns, a compact inside the running process with background work across it, the retrieval tools, a restart, a Limbase outage, and the fork and Edit from here refusals.
 - [Thread settings](./thread-settings.md) covers the Limbase compaction row at the foot of the details panel and its popover, the panel's density on a Limbase thread, Limbase compaction's fields, their guards and inheritance, the instance-level fields, and the 700k/100k seed.
 - [The Agents group](./agents-group.md) covers Pin as agent, the group above Working, Unpin agent, the details row, collapse, and the paths that must not pin, settle or snooze an agent.
+- [An agent's merge on a governed repository](./agent-merge-guard.md) covers `pull_request_merge` refusing a merge, automatic or not, on a repository with a merge brief, and passing one on a repository without.
 - [Import Claude Code and Codex history](./session-import.md) covers the welcome screen's project list and the import of the selected projects.
