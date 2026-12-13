@@ -6,11 +6,14 @@ import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 
 import {
+  addSkillReads,
+  antigravityRuntime,
   archiveOwn,
   codexSeeds,
   copyProblems,
   copySettings,
-  isPong,
+  describeRuntime,
+  hostEntry,
   parseEnvFile,
   parseModels,
   passed,
@@ -20,11 +23,18 @@ import {
   runTurns,
   SAFETY_SETTINGS,
   serverEnv,
+  profileSkillPath,
+  signedOut,
+  SKILL_PROBE,
+  skillProbe,
   stageScratch,
   startServer,
+  tally,
+  turnFailure,
 } from "./release-check.mjs";
 
 const SCRIPT = NodePath.join(import.meta.dirname, "release-check.mjs");
+const REPO = NodePath.resolve(import.meta.dirname, "../../../..");
 
 const prod = {
   sidebarAutoSettleAfterDays: 3,
@@ -357,7 +367,10 @@ NodeTest.test("an instance prod leaves disabled by its driver default gets no ro
 });
 
 NodeTest.test("one malformed turn output fails only its row", async () => {
-  const rows = [{ instance: "a" }, { instance: "b" }];
+  const rows = [
+    { instance: "a", check: "pong" },
+    { instance: "b", check: "pong" },
+  ];
   await runTurns(rows, async (row) =>
     row.instance === "a"
       ? { code: 0, stdout: '{"threadId":"t1","status":"completed","reply":"pong"}\n' }
@@ -437,12 +450,258 @@ NodeTest.test("model overrides parse as instance=slug", () => {
 });
 
 NodeTest.test("only a completed pong passes, and exit needs every row passed and archived", () => {
-  NodeAssert.ok(isPong({ status: "completed", reply: "Pong." }));
-  NodeAssert.ok(!isPong({ status: "completed", reply: "ping pong" }));
-  NodeAssert.ok(!isPong({ status: "failed", reply: "pong" }));
+  const pong = { check: "pong" };
+  NodeAssert.equal(turnFailure(pong, { status: "completed", reply: "Pong." }), undefined);
+  NodeAssert.equal(turnFailure(pong, { status: "completed", reply: "ping pong" }), "ping pong");
+  NodeAssert.equal(turnFailure(pong, { status: "failed", reply: "pong" }), "turn failed: pong");
   NodeAssert.ok(passed([{ pass: true, archived: true }]));
   NodeAssert.ok(!passed([{ pass: true, archived: false }]));
   NodeAssert.ok(!passed([]));
+});
+
+NodeTest.test("the terminal turn status decides a row, never the process exit code", async () => {
+  const turn = (fields) => ({
+    code: 0,
+    stdout: `${JSON.stringify({ threadId: "t", ...fields })}\n`,
+  });
+  const outputs = {
+    failed: turn({
+      status: "failed",
+      reply: null,
+      error: "Failed to open antigravity provider session",
+    }),
+    waiting: turn({ status: "waiting", reply: null, error: null }),
+    empty: turn({ status: "completed", reply: null, error: null }),
+    late: {
+      code: 1,
+      stdout: `${JSON.stringify({ threadId: "t", status: "completed", reply: "pong" })}\n`,
+    },
+    silent: { code: 0, stdout: "", stderr: "ssh: connect refused\n" },
+  };
+  const rows = Object.keys(outputs).map((instance) => ({ instance, check: "pong" }));
+  await runTurns(rows, async (row) => outputs[row.instance]);
+  NodeAssert.deepEqual(
+    rows.map((r) => [r.instance, r.status, r.pass, r.error]),
+    [
+      ["failed", "failed", false, "turn failed: Failed to open antigravity provider session"],
+      ["waiting", "waiting", false, "turn waiting: no error text"],
+      ["empty", "completed", false, "empty reply"],
+      ["late", "completed", true, undefined],
+      ["silent", undefined, false, "ssh: connect refused"],
+    ],
+  );
+  for (const row of rows) row.archived = true;
+  NodeAssert.equal(tally(rows), "pong 1/5 passed");
+  NodeAssert.ok(!passed(rows));
+});
+
+NodeTest.test(
+  "counts are per check, and sign-in failures are listed apart from turn results",
+  () => {
+    const rows = [
+      {
+        instance: "claudeAgent",
+        check: "pong",
+        signIn: "authenticated",
+        pass: true,
+        archived: true,
+      },
+      {
+        instance: "antigravity",
+        check: "pong",
+        signIn: "unauthenticated",
+        pass: false,
+        error: "x",
+      },
+      { instance: "antigravity", check: "skill-read", signIn: "unauthenticated", error: "x" },
+      { instance: "muse", check: "pong", signIn: "unknown", pass: true, archived: true },
+      { instance: "(teardown)", error: "revoke failed" },
+    ];
+    NodeAssert.equal(
+      tally(rows),
+      "pong 2/3 passed, skill-read 0/1 passed, 1 setup or teardown failures",
+    );
+    NodeAssert.deepEqual(signedOut(rows), ["antigravity"]);
+  },
+);
+
+NodeTest.test("each row carries its sign-in status from server.getConfig", () => {
+  const rows = planRows(
+    [provider("antigravity", "antigravity")],
+    [{ ...provider("antigravity", "antigravity"), auth: { status: "unauthenticated" } }],
+    prod,
+  );
+  NodeAssert.deepEqual(
+    rows.map((r) => [r.instance, r.check, r.signIn]),
+    [["antigravity", "pong", "unauthenticated"]],
+  );
+});
+
+const snapshot = (fields) => ({
+  ...provider("antigravity", "antigravity"),
+  installed: true,
+  setup: { canAuthenticate: true, canInstall: true },
+  ...fields,
+});
+
+NodeTest.test("the Antigravity runtime is the one T3 resolves, in T3's order", () => {
+  const cases = [
+    {
+      name: "compatible agy on PATH wins over a managed runtime",
+      input: {
+        binaryPath: "",
+        provider: snapshot({ version: "1.5.29", setup: { canInstall: false } }),
+        install: { installedVersion: "1.5.25" },
+      },
+      want: "agy on PATH 1.5.29",
+    },
+    {
+      name: "managed runtime when no compatible agy is on PATH",
+      input: { provider: snapshot({ version: "1.5.25" }), install: { installedVersion: "1.5.25" } },
+      want: "managed 1.5.25",
+    },
+    {
+      name: "a binaryPath override wins over both",
+      input: {
+        binaryPath: " ~/bin/agy ",
+        provider: snapshot({ setup: { canInstall: false } }),
+        install: { installedVersion: "1.5.25" },
+      },
+      want: "~/bin/agy",
+    },
+    {
+      name: "an incompatible agy on PATH is the last resort",
+      input: { provider: snapshot({ version: "1.4.0" }), install: { installedVersion: null } },
+      want: "agy on PATH 1.4.0 (incompatible)",
+    },
+    {
+      name: "nothing resolved",
+      input: {
+        provider: snapshot({ installed: false, version: null }),
+        install: { installedVersion: null },
+      },
+      want: "none",
+    },
+  ];
+  for (const { name, input, want } of cases)
+    NodeAssert.equal(describeRuntime(antigravityRuntime(input)), want, name);
+});
+
+NodeTest.test("T3 still resolves Antigravity the way antigravityRuntime reads it", () => {
+  const read = (file) =>
+    NodeFS.readFileSync(NodePath.join(REPO, "apps/server/src/provider", file), "utf8");
+  const installation = read("AntigravityInstallation.ts");
+  const resolve = installation.slice(installation.indexOf('"AntigravityInstallation.resolve",'));
+  const order = [
+    "resolveOverride(override",
+    'fromPath?._tag === "compatible"',
+    "resolveManaged()",
+    "fromPath !== null",
+  ].map((step) => resolve.indexOf(step));
+  NodeAssert.ok(
+    order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])),
+    "AntigravityInstallation.resolve changed order: override, compatible PATH, managed, any PATH",
+  );
+  NodeAssert.match(
+    read("Drivers/AntigravityDriver.ts"),
+    /settings\.binaryPath\.trim\(\) === "" &&\s*!\(observation\?\.pathCompatible \?\? false\)/,
+    "setup.canInstall no longer means a blank binaryPath with no compatible agy on PATH",
+  );
+});
+
+NodeTest.test(
+  "every Antigravity row gets a separate skill-read check of its profile's skill",
+  () => {
+    const probe = skillProbe("/b", "---\nname: p\n---\n# Title\n## Non-negotiables\n## Later\n");
+    NodeAssert.equal(probe.marker, "Non-negotiables");
+    const rows = addSkillReads(
+      [
+        { instance: "codex", driver: "codex", check: "pong" },
+        { instance: "antigravity", driver: "antigravity", check: "pong" },
+        { instance: "agy2", driver: "antigravity", check: "pong", error: "not enabled" },
+      ],
+      probe,
+    );
+    NodeAssert.deepEqual(
+      rows.map((r) => [r.instance, r.check, r.error]),
+      [
+        ["codex", "pong", undefined],
+        ["antigravity", "pong", undefined],
+        ["antigravity", "skill-read", undefined],
+        ["agy2", "pong", "not enabled"],
+        ["agy2", "skill-read", "not enabled"],
+      ],
+    );
+    const profile =
+      "/b/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32";
+    NodeAssert.equal(
+      profileSkillPath("/b", "antigravity"),
+      `${profile}/config/skills/${SKILL_PROBE}/SKILL.md`,
+    );
+    NodeAssert.ok(
+      rows[2].prompt.includes(
+        `read_file tool to read the file ${profile}/config/skills/poteto-mode/SKILL.md.`,
+      ),
+    );
+    const missing = addSkillReads(
+      [{ instance: "a", driver: "antigravity" }],
+      skillProbe("/b", "# only\n"),
+    );
+    NodeAssert.match(missing[1].error, /has no "## " heading/);
+  },
+);
+
+NodeTest.test("a skill read passes only on the file's heading, and a denial says so", async () => {
+  const row = { check: "skill-read", expect: "Non-negotiables" };
+  NodeAssert.equal(
+    turnFailure(row, { status: "completed", reply: "## Non-negotiables" }),
+    undefined,
+  );
+  NodeAssert.equal(
+    turnFailure(row, { status: "completed", reply: "`non-negotiables`." }),
+    undefined,
+  );
+  NodeAssert.equal(
+    turnFailure(row, {
+      status: "completed",
+      reply:
+        "Permission denied for read_file(/home/u/.agents/skills/poteto-mode/SKILL.md). Matches hardcoded system protection boundary rule.",
+    }),
+    "read_file denied: Permission denied for read_file(/home/u/.agents/skills/poteto-mode/SKILL.md). Matches hardcoded system protection boundary rule.",
+  );
+  NodeAssert.equal(
+    turnFailure(row, { status: "completed", reply: "Principles" }),
+    'expected "Non-negotiables", got "Principles"',
+  );
+  const rows = [
+    { instance: "antigravity", check: "pong" },
+    { ...row, instance: "antigravity" },
+  ];
+  await runTurns(rows, async (r) => ({
+    code: 0,
+    stdout: `${JSON.stringify({ status: "completed", reply: r.check === "pong" ? "pong" : "Permission denied for read_file(x)" })}\n`,
+  }));
+  NodeAssert.deepEqual(
+    rows.map((r) => [r.check, r.pass]),
+    [
+      ["pong", true],
+      ["skill-read", false],
+    ],
+  );
+});
+
+NodeTest.test("smoke reaches FeeLee through lim-builder with FeeLee's own install", () => {
+  const feelee = hostEntry("FeeLee");
+  NodeAssert.deepEqual(
+    [feelee.via, feelee.t3, feelee.base, feelee.url],
+    [
+      "lim-builder",
+      "~/feelee/service/t3code/prod/current/t3",
+      "~/feelee/service/t3code/prod/data",
+      "https://lim-builder.tailb30114.ts.net:8465",
+    ],
+  );
+  NodeAssert.notEqual(feelee.project, hostEntry("lim-builder").project);
 });
 
 NodeTest.test("the table has one row per instance and escapes pipes", () => {
@@ -450,8 +709,11 @@ NodeTest.test("the table has one row per instance and escapes pipes", () => {
     {
       instance: "codex",
       driver: "codex",
+      check: "pong",
       binaryPath: "/bin/codex",
       model: "m",
+      signIn: "authenticated",
+      status: "completed",
       pass: true,
       reply: "pong",
       threadId: "t1",
@@ -460,6 +722,7 @@ NodeTest.test("the table has one row per instance and escapes pipes", () => {
     {
       instance: "x",
       driver: "d",
+      check: "skill-read",
       binaryPath: "(managed)",
       model: "m",
       error: "a | b",
@@ -469,10 +732,10 @@ NodeTest.test("the table has one row per instance and escapes pipes", () => {
   NodeAssert.equal(
     table,
     [
-      "| instance | driver | binaryPath | model | result | reply or error | thread | archived |",
-      "| --- | --- | --- | --- | --- | --- | --- | --- |",
-      "| codex | codex | /bin/codex | m | PASS | pong | t1 | yes |",
-      "| x | d | (managed) | m | FAIL | a \\| b |  | no |",
+      "| instance | driver | check | binaryPath | model | sign-in | status | result | reply or error | thread | archived |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      "| codex | codex | pong | /bin/codex | m | authenticated | completed | PASS | pong | t1 | yes |",
+      "| x | d | skill-read | (managed) | m |  |  | FAIL | a \\| b |  | no |",
     ].join("\n"),
   );
 });

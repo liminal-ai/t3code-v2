@@ -8,12 +8,14 @@ import * as NodeUtil from "node:util";
 
 const USAGE = `usage:
   release-check.mjs pre --release <unpacked release dir> --run <run folder> [--prod-settings <path>] [--model <instance>=<slug> ...]
-  release-check.mjs smoke <host> --run <run folder> [--providers a,b] [--model <instance>=<slug> ...]
-exit 0 when every checked instance replied pong and every thread was archived, 1 when any did not, 2 on bad usage`;
+  release-check.mjs smoke <host|feelee> --run <run folder> [--providers a,b] [--model <instance>=<slug> ...]
+exit 0 when every check's turn completed with the expected reply and every thread was archived, 1 when any did not, 2 on bad usage`;
 
 const HOME = NodeOS.homedir();
 const PROD = NodePath.join(HOME, "lim-v2/service/t3code/prod");
-const PROD_USERDATA = NodePath.join(PROD, "data/userdata");
+const PROD_DATA = NodePath.join(PROD, "data");
+const PROD_USERDATA = NodePath.join(PROD_DATA, "userdata");
+const ANTIGRAVITY_MANAGED = "tools/antigravity-acp";
 const PROD_ENV_FILES = ["config/service.env", "config/cliproxy.env"].map((f) =>
   NodePath.join(PROD, f),
 );
@@ -23,6 +25,16 @@ const LIMBASE_REPO = NodePath.join(HOME, "lim-v2/code/membase");
 const LANE_SH = ".agents/skills/verify-limbase/scripts/lane.sh";
 const RESERVED_PORTS = new Set([13977, 13987, 13995]);
 const PROMPT = "Reply with the single word pong. Do not call tools or change files.";
+export const SKILL_PROBE = "poteto-mode";
+const SKILL_SOURCE = `~/.gemini/config/skills/${SKILL_PROBE}/SKILL.md`;
+const FEELEE = {
+  label: "feelee",
+  via: "lim-builder",
+  t3: "~/feelee/service/t3code/prod/current/t3",
+  base: "~/feelee/service/t3code/prod/data",
+  url: "https://lim-builder.tailb30114.ts.net:8465",
+  project: "~/.cache/t3-release-smoke-feelee",
+};
 const SMOKE_PROVIDERS = ["claudeAgent", "codex", "antigravity"];
 const TURN_TIMEOUT_MS = 240_000;
 const SCOPES = "--scope orchestration:read --scope orchestration:operate --ttl 30m";
@@ -134,8 +146,11 @@ export function planRows(expected, candidate, settings, models = {}) {
     const row = {
       instance,
       driver,
+      check: "pong",
+      prompt: PROMPT,
       binaryPath: settings.providerInstances?.[instance]?.config?.binaryPath?.trim() || "(managed)",
       model: models[instance] ?? DRIVERS[driver]?.model ?? "",
+      signIn: provider?.auth?.status,
     };
     if (!provider) return { ...row, error: "prod enables it, the release does not list it" };
     if (!provider.enabled)
@@ -177,8 +192,81 @@ export function parseModels(pairs = []) {
   );
 }
 
-export const isPong = (turn) =>
-  turn?.status === "completed" && /^\W*pong\W*$/i.test(turn.reply ?? "");
+export function antigravityRuntime({ binaryPath, provider, install }) {
+  if (!blank(binaryPath)) return { source: "override", path: binaryPath.trim() };
+  if (!provider?.installed) return { source: "none" };
+  if (provider.setup?.canInstall === false) return { source: "path", version: provider.version };
+  if (install?.installedVersion) return { source: "managed", version: install.installedVersion };
+  return { source: "path", version: provider.version, incompatible: true };
+}
+
+export function describeRuntime(runtime) {
+  if (runtime.source === "override") return runtime.path;
+  if (runtime.source === "managed") return `managed ${runtime.version}`;
+  if (runtime.source === "path")
+    return `agy on PATH ${runtime.version ?? "(unversioned)"}${runtime.incompatible ? " (incompatible)" : ""}`;
+  return "none";
+}
+
+export const profileSkillPath = (base, instanceId) =>
+  NodePath.posix.join(
+    base,
+    "userdata/providers/antigravity",
+    sha256(instanceId),
+    "config/skills",
+    SKILL_PROBE,
+    "SKILL.md",
+  );
+
+export function skillProbe(base, text) {
+  const marker = /^## +(.+)$/m.exec(text)?.[1].trim();
+  return marker
+    ? { base, marker }
+    : { base, error: `${SKILL_SOURCE} has no "## " heading to ask for` };
+}
+
+const skillPrompt = (path) =>
+  `Use your read_file tool to read the file ${path}. Reply with only the text of the first line in that file that starts with "## ", leaving out the "## ". If read_file fails, reply with its exact error message. Do not call any other tool or change files.`;
+
+export function addSkillReads(rows, probe) {
+  return rows.flatMap((row) =>
+    row.driver === "antigravity"
+      ? [
+          row,
+          {
+            ...row,
+            check: "skill-read",
+            prompt: skillPrompt(profileSkillPath(probe.base, row.instance)),
+            expect: probe.marker,
+            error: row.error ?? probe.error,
+          },
+        ]
+      : [row],
+  );
+}
+
+const DENIED = /permission denied|protection boundary|not permitted|access (?:is )?denied/i;
+const bare = (reply) =>
+  reply
+    .trim()
+    .replace(/^#+\s*/, "")
+    .replace(/^[`"'*]+|[`"'*.]+$/g, "")
+    .trim();
+
+const JUDGES = {
+  pong: (reply) => (/^\W*pong\W*$/i.test(reply) ? undefined : reply || "empty reply"),
+  "skill-read": (reply, row) => {
+    if (bare(reply).toLowerCase() === row.expect.toLowerCase()) return undefined;
+    if (DENIED.test(reply)) return `read_file denied: ${reply}`;
+    return `expected "${row.expect}", got ${JSON.stringify(reply)}`;
+  },
+};
+
+export function turnFailure(row, turn) {
+  if (turn.status !== "completed")
+    return `turn ${turn.status ?? "ended without a status"}: ${turn.error ?? turn.reply ?? "no error text"}`;
+  return JUDGES[row.check](turn.reply ?? "", row);
+}
 
 const cell = (value) =>
   String(value ?? "")
@@ -189,13 +277,19 @@ const cell = (value) =>
 export const passedRow = (row) => Boolean(row.pass && row.archived && !row.error);
 
 export function renderTable(rows) {
-  const head = "instance|driver|binaryPath|model|result|reply or error|thread|archived".split("|");
+  const head =
+    "instance|driver|check|binaryPath|model|sign-in|status|result|reply or error|thread|archived".split(
+      "|",
+    );
   const lines = rows.map((r) =>
     [
       r.instance,
       r.driver,
+      r.check,
       r.binaryPath,
       r.model,
+      r.signIn,
+      r.status,
       passedRow(r) ? "PASS" : "FAIL",
       r.error ?? r.reply,
       r.threadId,
@@ -218,6 +312,24 @@ const enabledIds = (providers) =>
     .join(", ");
 
 export const passed = (rows) => rows.length > 0 && rows.every(passedRow);
+
+export function tally(rows) {
+  const counts = new Map();
+  for (const row of rows.filter((r) => r.check)) {
+    const count = counts.get(row.check) ?? { passed: 0, total: 0 };
+    count.total++;
+    if (passedRow(row)) count.passed++;
+    counts.set(row.check, count);
+  }
+  const other = rows.filter((r) => !r.check).length;
+  return [
+    ...[...counts].map(([check, { passed, total }]) => `${check} ${passed}/${total} passed`),
+    ...(other > 0 ? [`${other} setup or teardown failures`] : []),
+  ].join(", ");
+}
+
+export const signedOut = (rows) =>
+  rows.filter((r) => r.check === "pong" && r.signIn === "unauthenticated").map((r) => r.instance);
 
 class UsageError extends Error {}
 
@@ -310,19 +422,20 @@ async function rpc(origin, token, tag, payload, { until, timeoutMs = 30_000 } = 
 
 export async function runTurns(rows, startTurn) {
   const turnOn = async (row) => {
-    log(`turn on ${row.instance} with ${row.model}`);
+    log(`turn on ${row.instance} ${row.check} with ${row.model}`);
     const result = await startTurn(row);
     try {
       const turn = lastJson(result.stdout);
       row.threadId = turn?.threadId;
+      row.status = turn?.status;
       row.reply = turn?.reply;
-      row.pass = isPong(turn);
-      if (row.pass) return;
-      row.error = result.error?.killed
-        ? `no reply within ${TURN_TIMEOUT_MS / 1000} s`
-        : (turn?.error ??
-          turn?.reply ??
-          ((result.stderr || result.stdout).trim().slice(-300) || `exit ${result.code}`));
+      row.error =
+        turn !== undefined
+          ? turnFailure(row, turn)
+          : result.error?.killed
+            ? `no reply within ${TURN_TIMEOUT_MS / 1000} s`
+            : (result.stderr || result.stdout).trim().slice(-300) || `exit ${result.code}`;
+      row.pass = row.error === undefined;
     } catch (error) {
       row.pass = false;
       row.error = `unreadable turn output: ${error.message}`;
@@ -370,13 +483,20 @@ export async function archiveOwn(rows, { title, archive, show, list }) {
 function writeReport(file, title, facts, rows) {
   const table = renderTable(rows);
   const verdict = passed(rows) ? "PASS" : "FAIL";
+  const out = signedOut(rows);
+  const summary = [
+    ...facts,
+    `Signed out per server.getConfig auth: ${out.length > 0 ? out.join(", ") : "none"}`,
+    `Passed: ${tally(rows) || "nothing ran"}`,
+    `Verdict: ${verdict}`,
+  ];
   NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
   NodeFS.writeFileSync(
     file,
-    `# ${title}\n\n${facts.map((f) => `- ${f}`).join("\n")}\n- Verdict: ${verdict}\n\n${table}\n`,
+    `# ${title}\n\n${summary.map((f) => `- ${f}`).join("\n")}\n\n${table}\n`,
   );
   console.log(table);
-  log(`${verdict}, wrote ${file}`);
+  log(`${verdict} (${tally(rows)}), wrote ${file}`);
   return verdict === "PASS" ? 0 : 1;
 }
 
@@ -589,59 +709,31 @@ export async function startServer({ t3, args, cwd, env, logFile, origin }, teard
   return server.pid;
 }
 
-const INSTALL_DONE = new Set(["succeeded", "failed", "cancelled"]);
-
-async function installManagedRuntime(origin, token, instanceId) {
-  const started = await rpc(origin, token, "provider.install.start", { instanceId });
-  const done = await rpc(
-    origin,
-    token,
-    "provider.install.subscribe",
-    { instanceId },
-    {
-      until: (s) => s.operationId === started.operationId && INSTALL_DONE.has(s.phase),
-      timeoutMs: 15 * 60_000,
-    },
-  );
-  if (done.phase !== "succeeded") throw new Error(done.message ?? done.phase);
-  await waitFor(
-    async () =>
-      (await rpc(origin, token, "server.getConfig", {})).providers.find(
-        (p) => p.instanceId === instanceId,
-      )?.installed,
-    `${instanceId} to report its runtime installed`,
-    120_000,
-  );
-  return done.installedVersion;
-}
-
-async function managedAntigravity(origin, token, { instanceId, installed }) {
-  const state = await rpc(
-    origin,
-    token,
-    "provider.install.subscribe",
-    { instanceId },
-    { until: () => true },
-  );
-  if (state.installedVersion) return { binaryPath: `managed ${state.installedVersion}` };
-  if (installed)
-    return {
-      binaryPath: "agy on PATH",
-      error:
-        "prod's blank binaryPath means the managed runtime, but the release has none active and resolved agy from PATH",
-    };
-  try {
-    const version = await installManagedRuntime(origin, token, instanceId);
-    return {
-      binaryPath: `managed ${version}`,
-      fact: `${instanceId}: blank binaryPath, so the release installed its managed runtime ${version} with provider.install.start`,
-    };
-  } catch (error) {
-    return { binaryPath: "none", error: `managed runtime install failed: ${error.message}` };
+async function antigravityRuntimes(origin, token, providers, settings) {
+  const runtimes = new Map();
+  for (const provider of providers.filter((p) => p.enabled && p.driver === "antigravity")) {
+    const { instanceId } = provider;
+    const install = await rpc(
+      origin,
+      token,
+      "provider.install.subscribe",
+      { instanceId },
+      { until: () => true },
+    );
+    runtimes.set(
+      instanceId,
+      antigravityRuntime({
+        binaryPath: settings.providerInstances?.[instanceId]?.config?.binaryPath,
+        provider,
+        install,
+      }),
+    );
   }
+  return runtimes;
 }
 
-function hostEntry(host) {
+export function hostEntry(host) {
+  if (host?.toLowerCase() === FEELEE.label) return FEELEE;
   const { environments } = JSON.parse(NodeFS.readFileSync(ENVIRONMENTS, "utf8"));
   const entry = environments.find((e) =>
     host === undefined
@@ -649,17 +741,20 @@ function hostEntry(host) {
       : [e.label, e.ssh].some((n) => n?.toLowerCase() === host.toLowerCase()),
   );
   if (!entry) throw new UsageError(`no host ${host ?? "with ssh local"} in ${ENVIRONMENTS}`);
-  const onHost = (p) => `"$HOME"/${p.replace(/^~\//, "")}`;
-  return { label: entry.label, url: entry.url, t3: onHost(entry.t3), base: onHost(entry.base) };
+  return { ...entry, via: entry.label, project: "~/.cache/t3-release-smoke" };
 }
 
+const onHost = (path) => `"$HOME"/${path.replace(/^~\//, "")}`;
+const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+
 export async function withHostSession(host, rows, use) {
-  const entry = hostEntry(host);
-  const sh = (command) => must(LIM_THREAD, [entry.label, "sh", command]);
+  const found = hostEntry(host);
+  const entry = { ...found, t3: onHost(found.t3), base: onHost(found.base) };
+  const sh = (command) => must(LIM_THREAD, [entry.via, "sh", command]);
   let session;
   try {
     const issued = await runAuth(`auth session issue on ${entry.label}`, LIM_THREAD, [
-      entry.label,
+      entry.via,
       "sh",
       `${entry.t3} auth session issue --base-dir ${entry.base} ${SCOPES} --label release-check --json`,
     ]);
@@ -673,7 +768,7 @@ export async function withHostSession(host, rows, use) {
   } finally {
     if (session?.sessionId) {
       await runAuth(`auth session revoke ${session.sessionId} on ${entry.label}`, LIM_THREAD, [
-        entry.label,
+        entry.via,
         "sh",
         `${entry.t3} auth session revoke --base-dir ${entry.base} ${session.sessionId}`,
       ]).catch((error) => {
@@ -712,10 +807,17 @@ async function pre(options) {
     `Settings copied from \`${prodSettingsPath}\` with every provider instance kept, codex homes and shadow homes moved to scratch, Limbase homes moved to a throwaway lane`,
   ];
   try {
-    const expected = await withHostSession(undefined, rows, ({ label, providers }) => {
-      facts.push(`Enabled on prod (\`${label}\` server.getConfig): ${enabledIds(providers)}`);
-      return providers.filter((p) => p.enabled);
-    });
+    const { expected, prodRuntimes } = await withHostSession(
+      undefined,
+      rows,
+      async ({ label, url, token, providers }) => {
+        facts.push(`Enabled on prod (\`${label}\` server.getConfig): ${enabledIds(providers)}`);
+        return {
+          expected: providers.filter((p) => p.enabled),
+          prodRuntimes: await antigravityRuntimes(url, token, providers, prod),
+        };
+      },
+    );
     if (NodeFS.existsSync(base)) await must("chmod", ["-R", "u+w", base]);
     NodeFS.rmSync(base, { recursive: true, force: true });
     NodeFS.rmSync(NodePath.join(work, "codex-home"), { recursive: true, force: true });
@@ -723,6 +825,18 @@ async function pre(options) {
     NodeFS.mkdirSync(project, { recursive: true });
     if (!NodeFS.existsSync(NodePath.join(project, ".git")))
       await must("git", ["init", "-q", project]);
+    if ([...prodRuntimes.values()].some((r) => r.source === "managed")) {
+      NodeFS.mkdirSync(NodePath.join(base, "tools"), { recursive: true });
+      await must("cp", [
+        "-a",
+        "--reflink=auto",
+        NodePath.join(PROD_DATA, ANTIGRAVITY_MANAGED),
+        NodePath.join(base, ANTIGRAVITY_MANAGED),
+      ]);
+      facts.push(
+        `Prod runs Antigravity's managed runtime, so its \`${ANTIGRAVITY_MANAGED}\` was copied into the scratch base`,
+      );
+    }
     const { settings, codexHome, unstaged } = stageScratch(
       {
         prod,
@@ -787,20 +901,26 @@ async function pre(options) {
     const token = issued.trim();
     const { providers } = await rpc(origin, token, "server.getConfig", {});
     facts.push(`Enabled by the release: ${enabledIds(providers)}`);
-    rows.push(...planRows(expected, providers, settings, models));
+    const releaseRuntimes = await antigravityRuntimes(origin, token, providers, settings);
+    for (const [instance, runtime] of releaseRuntimes) {
+      const before = prodRuntimes.get(instance);
+      facts.push(
+        `${instance}: prod runs ${before ? describeRuntime(before) : "(not enabled)"}, the release resolves ${describeRuntime(runtime)}`,
+      );
+    }
+    const probe = await loadSkillProbe(base, () =>
+      NodeFS.readFileSync(NodePath.join(HOME, SKILL_SOURCE.slice(2)), "utf8"),
+    );
+    facts.push(probeFact(probe));
+    rows.push(...addSkillReads(planRows(expected, providers, settings, models), probe));
     for (const row of rows) {
       if (laneError && isLimbase(settings.providerInstances?.[row.instance] ?? {}))
         row.error = laneError;
       row.error ??= unstaged.get(row.instance);
-      if (row.error || row.driver !== "antigravity" || row.binaryPath !== "(managed)") continue;
-      const runtime = await managedAntigravity(
-        origin,
-        token,
-        providers.find((p) => p.instanceId === row.instance),
-      );
-      row.binaryPath = runtime.binaryPath;
-      if (runtime.error) row.error = runtime.error;
-      if (runtime.fact) facts.push(runtime.fact);
+      const runtime = releaseRuntimes.get(row.instance);
+      if (!runtime) continue;
+      row.binaryPath = describeRuntime(runtime);
+      if (runtime.source === "none") row.error ??= "the release resolves no Antigravity executable";
     }
     await must(t3, ["project", "add", "--base-dir", base, project], { cwd: project, env });
     await runTurns(rows, (row) =>
@@ -815,7 +935,7 @@ async function pre(options) {
           "--model",
           row.model,
           ".",
-          PROMPT,
+          row.prompt,
         ],
         { timeout: TURN_TIMEOUT_MS },
       ),
@@ -858,8 +978,19 @@ async function pre(options) {
 
 function titler() {
   const nonce = NodeCrypto.randomUUID().slice(0, 8);
-  return (row) => `release-check ${nonce} ${row.instance}`;
+  return (row) => `release-check ${nonce} ${row.instance} ${row.check}`;
 }
+
+async function loadSkillProbe(base, read) {
+  try {
+    return skillProbe(base, await read());
+  } catch (error) {
+    return { base, error: `cannot read ${SKILL_SOURCE}: ${error.message}` };
+  }
+}
+
+const probeFact = (probe) =>
+  `Skill read probe: \`${probe.base}/userdata/providers/antigravity/<sha256(instance)>/config/skills/${SKILL_PROBE}/SKILL.md\`, ${probe.error ?? `expects "${probe.marker}", the first "## " heading of \`${SKILL_SOURCE}\``}`;
 
 async function smoke(host, options) {
   if (!host || !options.run) throw new UsageError("smoke needs <host> and --run");
@@ -868,7 +999,8 @@ async function smoke(host, options) {
   const rows = [];
   const facts = [];
   try {
-    await withHostSession(host, rows, async ({ label, url, t3, base, sh, token, providers }) => {
+    await withHostSession(host, rows, async (entry) => {
+      const { label, via, url, t3, base, sh, token, providers } = entry;
       facts.push(
         `Host \`${label}\` at ${url}`,
         `Version \`${(await sh(`${t3} --version`)).trim()}\``,
@@ -879,37 +1011,41 @@ async function smoke(host, options) {
       const wanted =
         options.providers?.split(",").filter(Boolean) ??
         SMOKE_PROVIDERS.filter((id) => planned.some((r) => r.instance === id));
-      rows.push(
-        ...wanted.map(
-          (id) =>
-            planned.find((r) => r.instance === id) ?? {
-              instance: id,
-              error: "not enabled on this host",
-            },
-        ),
+      const picked = wanted.map(
+        (id) =>
+          planned.find((r) => r.instance === id) ?? {
+            instance: id,
+            check: "pong",
+            error: "not enabled on this host",
+          },
       );
+      const runtimes = await antigravityRuntimes(
+        url,
+        token,
+        providers.filter((p) => wanted.includes(p.instanceId)),
+        settings,
+      );
+      for (const row of picked) {
+        const runtime = runtimes.get(row.instance);
+        if (!runtime) continue;
+        row.binaryPath = describeRuntime(runtime);
+        if (runtime.source === "none") row.error ??= "the host resolves no Antigravity executable";
+      }
+      const hostBase = (await sh(`printf %s ${base}`)).trim();
+      const probe = await loadSkillProbe(hostBase, () => sh(`cat ${onHost(SKILL_SOURCE)}`));
+      facts.push(probeFact(probe));
+      rows.push(...addSkillReads(picked, probe));
       const project = (
         await sh(
-          `p="$HOME/.cache/t3-release-smoke"; mkdir -p "$p" && cd "$p" && { [ -d .git ] || git init -q; } && { ${t3} project add --base-dir ${base} "$p" >/dev/null 2>&1 || true; } && printf %s "$p"`,
+          `p=${onHost(entry.project)}; mkdir -p "$p" && cd "$p" && { [ -d .git ] || git init -q; } && { ${t3} project add --base-dir ${base} "$p" >/dev/null 2>&1 || true; } && printf %s "$p"`,
         )
       ).trim();
       facts.push(`Scratch project \`${project}\` on the host`);
+      const onBox = (command, options) => run(LIM_THREAD, [via, "sh", command], options);
       await runTurns(rows, (row) =>
-        run(
-          LIM_THREAD,
-          [
-            label,
-            "start",
-            project,
-            "-",
-            "--title",
-            title(row),
-            ..."--wait --json --provider".split(" "),
-            row.instance,
-            "--model",
-            row.model,
-          ],
-          { input: PROMPT, timeout: TURN_TIMEOUT_MS },
+        onBox(
+          `${t3} thread start --base-dir ${base} --title ${quote(title(row))} --wait --json --provider ${quote(row.instance)} --model ${quote(row.model)} ${quote(project)} -`,
+          { input: row.prompt, timeout: TURN_TIMEOUT_MS },
         ),
       );
       facts.push(
@@ -917,9 +1053,13 @@ async function smoke(host, options) {
           title,
           archive: archiver(url, token),
           show: async (id) =>
-            lastJson((await run(LIM_THREAD, [label, "show", id, "--json"])).stdout),
+            lastJson(
+              (await onBox(`${t3} thread show --base-dir ${base} --json ${quote(id)}`)).stdout,
+            ),
           list: async () =>
-            JSON.parse(await must(LIM_THREAD, [label, "list", "--project", project, "--json"])),
+            JSON.parse(
+              await sh(`${t3} thread list --base-dir ${base} --project ${quote(project)} --json`),
+            ),
         })),
       );
     });
