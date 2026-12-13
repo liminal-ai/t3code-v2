@@ -121,6 +121,23 @@ describe("redactCommandSecrets", () => {
       redactCommandSecrets("--instance-secret --port 3210"),
       "--instance-secret --port 3210",
     );
+    for (const empty of [
+      "T3_ACP_MCP_AUTHORIZATION=",
+      "T3_ACP_MCP_AUTHORIZATION=Bearer \nHOME=/root",
+      "local-backend --instance-secret\nnext line",
+      "local-backend --instance-secret=\nnext line",
+    ]) {
+      assert.equal(redactCommandSecrets(empty), empty);
+    }
+  });
+
+  it("redacts every occurrence on a line", () => {
+    assert.equal(
+      redactCommandSecrets(
+        `T3_ACP_MCP_AUTHORIZATION=Bearer ${TOKEN} T3_ACP_MCP_AUTHORIZATION=Bearer ${TOKEN} --instance-secret ${SECRET} --instance-secret=${SECRET}`,
+      ),
+      "T3_ACP_MCP_AUTHORIZATION=Bearer [redacted] T3_ACP_MCP_AUTHORIZATION=Bearer [redacted] --instance-secret [redacted] --instance-secret=[redacted]",
+    );
   });
 });
 

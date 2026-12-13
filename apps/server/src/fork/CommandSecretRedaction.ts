@@ -4,8 +4,8 @@ import * as Effect from "effect/Effect";
 
 export const REDACTED = "[redacted]";
 
-const AUTHORIZATION_ASSIGNMENT = /(T3_ACP_MCP_AUTHORIZATION[\s"'\\:=]*Bearer\s+)[\w.~+/=-]+/gi;
-const INSTANCE_SECRET_FLAG = /(--instance-secret(?:=|\s+)(?:\\?["'])?)(?!-)[^\s"'\\]+/g;
+const AUTHORIZATION_ASSIGNMENT = /(T3_ACP_MCP_AUTHORIZATION[\s"'\\:=]*Bearer[ \t]+)[\w.~+/=-]+/gi;
+const INSTANCE_SECRET_FLAG = /(--instance-secret(?:=|[ \t]+)(?:\\?["'])?)(?!-)[^\s"'\\]+/g;
 const SHORTEST_TOKEN_SAFE_TO_REPLACE = 32;
 
 const TOOL_RESULT_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set([
