@@ -747,6 +747,7 @@ function layerTest(input: {
         IdAllocator.layer,
         layerTestStores,
         ThreadCommandExecutor.layer,
+        McpProviderSessions.layer,
       ).pipe(Layer.provideMerge(layerRealGit)),
     ),
   );
