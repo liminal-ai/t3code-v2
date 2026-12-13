@@ -31,6 +31,8 @@ import * as Stream from "effect/Stream";
 import { McpSchema, type Tool } from "effect/ai";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 
+import * as MergeBriefGuard from "../../../fork/MergeBriefGuard.ts";
+import { makeFakeGh } from "../../../fork/MergeBriefGuard.testkit.ts";
 import * as GitManager from "../../../git/GitManager.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import {
@@ -173,6 +175,8 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
   const guideRequests = yield* Ref.make<ReadonlyArray<PullRequestRef>>([]);
   const thread = options.thread === undefined ? makeThread([]) : options.thread;
   const project = options.project === undefined ? makeProject() : options.project;
+  const gh = yield* makeFakeGh.pipe(Effect.provide(NodeServices.layer));
+  yield* gh.briefs(false, false);
   const dispatch: Orchestrator.OrchestratorV2Shape["dispatch"] = (command) =>
     Effect.gen(function* () {
       const rejection = options.reject?.(command) ?? null;
@@ -259,9 +263,10 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
         (chunk) => chunk.at(-1)!.result as Tool.Success<(typeof PullRequestsToolkit.tools)[Name]>,
       ),
       Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(capabilities)),
+      Effect.provideService(MergeBriefGuard.GhCommand, gh.command),
       Effect.provide(layerDependencies),
     );
-  return { commands, guideRequests, call };
+  return { commands, guideRequests, call, gh };
 });
 
 describe("pull request toolkit handlers", () => {
@@ -1003,6 +1008,158 @@ describe("source control tools", () => {
       expect(actions).toHaveLength(2);
     }),
   );
+
+  describe("on a repository governed by a merge brief", () => {
+    const stackOf = (number: number) =>
+      Effect.succeed({
+        id: "stack-1",
+        number: 7,
+        url: "https://github.com/t3tools/t3code/stacks/7",
+        base: "main",
+        layers: [
+          { number: 41, state: "open" as const, headSha: "bbb", headBranch: "layer-41" },
+          { number, state: "open" as const, headSha: "ccc", headBranch: `layer-${number}` },
+        ],
+      });
+    const governedHarness = Effect.fn("governedHarness")(function* (
+      pullRequests: Partial<PullRequestService.PullRequestService["Service"]> = {},
+    ) {
+      const actions: Array<PullRequestActionInput> = [];
+      const summaries: Array<{ readonly bypassCache: boolean }> = [];
+      const harness = yield* makeHarness({
+        thread: {
+          ...branchThread,
+          pullRequests: [makeLink(42, { headBranch: "feature", baseBranch: "stale-link-base" })],
+        },
+        pullRequests: {
+          runAction: (input) => Effect.sync(() => void actions.push(input)),
+          summary: (_ref, options) =>
+            Effect.sync(() => {
+              summaries.push({ bypassCache: options?.bypassCache === true });
+              return { state: "open", baseBranch: "feat/lower" } as never;
+            }),
+          stack: (ref) => stackOf(ref.number),
+          diff: () => Effect.die("the guard must not read the PR's patch"),
+          diffFileContents: () => Effect.die("the guard must not read the PR's files"),
+          ...pullRequests,
+        },
+      });
+      return { harness, actions, summaries };
+    });
+
+    it.effect("refuses an immediate, automatic or stacked merge and names the merge gate", () =>
+      Effect.gen(function* () {
+        const { harness, actions } = yield* governedHarness();
+        yield* harness.gh.briefs(true, false);
+        for (const params of [
+          { expectedHeadSha: "abc123" },
+          { expectedHeadSha: "abc123", auto: true },
+          { expectedHeadSha: "ccc", stack: true },
+        ]) {
+          const error = yield* harness.call("pull_request_merge", params).pipe(Effect.flip);
+          expect(error._tag).toBe("PullRequestForgeError");
+          expect(error.message).toContain(
+            "pull_request_merge is blocked on repositories governed by .agents/merge-brief.md",
+          );
+          expect(error.message).toContain("on its default branch");
+          expect(error.message).toContain(
+            "~/.agents/skills/poteto-mode/scripts/merge-gate/merge-gate --repo t3tools/t3code --pr 42",
+          );
+          expect(error.message).toContain("--operator-waiver");
+        }
+        expect(actions).toEqual([]);
+      }),
+    );
+
+    it.effect("reads the brief on the base branch the host reports now, not the PR's", () =>
+      Effect.gen(function* () {
+        const { harness, actions, summaries } = yield* governedHarness();
+        yield* harness.gh.briefs(false, true);
+        const error = yield* harness
+          .call("pull_request_merge", { expectedHeadSha: "abc123" })
+          .pipe(Effect.flip);
+        expect(error.message).toContain("on the PR's base branch feat/lower");
+        expect(summaries).toEqual([{ bypassCache: true }]);
+        const args = yield* harness.gh.args;
+        expect(args).toContain("owner=t3tools");
+        expect(args).toContain("name=t3code");
+        expect(args).toContain("base=refs/heads/feat/lower:.agents/merge-brief.md");
+        expect(actions).toEqual([]);
+      }),
+    );
+
+    it.effect("refuses when it cannot confirm the repository has no brief", () =>
+      Effect.gen(function* () {
+        const { harness, actions } = yield* governedHarness();
+        yield* harness.gh.answer({
+          stderr: "gh: To get started with GitHub CLI, please run:  gh auth login\n",
+          exit: 4,
+        });
+        const unread = yield* harness
+          .call("pull_request_merge", { expectedHeadSha: "abc123", auto: true })
+          .pipe(Effect.flip);
+        expect(unread.message).toContain(
+          "could not confirm that t3tools/t3code has no .agents/merge-brief.md (gh: To get started",
+        );
+        expect(unread.message).toContain("merge-gate --repo t3tools/t3code --pr 42");
+
+        const failing = yield* governedHarness({
+          summary: () =>
+            Effect.fail(new PullRequestOperationError({ operation: "summary", detail: "offline" })),
+        });
+        yield* failing.harness.gh.briefs(false, false);
+        const unsummarized = yield* failing.harness
+          .call("pull_request_merge", { expectedHeadSha: "abc123" })
+          .pipe(Effect.flip);
+        expect(unsummarized.message).toContain("reading the PR's base branch failed");
+        expect(yield* failing.harness.gh.args).toBeNull();
+        expect([...actions, ...failing.actions]).toEqual([]);
+      }),
+    );
+
+    it.effect("merges on a repository whose branches carry no brief", () =>
+      Effect.gen(function* () {
+        const { harness, actions } = yield* governedHarness();
+        yield* harness.gh.briefs(false, false);
+        yield* harness.call("pull_request_merge", { expectedHeadSha: "abc123" });
+        yield* harness.call("pull_request_merge", { expectedHeadSha: "ccc", stack: true });
+        expect(actions).toMatchObject([
+          { number: 42, action: "merge" },
+          { number: 42, action: "merge", stackNumber: 7 },
+        ]);
+      }),
+    );
+
+    it.effect("leaves merges on hosts other than GitHub alone", () =>
+      Effect.gen(function* () {
+        const actions: Array<PullRequestActionInput> = [];
+        const harness = yield* makeHarness({
+          project: makeProject({
+            canonicalKey: "gitlab.com/group/project",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "git@gitlab.com:group/project.git",
+            },
+            provider: SourceControlProviderKind.make("gitlab"),
+            displayName: "group/project",
+          }),
+          pullRequests: {
+            runAction: (input) => Effect.sync(() => void actions.push(input)),
+            summary: () => Effect.succeed({ state: "merged" } as never),
+          },
+        });
+        yield* harness.gh.answer({ exit: 1 });
+        yield* harness.call("pull_request_merge", {
+          repository: "group/project",
+          number: 9,
+          expectedHeadSha: "abc123",
+        });
+        expect(actions).toMatchObject([{ number: 9, action: "merge" }]);
+        expect(yield* harness.gh.args).toBeNull();
+      }),
+    );
+  });
 
   it.effect("re-running checks reopens a watch that saw its checks finish", () =>
     Effect.gen(function* () {
