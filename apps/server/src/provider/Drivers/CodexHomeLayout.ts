@@ -84,9 +84,7 @@ export const resolveCodexSharedHomePath = (
   inheritedCodexHome: string | undefined,
 ) =>
   resolveCodexHomeLayout(
-    config.homePath.trim().length === 0 &&
-      config.shadowHomePath.trim().length === 0 &&
-      inheritedCodexHome?.trim()
+    config.homePath.trim().length === 0 && inheritedCodexHome?.trim()
       ? { ...config, homePath: inheritedCodexHome }
       : config,
   ).pipe(Effect.map((layout) => layout.sharedHomePath));

@@ -887,6 +887,42 @@ describe("Limbase migration export-manifest on Codex", () => {
       }).pipe(Effect.provide(routeLayer(env, settings)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.live("finds the rollout under the instance's CODEX_HOME when only a shadow home is set", () =>
+    Effect.gen(function* () {
+      const env = yield* setup("codex-export-env-home");
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const codexHome = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-codex-home-" });
+      const shadowHome = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-codex-shadow-" });
+      const settings = ServerSettings.layerTest({
+        providerInstances: {
+          [CODEX_SELECTION.instanceId]: {
+            driver: CODEX,
+            config: { shadowHomePath: shadowHome },
+            environment: [{ name: "CODEX_HOME", value: codexHome, sensitive: false }],
+          },
+        },
+      });
+      yield* Effect.gen(function* () {
+        const thread = yield* scenario("codex-export-env-home", env.cwd, CODEX_SELECTION);
+        yield* thread.send("one");
+        const codexThreadId = codexThreadIdOf(thread.threadId);
+        const rollout = yield* writeFile(
+          path.join(
+            codexHome,
+            `sessions/2026/12/01/rollout-2026-12-01T10-00-00-${codexThreadId}.jsonl`,
+          ),
+          "{}\n",
+        );
+        const response = yield* LimbaseMigrationRoute.exportManifest(thread.threadId);
+        assert.equal(response.status, 200, responseText(response));
+        const manifest = LimbaseMigration.ThreadManifest.make(responseJson(response));
+        const session = manifest.sessions.find((entry) => entry.sessionId === codexThreadId);
+        assert.equal(session?.path, rollout);
+      }).pipe(Effect.provide(routeLayer(env, settings)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });
 
 const PI_PLAIN = ProviderInstanceId.make("pi-plain");
@@ -1085,22 +1121,39 @@ describe("Limbase migration Pi bind route", () => {
                 Effect.tap((file) => writeFile(file, "")),
                 Effect.flatMap((file) => piBind(thread, file)),
               ),
-              "does not start with a Pi session header",
+              "does not start with a version 3 Pi session header",
             ],
             [
               "not a session header",
               seed("message.jsonl", { type: "message", cwd: env.cwd }).pipe(
                 Effect.flatMap((file) => piBind(thread, file)),
               ),
-              "does not start with a Pi session header",
+              "does not start with a version 3 Pi session header",
             ],
             [
               "header without cwd",
               seed("no-cwd.jsonl", { type: "session" }).pipe(
                 Effect.flatMap((file) => piBind(thread, file)),
               ),
-              "does not start with a Pi session header",
+              "does not start with a version 3 Pi session header",
             ],
+            ...(
+              [
+                ["version 2 header", { version: 2 }],
+                ["header without id", { id: undefined }],
+                ["header with empty id", { id: "" }],
+                ["header without timestamp", { timestamp: undefined }],
+              ] as const
+            ).map(
+              ([name, fields]) =>
+                [
+                  name,
+                  seed(`${name.replaceAll(" ", "-")}.jsonl`, { ...header, ...fields }).pipe(
+                    Effect.flatMap((file) => piBind(thread, file)),
+                  ),
+                  "does not start with a version 3 Pi session header",
+                ] as const,
+            ),
             [
               "another cwd",
               seed("elsewhere.jsonl", { type: "session", cwd: "/elsewhere" }).pipe(

@@ -460,7 +460,15 @@ const piTarget = Effect.fn("LimbaseMigration.piTarget")(function* (
 });
 
 const decodePiSessionHeader = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Struct({ type: Schema.Literal("session"), cwd: Schema.String })),
+  Schema.fromJsonString(
+    Schema.Struct({
+      type: Schema.Literal("session"),
+      version: Schema.Literal(3),
+      id: Schema.NonEmptyString,
+      timestamp: Schema.NonEmptyString,
+      cwd: Schema.NonEmptyString,
+    }),
+  ),
 );
 
 /** Why the seeded Pi session cannot be bound on `providerInstanceId`, or undefined when it can. */
@@ -491,7 +499,7 @@ const piBindRefusal = Effect.fn("LimbaseMigration.piBindRefusal")(function* (inp
   const header =
     line === undefined ? undefined : Option.getOrUndefined(decodePiSessionHeader(line));
   if (header === undefined) {
-    return `${input.sessionFile} does not start with a Pi session header that names a cwd.`;
+    return `${input.sessionFile} does not start with a version 3 Pi session header with an id, timestamp and cwd.`;
   }
   const realCwd = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => cwd));
   if (header.cwd !== cwd && header.cwd !== realCwd) {
