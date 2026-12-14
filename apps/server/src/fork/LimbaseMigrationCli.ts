@@ -42,7 +42,7 @@ const reportErrors = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.tapError((error) => (isCliError(error) ? Console.error(error.message) : Effect.void)),
   );
 
-const ErrorBody = Schema.Struct({ error: Schema.String });
+const ErrorBody = Schema.Struct({ error: Schema.String, code: Schema.optional(Schema.String) });
 const decodeErrorBody = Schema.decodeUnknownOption(Schema.fromJsonString(ErrorBody));
 const decodeBindingResult = Schema.decodeUnknownEffect(Schema.fromJsonString(BindingResult));
 
@@ -117,7 +117,7 @@ const sendAsOwner = Effect.fn("LimbaseMigrationCli.send")(function* (
 const refusal = (status: number, text: string) =>
   fail(
     Option.match(decodeErrorBody(text), {
-      onSome: (error) => error.error,
+      onSome: (error) => (error.code === undefined ? error.error : `${error.code}: ${error.error}`),
       onNone: () => `The server answered ${status}: ${text.slice(0, 500)}`,
     }),
   );

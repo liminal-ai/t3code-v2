@@ -102,13 +102,13 @@ const json =
     response.end(JSON.stringify(body));
   };
 
-const idsServer = (respond: Respond) =>
+const idsServer = (respond: Respond, route = "ids") =>
   Effect.acquireRelease(
     Effect.promise(async () => {
       let requests = 0;
       const server = NodeHttp.createServer((request: NodeHttp.IncomingMessage, response) => {
         request.resume();
-        if (request.url !== `${LIMBASE_MIGRATION_ROUTE_PREFIX}/ids`) {
+        if (request.url !== `${LIMBASE_MIGRATION_ROUTE_PREFIX}/${route}`) {
           response.writeHead(500).end();
           return;
         }
@@ -416,6 +416,40 @@ showCase(
         ifLastRun: 3,
         ifHistory: "digest",
       },
+    ]);
+  }),
+);
+
+showCase(
+  "export-manifest prints a refusal's code before its reason",
+  Effect.gen(function* () {
+    const { port } = yield* idsServer(
+      json(409, {
+        error: "Codex thread t has more than one rollout.",
+        code: "ambiguous-codex-rollout",
+      }),
+      "manifest",
+    );
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-limbase-export-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port,
+      }),
+    });
+    const stderrBefore = (yield* TestConsole.errorLines).length;
+    const exit = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "export-manifest",
+      "thread-1",
+      "--base-dir",
+      baseDir,
+    ]).pipe(Effect.exit);
+    assert.isTrue(Exit.isFailure(exit));
+    assert.deepStrictEqual((yield* TestConsole.errorLines).slice(stderrBefore).map(String), [
+      "ambiguous-codex-rollout: Codex thread t has more than one rollout.",
     ]);
   }),
 );
