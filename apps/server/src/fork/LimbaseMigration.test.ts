@@ -393,7 +393,7 @@ describe("LimbaseMigration.planBind", () => {
         providerThreadId: NEW_ROW,
         now: NOW,
       }),
-      "not Claude",
+      "not claudeAgent",
     );
     assert.include(
       refusal({

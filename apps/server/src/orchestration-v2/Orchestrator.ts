@@ -15291,7 +15291,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection,
         command,
         providerThreadId: idAllocator.derive.providerThread({
-          driver: ProviderDriverKind.make("claudeAgent"),
+          driver: ProviderDriverKind.make(command.driver ?? "claudeAgent"),
           nativeThreadId: command.sessionId,
         }),
         now,

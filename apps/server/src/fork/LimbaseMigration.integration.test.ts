@@ -14,6 +14,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -34,6 +35,7 @@ import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexA
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -43,6 +45,7 @@ import * as LimbaseMigrationRoute from "./LimbaseMigrationRoute.ts";
 
 const CLAUDE = ProviderDriverKind.make("claudeAgent");
 const CODEX = ProviderDriverKind.make("codex");
+const PI = ProviderDriverKind.make("pi");
 const PLAIN: ModelSelection = {
   instanceId: ProviderInstanceId.make("claudeAgent"),
   model: "claude-opus-4-7",
@@ -53,8 +56,17 @@ const CODEX_SELECTION: ModelSelection = {
   instanceId: ProviderInstanceId.make("codex"),
   model: "gpt-6-luna",
 };
+const PI_SELECTION: ModelSelection = {
+  instanceId: ProviderInstanceId.make("pi"),
+  model: "pi-fixture",
+};
 const MIGRATED_SESSION = "00000000-0000-4000-8000-00000000beef";
 const LIMBASE_THREAD = "th_migrated_fixture";
+
+const codexThreadIdOf = (threadId: string) => {
+  const hex = LimbaseMigration.sha256Hex(threadId);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+};
 
 interface Turn {
   readonly instanceId: ProviderInstanceId;
@@ -113,7 +125,10 @@ const fakeAdapter = (input: {
         ensureThread: (threadInput) =>
           Effect.gen(function* () {
             const createdAt = yield* DateTime.now;
-            const nativeThreadId = `${input.instanceId}:${threadInput.threadId}`;
+            const nativeThreadId =
+              input.driver === CODEX
+                ? codexThreadIdOf(threadInput.threadId)
+                : `${input.instanceId}:${threadInput.threadId}`;
             return {
               id: ProviderThreadId.make(`provider-thread:${nativeThreadId}`),
               driver: input.driver,
@@ -294,8 +309,11 @@ const waitForIdle = Effect.fn("LimbaseMigrationTest.waitForIdle")(function* (thr
   return idle!;
 });
 
-/** A thread on the plain Claude instance, with helpers to send and to bind. */
-const scenario = Effect.fn("LimbaseMigrationTest.scenario")(function* (key: string, cwd: string) {
+const scenario = Effect.fn("LimbaseMigrationTest.scenario")(function* (
+  key: string,
+  cwd: string,
+  modelSelection: ModelSelection = PLAIN,
+) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
   const threadId = ThreadId.make(`thread:limbase-migration:${key}`);
@@ -307,12 +325,13 @@ const scenario = Effect.fn("LimbaseMigrationTest.scenario")(function* (key: stri
     threadId,
     projectId: ProjectId.make(`project:${key}`),
     title: "Migrated thread",
-    modelSelection: PLAIN,
+    modelSelection,
     runtimeMode: "full-access",
     interactionMode: "default",
     branch: null,
     worktreePath: cwd,
   });
+  const projection = () => orchestrator.getThreadProjection(threadId);
   let sent = 0;
   /** Sends on the thread's current pick, as the composer does, unless told otherwise. */
   const send = (
@@ -367,7 +386,6 @@ const scenario = Effect.fn("LimbaseMigrationTest.scenario")(function* (key: stri
       commandId: CommandId.make(`command:${key}:unbind:${name}`),
       threadId,
     });
-  const projection = () => orchestrator.getThreadProjection(threadId);
   return { threadId, send, bind, unbind, projection };
 });
 
@@ -401,6 +419,7 @@ const setup = (
         injected,
         ...holdFor(CODEX_SELECTION.instanceId),
       }),
+      fakeAdapter({ instanceId: PI_SELECTION.instanceId, driver: PI, turns, injected }),
     ];
     return { cwd, turns, injected, started, release, layer: harness(key, cwd, adapters) };
   });
@@ -690,6 +709,32 @@ describe("Limbase migration bind", () => {
 const responseText = (response: HttpServerResponse.HttpServerResponse) =>
   response.body._tag === "Uint8Array" ? new TextDecoder().decode(response.body.body) : "";
 
+const responseJson = (response: HttpServerResponse.HttpServerResponse) =>
+  JSON.parse(responseText(response));
+
+const routeLayer = <A, E, R>(
+  env: { readonly layer: ReturnType<typeof harness> },
+  settings: Layer.Layer<A, E, R>,
+) =>
+  Layer.mergeAll(
+    env.layer,
+    SqlitePersistence.layerMemory,
+    ProjectStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+    settings,
+    NodeCrypto.layer,
+  );
+
+const writeFile = Effect.fn("LimbaseMigrationTest.writeFile")(function* (
+  file: string,
+  text: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  yield* fileSystem.makeDirectory(path.dirname(file), { recursive: true });
+  yield* fileSystem.writeFileString(file, text);
+  return file;
+});
+
 describe("Limbase migration bind route", () => {
   it.live("refuses a session id another row already holds, or whose file exists", () =>
     Effect.gen(function* () {
@@ -773,11 +818,321 @@ describe("Limbase migration bind route", () => {
 
         yield* thread.unbind("route");
         assert.isNull(yield* ids());
-      }).pipe(
-        Effect.provide(
-          Layer.mergeAll(env.layer, SqlitePersistence.layerMemory, settings, NodeCrypto.layer),
-        ),
-      );
+      }).pipe(Effect.provide(routeLayer(env, settings)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+const OTHER_CODEX_ID = "00000000-0000-4000-8000-0000000000aa";
+
+describe("Limbase migration export-manifest on Codex", () => {
+  it.live("finds a Codex thread's rollout in sessions or archived_sessions, and refuses two", () =>
+    Effect.gen(function* () {
+      const env = yield* setup("codex-export");
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const codexHome = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-codex-home-" });
+      const settings = ServerSettings.layerTest({
+        providerInstances: {
+          [CODEX_SELECTION.instanceId]: { driver: CODEX, config: { homePath: codexHome } },
+        },
+      });
+      yield* Effect.gen(function* () {
+        const thread = yield* scenario("codex-export", env.cwd, CODEX_SELECTION);
+        yield* thread.send("one");
+        const codexThreadId = codexThreadIdOf(thread.threadId);
+        const exported = LimbaseMigrationRoute.exportManifest(thread.threadId);
+        const rolloutPath = exported.pipe(
+          Effect.map((response) => {
+            assert.equal(response.status, 200, responseText(response));
+            const manifest = LimbaseMigration.ThreadManifest.make(responseJson(response));
+            const session = manifest.sessions.find((entry) => entry.sessionId === codexThreadId);
+            assert.isDefined(session);
+            return session?.path;
+          }),
+        );
+        const rollout = (relative: string, firstLine = "{}") =>
+          writeFile(path.join(codexHome, relative), `${firstLine}\n`);
+
+        assert.isNull(yield* rolloutPath, "no rollout on disk");
+
+        const archived = yield* rollout(
+          `archived_sessions/rollout-2026-12-01T10-00-00-${codexThreadId}.jsonl`,
+        );
+        assert.equal(yield* rolloutPath, archived);
+        yield* fileSystem.remove(archived);
+
+        const live = yield* rollout(
+          `sessions/2026/12/01/rollout-2026-12-01T10-00-00-${codexThreadId}.jsonl.zst`,
+        );
+        assert.equal(yield* rolloutPath, live);
+
+        const rewound = yield* rollout(
+          `sessions/2026/12/02/rollout-2026-12-02T10-00-00-${codexThreadId}_${OTHER_CODEX_ID}.jsonl`,
+        );
+        const ambiguous = yield* exported;
+        assert.equal(ambiguous.status, 409);
+        const refusal = responseJson(ambiguous);
+        assert.equal(refusal.code, LimbaseMigrationRoute.AMBIGUOUS_CODEX_ROLLOUT);
+        assert.include(refusal.error, live);
+        assert.include(refusal.error, rewound);
+        yield* fileSystem.remove(live);
+        yield* fileSystem.remove(rewound);
+
+        const named = yield* rollout(
+          `sessions/2026/12/03/rollout-2026-12-03T10-00-00-${OTHER_CODEX_ID}.jsonl`,
+          JSON.stringify({ type: "session_meta", payload: { id: codexThreadId } }),
+        );
+        assert.equal(yield* rolloutPath, named, "found by session_meta when no name matches");
+      }).pipe(Effect.provide(routeLayer(env, settings)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+const PI_PLAIN = ProviderInstanceId.make("pi-plain");
+const piSettings = ServerSettings.layerTest({
+  providerInstances: {
+    [PI_SELECTION.instanceId]: {
+      driver: PI,
+      enabled: true,
+      environment: [{ name: "MEMBASE_HOME", value: "/unused/membase-home", sensitive: false }],
+    },
+    [PI_PLAIN]: { driver: PI, enabled: true },
+  },
+});
+
+const piSessionLines = (header: Record<string, unknown>) =>
+  `${JSON.stringify({ version: 3, id: "seed", timestamp: "2026-12-01T00:00:00.000Z", ...header })}\n${JSON.stringify({ type: "message", id: "m1" })}\n`;
+
+const seed = Effect.fn("LimbaseMigrationTest.seed")(function* (
+  name: string,
+  header: Record<string, unknown>,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const folder = yield* fileSystem.realPath(
+    yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-pi-seed-" }),
+  );
+  return yield* writeFile(path.join(folder, name), piSessionLines(header));
+});
+
+type Scenario = Effect.Success<ReturnType<typeof scenario>>;
+
+const piBind = (thread: Scenario, sessionFile: string, providerInstanceId?: ProviderInstanceId) =>
+  Effect.gen(function* () {
+    const { runs } = yield* thread.projection();
+    return yield* LimbaseMigrationRoute.bind({
+      threadId: thread.threadId,
+      driver: "pi",
+      limbaseThreadId: LIMBASE_THREAD,
+      sessionId: sessionFile,
+      ifLastRun: Math.max(...runs.map((run) => run.ordinal)),
+      ifHistory: LimbaseMigration.historyDigest(runs),
+      ...(providerInstanceId === undefined ? {} : { providerInstanceId }),
+    });
+  });
+
+const activeRow = (projection: OrchestrationV2ThreadProjection) =>
+  projection.providerThreads.find((row) => row.id === projection.thread.activeProviderThreadId);
+
+describe("Limbase migration Pi bind route", () => {
+  it.live("binds a Pi thread to a seeded session and its Limbase thread, then unbinds", () =>
+    Effect.gen(function* () {
+      const env = yield* setup("pi-bind");
+      yield* Effect.gen(function* () {
+        const thread = yield* scenario("pi-bind", env.cwd, PI_SELECTION);
+        yield* thread.send("one");
+        const before = yield* thread.projection();
+        const original = activeRow(before)!;
+        assert.equal(original.driver, PI);
+
+        const manifest = LimbaseMigration.ThreadManifest.make(
+          responseJson(yield* LimbaseMigrationRoute.exportManifest(thread.threadId)),
+        );
+        const sessionFile = yield* seed("seed.jsonl", { type: "session", cwd: env.cwd });
+        const response = yield* LimbaseMigrationRoute.bind({
+          threadId: thread.threadId,
+          driver: "pi",
+          limbaseThreadId: LIMBASE_THREAD,
+          sessionId: sessionFile,
+          ifLastRun: manifest.lastRunOrdinal,
+          ifHistory: manifest.historyDigest,
+        });
+        assert.equal(response.status, 200, responseText(response));
+        const rowId = IdAllocator.derive.providerThread({
+          driver: PI,
+          nativeThreadId: sessionFile,
+        });
+        assert.equal(responseJson(response).activeProviderThreadId, rowId);
+
+        const bound = yield* thread.projection();
+        const row = activeRow(bound)!;
+        assert.equal(row.id, rowId);
+        assert.equal(row.driver, PI);
+        assert.equal(row.providerInstanceId, PI_SELECTION.instanceId);
+        assert.isNull(row.providerSessionId);
+        assert.equal(row.status, "not_loaded");
+        assert.deepEqual(row.nativeThreadRef, {
+          driver: PI,
+          nativeId: sessionFile,
+          strength: "strong",
+        });
+        assert.deepEqual(row.nativeMetadata, {
+          limbaseThreadId: LIMBASE_THREAD,
+          limbaseMigratedThroughRunOrdinal: 1,
+          limbaseMigratedFromProviderThreadId: original.id,
+        });
+        const ids = LimbaseMigrationRoute.readLimbaseIds({ threadId: thread.threadId }).pipe(
+          Effect.map(responseJson),
+        );
+        assert.deepEqual(yield* ids, { providerThreadId: rowId, limbaseThreadId: LIMBASE_THREAD });
+
+        yield* thread.send("two");
+        const after = yield* thread.projection();
+        const second = (yield* Ref.get(env.turns)).at(-1)!;
+        assert.deepEqual(second, {
+          instanceId: PI_SELECTION.instanceId,
+          providerThreadId: rowId,
+          nativeThreadId: sessionFile,
+          text: "two",
+          ordinal: 2,
+        });
+        assert.lengthOf(after.contextHandoffs, 0, "the migrated session already holds run 1");
+        assert.equal(yield* Ref.get(env.injected), 0);
+
+        yield* thread.unbind("pi");
+        const unbound = yield* thread.projection();
+        assert.equal(unbound.thread.activeProviderThreadId, original.id);
+        assert.deepEqual(
+          unbound.providerThreads.find((candidate) => candidate.id === original.id),
+          original,
+        );
+        assert.isNull(yield* ids);
+      }).pipe(Effect.provide(routeLayer(env, piSettings)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("accepts a header naming the thread's cwd or its real path, not another link to it", () =>
+    Effect.gen(function* () {
+      const env = yield* setup("pi-symlink");
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-pi-cwd-" }),
+      );
+      const real = path.join(root, "real");
+      const link = path.join(root, "link");
+      const otherLink = path.join(root, "other-link");
+      yield* fileSystem.makeDirectory(real);
+      yield* fileSystem.symlink(real, link);
+      yield* fileSystem.symlink(real, otherLink);
+      yield* Effect.gen(function* () {
+        const thread = yield* scenario("pi-symlink", link, PI_SELECTION);
+        yield* thread.send("one");
+
+        const viaOtherLink = yield* piBind(
+          thread,
+          yield* seed("other-link.jsonl", { type: "session", cwd: otherLink }),
+        );
+        assert.equal(viaOtherLink.status, 409);
+        assert.include(responseText(viaOtherLink), `names cwd ${otherLink}`);
+
+        const viaLink = yield* piBind(
+          thread,
+          yield* seed("link.jsonl", { type: "session", cwd: link }),
+        );
+        assert.equal(viaLink.status, 200, responseText(viaLink));
+        yield* thread.unbind("link");
+
+        const viaReal = yield* piBind(
+          thread,
+          yield* seed("real.jsonl", { type: "session", cwd: real }),
+        );
+        assert.equal(viaReal.status, 200, responseText(viaReal));
+      }).pipe(Effect.provide(routeLayer(env, piSettings)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "refuses, and changes nothing, when the seed or the instance cannot carry the thread",
+    () =>
+      Effect.gen(function* () {
+        const env = yield* setup("pi-refusals");
+        yield* Effect.gen(function* () {
+          const settings = yield* ServerSettings.ServerSettingsService;
+          const other = yield* scenario("pi-refusals-other", env.cwd, PI_SELECTION);
+          const thread = yield* scenario("pi-refusals", env.cwd, PI_SELECTION);
+          const claude = yield* scenario("pi-refusals-claude", env.cwd);
+          const codex = yield* scenario("pi-refusals-codex", env.cwd, CODEX_SELECTION);
+          for (const each of [other, thread, claude, codex]) yield* each.send("one");
+          const header = { type: "session", cwd: env.cwd };
+          const owned = yield* seed("owned.jsonl", header);
+          const bindOther = yield* piBind(other, owned);
+          assert.equal(bindOther.status, 200, responseText(bindOther));
+          const good = yield* seed("good.jsonl", header);
+          const before = yield* thread.projection();
+
+          const refusals = [
+            ["plain Pi instance", piBind(thread, good, PI_PLAIN), "sets no MEMBASE_HOME"],
+            [
+              "missing seed",
+              piBind(thread, `${good}.missing`),
+              `No session file at ${good}.missing`,
+            ],
+            [
+              "empty seed",
+              seed("empty.jsonl", {}).pipe(
+                Effect.tap((file) => writeFile(file, "")),
+                Effect.flatMap((file) => piBind(thread, file)),
+              ),
+              "does not start with a Pi session header",
+            ],
+            [
+              "not a session header",
+              seed("message.jsonl", { type: "message", cwd: env.cwd }).pipe(
+                Effect.flatMap((file) => piBind(thread, file)),
+              ),
+              "does not start with a Pi session header",
+            ],
+            [
+              "header without cwd",
+              seed("no-cwd.jsonl", { type: "session" }).pipe(
+                Effect.flatMap((file) => piBind(thread, file)),
+              ),
+              "does not start with a Pi session header",
+            ],
+            [
+              "another cwd",
+              seed("elsewhere.jsonl", { type: "session", cwd: "/elsewhere" }).pipe(
+                Effect.flatMap((file) => piBind(thread, file)),
+              ),
+              "names cwd /elsewhere",
+            ],
+            ["owned seed", piBind(thread, owned), `already belongs to thread ${other.threadId}`],
+            ["Claude thread", piBind(claude, good), "runs on claudeAgent, not pi"],
+            ["Codex thread", piBind(codex, good), "runs on codex, not pi"],
+            [
+              "background compaction on",
+              Effect.acquireUseRelease(
+                settings.updateSettings({ backgroundCompactionEnabled: true }),
+                () => piBind(thread, good),
+                () => settings.updateSettings({ backgroundCompactionEnabled: false }),
+              ),
+              "Background compaction is on",
+            ],
+          ] as const;
+          for (const [name, attempt, reason] of refusals) {
+            const response = yield* attempt;
+            assert.equal(response.status, 409, `${name}: ${responseText(response)}`);
+            assert.include(responseText(response), reason, name);
+          }
+          const after = yield* thread.projection();
+          assert.deepEqual(after.thread, before.thread);
+          assert.deepEqual(after.providerThreads, before.providerThreads);
+
+          const bound = yield* piBind(thread, good);
+          assert.equal(bound.status, 200, responseText(bound));
+        }).pipe(Effect.provide(routeLayer(env, piSettings)));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

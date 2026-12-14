@@ -6,11 +6,13 @@
 import {
   AuthEnvironmentMaintainScope,
   ClaudeSettings,
+  CodexSettings,
   CommandId,
   type OrchestrationV2InternalCommand,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  type OrchestrationV2AppThread,
   resolveProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -25,6 +27,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import {
   HttpRouter,
   HttpServerRequest,
@@ -43,14 +46,21 @@ import {
 } from "../auth/http.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { CODEX_ROLLOUT_ID_PATTERN } from "../project/AgentSessionScanner.ts";
+import { resolveCodexSharedHomePath } from "../provider/Drivers/CodexHomeLayout.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as LimbaseMigration from "./LimbaseMigration.ts";
 
 const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
+const CODEX_DRIVER = ProviderDriverKind.make("codex");
+const PI_DRIVER = ProviderDriverKind.make("pi");
 
 const NO_STORE = { "cache-control": "no-store" };
-const refused = (message: string, status = 409) =>
-  HttpServerResponse.jsonUnsafe({ error: message }, { status, headers: NO_STORE });
+const refused = (message: string, status = 409, code?: string) =>
+  HttpServerResponse.jsonUnsafe(
+    code === undefined ? { error: message } : { error: message, code },
+    { status, headers: NO_STORE },
+  );
 const ok = (body: unknown) => HttpServerResponse.jsonUnsafe(body, { headers: NO_STORE });
 
 /** The caller must hold `environment:maintain`: the owner's devices and CLI, never an agent. */
@@ -112,6 +122,15 @@ const readProjection = Effect.fn("LimbaseMigration.readProjection")(function* (t
 });
 
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
+const decodeCodexSettings = Schema.decodeUnknownOption(CodexSettings);
+
+const threadCwd = Effect.fn("LimbaseMigration.threadCwd")(function* (
+  thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath">,
+) {
+  const projects = yield* ProjectStore.ProjectStoreV2;
+  const project = yield* projects.get(thread.projectId, { includeDeleted: true });
+  return thread.worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot ?? null;
+});
 
 /** The instance's settings, and its Claude settings when it is a Claude instance. */
 const instanceSettings = Effect.fn("LimbaseMigration.instanceSettings")(function* (
@@ -164,15 +183,88 @@ const findSessionFile = Effect.fn("LimbaseMigration.findSessionFile")(function* 
   return null;
 });
 
-const exportManifest = Effect.fn("LimbaseMigration.exportManifest")(function* (threadId: ThreadId) {
+const codexHome = Effect.fn("LimbaseMigration.codexHome")(function* (instanceId: string) {
+  const hostEnvironment = yield* HostProcess.Environment;
+  const { entry } = yield* instanceSettings(instanceId);
+  const config = Option.getOrUndefined(decodeCodexSettings(entry?.config ?? {}));
+  if (config === undefined) return null;
+  const configured = entry?.environment?.findLast(
+    (variable) => variable.name === "CODEX_HOME",
+  )?.value;
+  return yield* resolveCodexSharedHomePath(
+    config,
+    typeof configured === "string" ? configured : hostEnvironment.CODEX_HOME,
+  );
+});
+
+const ROLLOUT_FILE = /^rollout-.*\.jsonl(?:\.zst)?$/;
+
+const decodeSessionMeta = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      type: Schema.Literal("session_meta"),
+      payload: Schema.Struct({ id: Schema.String }),
+    }),
+  ),
+);
+
+const firstLine = Effect.fn("LimbaseMigration.firstLine")(function* (file: string) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  return yield* fileSystem.stream(file).pipe(
+    Stream.decodeText(),
+    Stream.splitLines,
+    Stream.runHead,
+    Effect.map(Option.getOrUndefined),
+    Effect.orElseSucceed(() => undefined),
+  );
+});
+
+/**
+ * Every rollout of Codex thread `threadId` under `sessions/` and `archived_sessions/`: those whose
+ * name ends in its id, or, when none does, an uncompressed one whose `session_meta` names it.
+ */
+const findRolloutFiles = Effect.fn("LimbaseMigration.findRolloutFiles")(function* (
+  home: string,
+  threadId: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const rollouts: Array<string> = [];
+  for (const folder of ["sessions", "archived_sessions"]) {
+    const root = path.join(home, folder);
+    const entries = yield* fileSystem
+      .readDirectory(root, { recursive: true })
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+    for (const entry of entries) {
+      if (ROLLOUT_FILE.test(path.basename(entry))) rollouts.push(path.join(root, entry));
+    }
+  }
+  rollouts.sort();
+  const id = threadId.toLowerCase();
+  const named = rollouts.filter(
+    (file) => CODEX_ROLLOUT_ID_PATTERN.exec(path.basename(file))?.[1]?.toLowerCase() === id,
+  );
+  if (named.length > 0) return named;
+  const byMeta: Array<string> = [];
+  for (const file of rollouts) {
+    if (!file.endsWith(".jsonl")) continue;
+    const line = yield* firstLine(file);
+    const meta = line === undefined ? undefined : Option.getOrUndefined(decodeSessionMeta(line));
+    if (meta?.payload.id.toLowerCase() === id) byMeta.push(file);
+  }
+  return byMeta;
+});
+
+export const AMBIGUOUS_CODEX_ROLLOUT = "ambiguous-codex-rollout";
+
+export const exportManifest = Effect.fn("LimbaseMigration.exportManifest")(function* (
+  threadId: ThreadId,
+) {
   const projection = yield* readProjection(threadId);
   const refusal = LimbaseMigration.exportRefusal(projection);
   if (refusal !== undefined) return refused(refusal);
   const orchestrator = yield* OrchestratorV2;
-  const projects = yield* ProjectStore.ProjectStoreV2;
-  const project = yield* projects.get(projection.thread.projectId, { includeDeleted: true });
-  const cwd =
-    projection.thread.worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot ?? null;
+  const cwd = yield* threadCwd(projection.thread);
   const targetRunIds = new Set(projection.contextHandoffs.map((handoff) => handoff.targetRunId));
   const messageIds = projection.runs
     .filter((run) => targetRunIds.has(run.id))
@@ -187,7 +279,8 @@ const exportManifest = Effect.fn("LimbaseMigration.exportManifest")(function* (t
   const textByMessageId = new Map(messages.map((message) => [message.id, message.text]));
   const paths = new Map<string, string | null>();
   for (const providerThread of projection.providerThreads) {
-    if (!LimbaseMigration.isClaudeDriver(providerThread.driver)) continue;
+    const isClaude = LimbaseMigration.isClaudeDriver(providerThread.driver);
+    if (!isClaude && providerThread.driver !== CODEX_DRIVER) continue;
     const sessionIds = new Set<string>();
     const nativeId = providerThread.nativeThreadRef?.nativeId;
     if (nativeId !== null && nativeId !== undefined) sessionIds.add(nativeId);
@@ -197,9 +290,27 @@ const exportManifest = Effect.fn("LimbaseMigration.exportManifest")(function* (t
       }
     }
     if (sessionIds.size === 0) continue;
-    const configDir = yield* claudeConfigDir(providerThread.providerInstanceId);
+    if (isClaude) {
+      const configDir = yield* claudeConfigDir(providerThread.providerInstanceId);
+      for (const id of sessionIds) {
+        if (!paths.has(id)) paths.set(id, yield* findSessionFile(configDir, id));
+      }
+      continue;
+    }
+    const home = yield* codexHome(providerThread.providerInstanceId);
+    if (home === null) continue;
     for (const id of sessionIds) {
-      if (!paths.has(id)) paths.set(id, yield* findSessionFile(configDir, id));
+      if (paths.has(id)) continue;
+      const rollouts = yield* findRolloutFiles(home, id);
+      // A rewind leaves the abandoned branch beside the live one; copying either could be wrong.
+      if (rollouts.length > 1) {
+        return refused(
+          `Codex thread ${id} has more than one rollout: ${rollouts.join(", ")}. Export cannot tell which one is the live branch, so it copies neither.`,
+          409,
+          AMBIGUOUS_CODEX_ROLLOUT,
+        );
+      }
+      paths.set(id, rollouts[0] ?? null);
     }
   }
   return ok(
@@ -214,10 +325,11 @@ const exportManifest = Effect.fn("LimbaseMigration.exportManifest")(function* (t
 
 /**
  * Why `sessionId` cannot start a bound row, or undefined when it is new. A provider row of any thread
- * that holds it, or its file in the instance's Claude home, means the next turn would write into an
- * existing session, such as the original one.
+ * that holds it, or for Claude its file in the instance's Claude home, means the next turn would
+ * write into an existing session, such as the original one.
  */
 const sessionInUse = Effect.fn("LimbaseMigration.sessionInUse")(function* (input: {
+  readonly driver: LimbaseMigration.BindDriver;
   readonly sessionId: string;
   readonly providerThreadId: string;
   readonly providerInstanceId: string;
@@ -233,16 +345,18 @@ const sessionInUse = Effect.fn("LimbaseMigration.sessionInUse")(function* (input
     LIMIT 1
   `;
   const owner = owners[0];
+  const pass = input.driver === "pi" ? "Seed a new session file." : "Pass a new session id.";
   if (owner !== undefined) {
-    return `Session ${input.sessionId} already belongs to thread ${owner.thread_id ?? "(none)"}. Pass a new session id.`;
+    return `Session ${input.sessionId} already belongs to thread ${owner.thread_id ?? "(none)"}. ${pass}`;
   }
+  if (input.driver === "pi") return undefined;
   const file = yield* findSessionFile(
     yield* claudeConfigDir(input.providerInstanceId),
     input.sessionId,
   );
   return file === null
     ? undefined
-    : `Session ${input.sessionId} already has a file at ${file}. Pass a new session id.`;
+    : `Session ${input.sessionId} already has a file at ${file}. ${pass}`;
 });
 
 /** The enabled Claude instances that run their threads on Limbase. */
@@ -289,52 +403,142 @@ const dispatchBinding = Effect.fn("LimbaseMigration.dispatchBinding")(function* 
   });
 });
 
-export const bind = Effect.fn("LimbaseMigration.bind")(function* (
+/** The Claude instance with a Limbase home to bind to: the one asked for, or the only one. */
+const claudeTarget = Effect.fn("LimbaseMigration.claudeTarget")(function* (
   body: typeof LimbaseMigration.BindRequest.Type,
 ) {
+  const requested = body.providerInstanceId;
   const instances = yield* limbaseInstances();
-  if (body.providerInstanceId !== undefined && !instances.includes(body.providerInstanceId)) {
-    return refused(
-      `${body.providerInstanceId} is not an enabled Claude instance with a Limbase home. Limbase instances: ${instances.join(", ") || "none"}.`,
+  if (requested !== undefined && !instances.includes(requested)) {
+    return Result.fail(
+      `${requested} is not an enabled Claude instance with a Limbase home. Limbase instances: ${instances.join(", ") || "none"}.`,
     );
   }
-  const providerInstanceId = body.providerInstanceId ?? instances[0];
-  if (
-    providerInstanceId === undefined ||
-    (body.providerInstanceId === undefined && instances.length > 1)
-  ) {
-    return refused(
+  const providerInstanceId = requested ?? instances[0];
+  if (providerInstanceId === undefined || (requested === undefined && instances.length > 1)) {
+    return Result.fail(
       instances.length === 0
         ? "No enabled Claude instance has a Limbase home, so there is nothing to bind to."
         : `More than one Claude instance has a Limbase home (${instances.join(", ")}). Pass --provider.`,
     );
   }
+  return Result.succeed({ providerInstanceId, sessionId: body.sessionId });
+});
+
+/** `file` with its folder's symlinks resolved, or undefined when no file is there. */
+const canonicalSessionFile = Effect.fn("LimbaseMigration.canonicalSessionFile")(function* (
+  file: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const resolved = path.resolve(file);
+  const folder = yield* fileSystem
+    .realPath(path.dirname(resolved))
+    .pipe(Effect.orElseSucceed(() => path.dirname(resolved)));
+  const canonical = path.join(folder, path.basename(resolved));
+  const info = yield* Effect.option(fileSystem.stat(canonical));
+  return Option.isSome(info) && info.value.type === "File" ? canonical : undefined;
+});
+
+/** The seeded file, canonical, on the instance asked for or else the active row's. */
+const piTarget = Effect.fn("LimbaseMigration.piTarget")(function* (
+  body: typeof LimbaseMigration.BindRequest.Type,
+  projection: LimbaseMigration.MigrationProjection,
+) {
+  const sessionFile = yield* canonicalSessionFile(body.sessionId);
+  if (sessionFile === undefined) {
+    return Result.fail(`No session file at ${body.sessionId}. Seed it, then bind.`);
+  }
+  const active = projection.providerThreads.find(
+    (row) => row.id === projection.thread.activeProviderThreadId,
+  );
+  return Result.succeed({
+    providerInstanceId:
+      body.providerInstanceId ?? active?.providerInstanceId ?? projection.thread.providerInstanceId,
+    sessionId: sessionFile,
+  });
+});
+
+const decodePiSessionHeader = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ type: Schema.Literal("session"), cwd: Schema.String })),
+);
+
+/** Why the seeded Pi session cannot be bound on `providerInstanceId`, or undefined when it can. */
+const piBindRefusal = Effect.fn("LimbaseMigration.piBindRefusal")(function* (input: {
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly sessionFile: string;
+  readonly thread: OrchestrationV2AppThread;
+}) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const all = yield* settings.getSettings;
+  const { entry } = yield* instanceSettings(input.providerInstanceId);
+  if (entry?.driver !== PI_DRIVER || !resolveProviderInstanceEnabled(entry)) {
+    return `${input.providerInstanceId} is not an enabled Pi instance.`;
+  }
+  const membaseHome = entry.environment?.findLast(
+    (variable) => variable.name === "MEMBASE_HOME",
+  )?.value;
+  if (membaseHome === undefined || (typeof membaseHome === "string" && membaseHome.trim() === "")) {
+    return `${input.providerInstanceId} sets no MEMBASE_HOME, so its turns would not reach Limbase. Pass a Pi instance that runs the Limbase host.`;
+  }
+  if (all.backgroundCompactionEnabled) {
+    return "Background compaction is on, and it would compact the session the Limbase host owns. Turn it off, then bind.";
+  }
+  const cwd = yield* threadCwd(input.thread);
+  if (cwd === null) return `Thread ${input.thread.id} has no worktree or project folder.`;
+  const line = yield* firstLine(input.sessionFile);
+  const header =
+    line === undefined ? undefined : Option.getOrUndefined(decodePiSessionHeader(line));
+  if (header === undefined) {
+    return `${input.sessionFile} does not start with a Pi session header that names a cwd.`;
+  }
+  const realCwd = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => cwd));
+  if (header.cwd !== cwd && header.cwd !== realCwd) {
+    return `${input.sessionFile} names cwd ${header.cwd}, but the thread runs in ${cwd}, so Pi would fork it. Seed it with that cwd.`;
+  }
+  return undefined;
+});
+
+export const bind = Effect.fn("LimbaseMigration.bind")(function* (
+  body: typeof LimbaseMigration.BindRequest.Type,
+) {
+  const driver = body.driver ?? "claudeAgent";
+  const projection = yield* readProjection(body.threadId);
+  const target = driver === "pi" ? yield* piTarget(body, projection) : yield* claudeTarget(body);
+  if (Result.isFailure(target)) return refused(target.failure);
+  const { providerInstanceId, sessionId } = target.success;
   const command = {
     type: "thread.limbase.bind" as const,
     commandId: yield* commandId("bind"),
     threadId: body.threadId,
     providerInstanceId,
+    ...(body.driver === undefined ? {} : { driver: body.driver }),
     limbaseThreadId: body.limbaseThreadId,
-    sessionId: body.sessionId,
+    sessionId,
     ifLastRun: body.ifLastRun,
     ifHistory: body.ifHistory,
   };
   const providerThreadId = IdAllocator.derive.providerThread({
-    driver: CLAUDE_DRIVER,
-    nativeThreadId: body.sessionId,
+    driver: ProviderDriverKind.make(driver),
+    nativeThreadId: sessionId,
   });
   const plan = LimbaseMigration.planBind({
-    projection: yield* readProjection(body.threadId),
+    projection,
     command,
     providerThreadId,
     now: yield* DateTime.now,
   });
   if (Result.isFailure(plan)) return refused(plan.failure);
-  const inUse = yield* sessionInUse({
-    sessionId: body.sessionId,
-    providerThreadId,
-    providerInstanceId,
-  });
+  if (driver === "pi") {
+    const piRefusal = yield* piBindRefusal({
+      providerInstanceId,
+      sessionFile: sessionId,
+      thread: projection.thread,
+    });
+    if (piRefusal !== undefined) return refused(piRefusal);
+  }
+  const inUse = yield* sessionInUse({ driver, sessionId, providerThreadId, providerInstanceId });
   if (inUse !== undefined) return refused(inUse);
   return yield* dispatchBinding(command);
 });

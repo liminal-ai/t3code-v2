@@ -246,16 +246,48 @@ const printBinding = Effect.fn("LimbaseMigrationCli.printBinding")(function* (
   }
 });
 
+const sessionFlag = (flags: {
+  readonly driver: "claudeAgent" | "pi";
+  readonly sessionId: Option.Option<string>;
+  readonly sessionFile: Option.Option<string>;
+}): string | { readonly refusal: string } => {
+  if (Option.isSome(flags.sessionFile) && flags.driver !== "pi") {
+    return { refusal: "--session-file needs --driver pi. Pass --session-id for Claude." };
+  }
+  if (Option.isSome(flags.sessionFile) && Option.isSome(flags.sessionId)) {
+    return { refusal: "Pass --session-file or --session-id, not both." };
+  }
+  const session =
+    Option.getOrUndefined(flags.sessionFile) ?? Option.getOrUndefined(flags.sessionId);
+  if (session === undefined) {
+    return {
+      refusal: flags.driver === "pi" ? "Pass --session-file." : "Pass --session-id.",
+    };
+  }
+  return session;
+};
+
 const limbaseBindCommand = Command.make("limbase-bind", {
   ...projectLocationFlags,
   thread: threadArgument,
   limbaseThreadId: Flag.String("limbase-thread-id").pipe(
     Flag.withDescription("The Limbase thread the migration imported into."),
   ),
+  driver: Flag.Literals("driver", ["claudeAgent", "pi"]).pipe(
+    Flag.withDescription("The thread's driver. Defaults to claudeAgent."),
+    Flag.withDefault("claudeAgent" as const),
+  ),
   sessionId: Flag.String("session-id").pipe(
     Flag.withDescription(
-      "A new Claude session id. The Limbase host writes this session's file at the first prompt.",
+      "A new Claude session id. The Limbase host writes this session's file at the first prompt. With --driver pi, the seeded Pi session file.",
     ),
+    Flag.optional,
+  ),
+  sessionFile: Flag.String("session-file").pipe(
+    Flag.withDescription(
+      "With --driver pi: the Pi session file the migration seeded. Same as --session-id.",
+    ),
+    Flag.optional,
   ),
   ifLastRun: Flag.Int("if-last-run").pipe(
     Flag.withDescription(
@@ -269,22 +301,26 @@ const limbaseBindCommand = Command.make("limbase-bind", {
   ),
   provider: Flag.String("provider").pipe(
     Flag.withDescription(
-      "The Limbase instance to run on. Needed only when more than one Claude instance has a Limbase home.",
+      "The Limbase instance to run on. For Claude, needed only when more than one Claude instance has a Limbase home. For Pi, defaults to the thread's own instance.",
     ),
     Flag.optional,
   ),
   json: jsonFlag,
 }).pipe(
   Command.withDescription(
-    "Run a thread on its migrated copy in Limbase: adds a provider thread on the Limbase instance and makes it the active one. The original Claude session and its row stay as they are.",
+    "Run a thread on its migrated copy in Limbase: adds a provider thread on the Limbase instance and makes it the active one. The original session and its row stay as they are.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       if (flags.ifLastRun < 1) return yield* fail("--if-last-run must be 1 or more.");
+      const session = sessionFlag(flags);
+      if (typeof session !== "string") return yield* fail(session.refusal);
+      const path = yield* Path.Path;
       const text = yield* postAsOwner(flags, "bind", {
         threadId: flags.thread.trim(),
+        ...(flags.driver === "pi" ? { driver: "pi" } : {}),
         limbaseThreadId: flags.limbaseThreadId,
-        sessionId: flags.sessionId,
+        sessionId: flags.driver === "pi" ? path.resolve(session) : session,
         ifLastRun: flags.ifLastRun,
         ifHistory: flags.ifHistory,
         ...(Option.isSome(flags.provider) ? { providerInstanceId: flags.provider.value } : {}),

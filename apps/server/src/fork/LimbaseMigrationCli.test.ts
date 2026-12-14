@@ -307,3 +307,115 @@ showCase(
     yield* expectShow(port, failure(output.limbase.error));
   }),
 );
+
+const bindServer = Effect.acquireRelease(
+  Effect.promise(async () => {
+    const bodies: Array<unknown> = [];
+    const server = NodeHttp.createServer((request: NodeHttp.IncomingMessage, response) => {
+      let text = "";
+      request.on("data", (chunk) => (text += chunk));
+      request.on("end", () => {
+        if (request.url !== `${LIMBASE_MIGRATION_ROUTE_PREFIX}/bind`) {
+          response.writeHead(500).end();
+          return;
+        }
+        bodies.push(JSON.parse(text));
+        json(200, {
+          threadId: "thread-1",
+          activeProviderThreadId: "provider-thread:pi-bound",
+          providerInstanceId: "pi",
+        })(response);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return { server, port: (server.address() as NodeNet.AddressInfo).port, bodies };
+  }),
+  ({ server }) =>
+    Effect.promise(() => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    }),
+);
+
+const limbaseBind = (port: number, args: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-limbase-bind-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port,
+      }),
+    });
+    const stderrBefore = (yield* TestConsole.errorLines).length;
+    const exit = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "limbase-bind",
+      "thread-1",
+      "--base-dir",
+      baseDir,
+      "--limbase-thread-id",
+      "th_0123456789abcdef",
+      "--if-last-run",
+      "3",
+      "--if-history",
+      "digest",
+      ...args,
+    ]).pipe(Effect.exit);
+    return {
+      exitCode: Exit.isSuccess(exit) ? 0 : 1,
+      stderr: (yield* TestConsole.errorLines).slice(stderrBefore).map(String),
+    };
+  }).pipe(Effect.scoped);
+
+showCase(
+  "limbase-bind --driver pi posts the seeded session file as an absolute path",
+  Effect.gen(function* () {
+    const { port, bodies } = yield* bindServer;
+    const path = yield* Path.Path;
+    const result = yield* limbaseBind(port, [
+      "--driver",
+      "pi",
+      "--session-file",
+      "seeds/seed.jsonl",
+    ]);
+    assert.strictEqual(result.exitCode, 0, result.stderr.join("\n"));
+    assert.deepStrictEqual(bodies, [
+      {
+        threadId: "thread-1",
+        driver: "pi",
+        limbaseThreadId: "th_0123456789abcdef",
+        sessionId: path.resolve("seeds/seed.jsonl"),
+        ifLastRun: 3,
+        ifHistory: "digest",
+      },
+    ]);
+  }),
+);
+
+showCase(
+  "limbase-bind keeps Claude the default and refuses --session-file without --driver pi",
+  Effect.gen(function* () {
+    const { port, bodies } = yield* bindServer;
+    const refused = yield* limbaseBind(port, ["--session-file", "seed.jsonl"]);
+    assert.strictEqual(refused.exitCode, 1);
+    assert.deepStrictEqual(refused.stderr, [
+      "--session-file needs --driver pi. Pass --session-id for Claude.",
+    ]);
+    const claude = yield* limbaseBind(port, [
+      "--session-id",
+      "00000000-0000-4000-8000-00000000beef",
+    ]);
+    assert.strictEqual(claude.exitCode, 0, claude.stderr.join("\n"));
+    assert.deepStrictEqual(bodies, [
+      {
+        threadId: "thread-1",
+        limbaseThreadId: "th_0123456789abcdef",
+        sessionId: "00000000-0000-4000-8000-00000000beef",
+        ifLastRun: 3,
+        ifHistory: "digest",
+      },
+    ]);
+  }),
+);
