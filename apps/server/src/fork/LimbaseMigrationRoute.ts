@@ -425,19 +425,16 @@ const claudeTarget = Effect.fn("LimbaseMigration.claudeTarget")(function* (
   return Result.succeed({ providerInstanceId, sessionId: body.sessionId });
 });
 
-/** `file` with its folder's symlinks resolved, or undefined when no file is there. */
+/** The real path of the regular file at `file`, or undefined when none is there. */
 const canonicalSessionFile = Effect.fn("LimbaseMigration.canonicalSessionFile")(function* (
   file: string,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const resolved = path.resolve(file);
-  const folder = yield* fileSystem
-    .realPath(path.dirname(resolved))
-    .pipe(Effect.orElseSucceed(() => path.dirname(resolved)));
-  const canonical = path.join(folder, path.basename(resolved));
-  const info = yield* Effect.option(fileSystem.stat(canonical));
-  return Option.isSome(info) && info.value.type === "File" ? canonical : undefined;
+  const canonical = yield* Effect.option(fileSystem.realPath(path.resolve(file)));
+  if (Option.isNone(canonical)) return undefined;
+  const info = yield* Effect.option(fileSystem.stat(canonical.value));
+  return Option.isSome(info) && info.value.type === "File" ? canonical.value : undefined;
 });
 
 /** The seeded file, canonical, on the instance asked for or else the active row's. */

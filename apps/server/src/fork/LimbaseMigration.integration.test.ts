@@ -1105,6 +1105,8 @@ describe("Limbase migration Pi bind route", () => {
           const owned = yield* seed("owned.jsonl", header);
           const bindOther = yield* piBind(other, owned);
           assert.equal(bindOther.status, 200, responseText(bindOther));
+          const ownedLink = `${owned}.link`;
+          yield* (yield* FileSystem.FileSystem).symlink(owned, ownedLink);
           const good = yield* seed("good.jsonl", header);
           const before = yield* thread.projection();
 
@@ -1162,6 +1164,11 @@ describe("Limbase migration Pi bind route", () => {
               "names cwd /elsewhere",
             ],
             ["owned seed", piBind(thread, owned), `already belongs to thread ${other.threadId}`],
+            [
+              "link to an owned seed",
+              piBind(thread, ownedLink),
+              `Session ${owned} already belongs to thread ${other.threadId}`,
+            ],
             ["Claude thread", piBind(claude, good), "runs on claudeAgent, not pi"],
             ["Codex thread", piBind(codex, good), "runs on codex, not pi"],
             [
