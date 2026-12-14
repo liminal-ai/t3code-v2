@@ -11,6 +11,7 @@ import {
   CodexShadowHomePathConflictError,
   materializeCodexShadowHome,
   resolveCodexHomeLayout,
+  resolveCodexSharedHomePath,
 } from "./CodexHomeLayout.ts";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 const decodeCodexSettingsValue = Schema.decodeSync(CodexSettings);
@@ -60,6 +61,22 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           effectiveHomePath: shadowHome,
           continuationKey: `codex:home:${sharedHome}`,
         });
+      }),
+    );
+  });
+
+  describe("resolveCodexSharedHomePath", () => {
+    it.effect("takes an inherited CODEX_HOME as the shared home unless settings name one", () =>
+      Effect.gen(function* () {
+        const inherited = "/inherited/codex-home";
+        const shared = (input: Parameters<typeof decodeCodexSettings>[0]) =>
+          resolveCodexSharedHomePath(decodeCodexSettings(input), inherited);
+
+        expect(yield* shared({})).toBe(inherited);
+        expect(yield* shared({ shadowHomePath: "/shadow/codex-home" })).toBe(inherited);
+        expect(yield* shared({ homePath: "/configured/codex-home" })).toBe(
+          "/configured/codex-home",
+        );
       }),
     );
   });

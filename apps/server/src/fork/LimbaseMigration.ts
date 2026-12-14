@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- a pure module; hashing needs no service.
 /**
- * Moves a Claude thread onto its migrated copy in Limbase and back (LH-336): the manifest
+ * Moves a thread onto its migrated copy in Limbase and back (LH-336): the manifest
  * `limbase migrate` copies from, and the bind and unbind plans. Neither writes the original row.
  * A bound row's `limbaseMigratedThroughRunOrdinal` counts as runs it has seen and begins its history.
  */
@@ -34,9 +34,16 @@ const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
 export const LIMBASE_MIGRATION_ROUTE_PREFIX = "/api/fork/limbase-migration";
 
 export const ManifestRequest = Schema.Struct({ threadId: ThreadId });
+
+export const BindDriver = Schema.Literals(["claudeAgent", "pi"]);
+export type BindDriver = typeof BindDriver.Type;
+
 export const BindRequest = Schema.Struct({
   threadId: ThreadId,
+  /** Absent means `claudeAgent`. */
+  driver: Schema.optional(BindDriver),
   limbaseThreadId: TrimmedNonEmptyString,
+  /** A new Claude session id, or on `pi` the seeded session file. */
   sessionId: TrimmedNonEmptyString,
   ifLastRun: PositiveInt,
   /** The manifest's `historyDigest`. */
@@ -154,7 +161,7 @@ export interface BindPlan {
 /**
  * The new provider thread a bind adds, and the thread pointed at it. Refused, with the reason, when
  * the thread has work in progress, when a run was added since the export, or when the active row
- * is not a plain Claude session.
+ * is not a plain session on the command's driver.
  */
 export const planBind = (input: {
   readonly projection: MigrationProjection;
@@ -162,7 +169,7 @@ export const planBind = (input: {
     OrchestrationV2InternalCommand,
     { readonly type: "thread.limbase.bind" }
   >;
-  /** The id core derives for a Claude row whose native session is `command.sessionId`. */
+  /** The id core derives for a row on the command's driver whose native session is `command.sessionId`. */
   readonly providerThreadId: ProviderThreadId;
   readonly now: OrchestrationV2AppThread["updatedAt"];
 }): Result.Result<BindPlan, string> => {
@@ -192,8 +199,9 @@ export const planBind = (input: {
       `Thread ${thread.id} is already bound to Limbase thread ${active.nativeMetadata.limbaseThreadId}. Unbind it first.`,
     );
   }
-  if (active.driver !== CLAUDE_DRIVER) {
-    return Result.fail(`Thread ${thread.id} runs on ${active.driver}, not Claude.`);
+  const driver = ProviderDriverKind.make(command.driver ?? CLAUDE_DRIVER);
+  if (active.driver !== driver) {
+    return Result.fail(`Thread ${thread.id} runs on ${active.driver}, not ${driver}.`);
   }
   if (projection.providerThreads.some((candidate) => candidate.id === input.providerThreadId)) {
     return Result.fail(
@@ -202,12 +210,12 @@ export const planBind = (input: {
   }
   const providerThread: OrchestrationV2ProviderThread = {
     id: input.providerThreadId,
-    driver: CLAUDE_DRIVER,
+    driver,
     providerInstanceId: command.providerInstanceId,
     providerSessionId: null,
     appThreadId: thread.id,
     ownerNodeId: null,
-    nativeThreadRef: { driver: CLAUDE_DRIVER, nativeId: command.sessionId, strength: "strong" },
+    nativeThreadRef: { driver, nativeId: command.sessionId, strength: "strong" },
     nativeConversationHeadRef: null,
     status: "not_loaded",
     firstRunOrdinal: null,
@@ -275,7 +283,7 @@ const ManifestSession = Schema.Struct({
   driver: Schema.String,
   providerInstanceId: Schema.String,
   providerThreadIds: Schema.Array(Schema.String),
-  /** The session's file on disk; null when it was not found or is not a Claude session. */
+  /** The session's file on disk; null when it was not found or is not a Claude or Codex session. */
   path: Schema.NullOr(Schema.String),
   limbaseThreadId: Schema.optional(Schema.String),
   runRange: Schema.Struct({ first: Schema.Number, last: Schema.Number }),
@@ -364,7 +372,7 @@ export const historyDigest = (
 
 /**
  * The thread's native sessions in the order their runs began, with the runs each holds, and the
- * handoffs T3 delivered. `pathOf` locates a Claude session's file; `userTextOf` reads the clean
+ * handoffs T3 delivered. `pathOf` locates a session's file; `userTextOf` reads the clean
  * text of a run's user message.
  */
 export const buildManifest = (input: {

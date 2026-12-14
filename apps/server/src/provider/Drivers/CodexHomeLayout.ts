@@ -78,6 +78,17 @@ export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(functi
   };
 });
 
+/** The shared home, where an inherited `CODEX_HOME` counts only when the settings name no home. */
+export const resolveCodexSharedHomePath = (
+  config: CodexSettings,
+  inheritedCodexHome: string | undefined,
+) =>
+  resolveCodexHomeLayout(
+    config.homePath.trim().length === 0 && inheritedCodexHome?.trim()
+      ? { ...config, homePath: inheritedCodexHome }
+      : config,
+  ).pipe(Effect.map((layout) => layout.sharedHomePath));
+
 // Codex accepts bundled plugins only from this path under CODEX_HOME. The shared
 // config names the original home, so shadow homes must override it through their .tmp link.
 const BUNDLED_MARKETPLACE = "openai-bundled";

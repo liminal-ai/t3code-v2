@@ -4466,7 +4466,10 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     providerInstanceId: ProviderInstanceId,
+    /** The driver of both the active row and the bound row; absent means `claudeAgent`. */
+    driver: Schema.optional(Schema.Literals(["claudeAgent", "pi"])),
     limbaseThreadId: TrimmedNonEmptyString,
+    /** On `pi`, the seeded session file's canonical path. */
     sessionId: TrimmedNonEmptyString,
     ifLastRun: PositiveInt,
     ifHistory: TrimmedNonEmptyString,
