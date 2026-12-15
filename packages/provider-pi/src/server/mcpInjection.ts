@@ -1,7 +1,13 @@
-import { trimUnescapedCliArgEdges } from "@t3tools/contracts";
+import {
+  mcpServerVariableRecord,
+  trimUnescapedCliArgEdges,
+  type McpServerOAuth,
+  type ResolvedMcpServer,
+} from "@t3tools/contracts";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Schema from "effect/Schema";
 
 import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import {
@@ -12,6 +18,7 @@ import {
   T3_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
+  T3_PI_MCP_SERVERS_PATH_ENV,
 } from "./mcpExtensionSource.ts";
 
 const RESERVED_PI_LAUNCH_ARGUMENTS = new Set([
@@ -251,11 +258,83 @@ export const materializePiT3McpExtension = Effect.fn("materializePiT3McpExtensio
   return dest;
 });
 
+// Pi expands `$VAR`, `${VAR}` and a leading `!` in these values; T3's are literal.
+function piLiteral(value: string): string {
+  const escaped = value.split("$").join("$$");
+  return escaped.startsWith("!") ? `$${escaped}` : escaped;
+}
+
+function piLiterals(record: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(record).map(([key, value]) => [key, piLiteral(value)]));
+}
+
+// Pi's OAuth follows whatever endpoints discovery names, so it can't keep T3's issuer,
+// token-endpoint and origin pins; a client with a secret or a pin signs in only through T3.
+function isPiPublicOAuthClient(oauth: McpServerOAuth | undefined): oauth is McpServerOAuth {
+  return (
+    oauth !== undefined &&
+    oauth.clientSecret === undefined &&
+    oauth.issuer === undefined &&
+    oauth.tokenEndpoint === undefined
+  );
+}
+
+const sharesBridgeNamespace = (name: string) => name.replaceAll("-", "_") === "t3_code";
+
+const CODEMODE_AND_TOOL_SEARCH_EXPOSURE = "codemode";
+
+function piMcpServerConfigs(
+  servers: ReadonlyArray<ResolvedMcpServer>,
+): Record<string, Record<string, unknown>> {
+  return Object.fromEntries(
+    servers
+      .filter((server) => !sharesBridgeNamespace(server.name))
+      .map(({ name, transport }) => [
+        name,
+        transport.type === "stdio"
+          ? {
+              command: transport.command,
+              args: [...transport.args],
+              env: piLiterals(mcpServerVariableRecord(transport.env)),
+              exposure: CODEMODE_AND_TOOL_SEARCH_EXPOSURE,
+            }
+          : {
+              url: transport.url,
+              headers: piLiterals(mcpServerVariableRecord(transport.headers)),
+              ...(isPiPublicOAuthClient(transport.oauth)
+                ? { oauth: { clientId: transport.oauth.clientId } }
+                : {}),
+              exposure: CODEMODE_AND_TOOL_SEARCH_EXPOSURE,
+            },
+      ]),
+  );
+}
+
+const encodeServersJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+export const acquirePiMcpServersFile = Effect.fn("acquirePiMcpServersFile")(function* (
+  cacheDir: string,
+  servers: ReadonlyArray<ResolvedMcpServer>,
+) {
+  const configs = piMcpServerConfigs(servers);
+  if (Object.keys(configs).length === 0) return undefined;
+  const fs = yield* FileSystem.FileSystem;
+  yield* fs.makeDirectory(cacheDir, { recursive: true });
+  const directory = yield* fs.makeTempDirectoryScoped({
+    directory: cacheDir,
+    prefix: "pi-mcp-servers-",
+  });
+  const file = `${directory.replace(/\\/g, "/")}/servers.json`;
+  yield* fs.writeFileString(file, yield* encodeServersJson(configs), { flag: "wx", mode: 0o600 });
+  return file;
+});
+
 export function buildPiRpcLaunch(input: {
   readonly launchArgs: ReadonlyArray<string>;
   readonly environment: NodeJS.ProcessEnv;
   readonly mcpSession: McpProviderSessionConfig | undefined;
   readonly extensionPath: string | undefined;
+  readonly mcpServersPath?: string | undefined;
   readonly sessionPath?: string | undefined;
   readonly ephemeral?: boolean;
   // T3 stops these processes as soon as they answer. They run --offline because Pi's startup
@@ -303,6 +382,7 @@ export function buildPiRpcLaunch(input: {
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_MCP_BROWSER_TOOLS_ENV];
   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
+  delete environment[T3_PI_MCP_SERVERS_PATH_ENV];
 
   return {
     args,
@@ -326,6 +406,9 @@ export function buildPiRpcLaunch(input: {
               input.mcpSession.authorizationHeader,
             ),
           }
+        : {}),
+      ...(hasT3Mcp && input.mcpServersPath !== undefined
+        ? { [T3_PI_MCP_SERVERS_PATH_ENV]: input.mcpServersPath }
         : {}),
     },
   };

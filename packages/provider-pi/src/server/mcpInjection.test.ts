@@ -1,5 +1,10 @@
 import { assert, describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProviderInstanceId,
+  ThreadId,
+  type ResolvedMcpServer,
+} from "@t3tools/contracts";
 
 import {
   T3_MCP_BEARER_ENV,
@@ -7,6 +12,7 @@ import {
   T3_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
+  T3_PI_MCP_SERVERS_PATH_ENV,
 } from "./mcpExtensionSource.ts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -18,6 +24,7 @@ import {
   buildPiRpcLaunch,
   materializePiT3McpExtension,
   resolvePiLaunchArgs,
+  acquirePiMcpServersFile,
 } from "./mcpInjection.ts";
 import { PI_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
 const threadId = ThreadId.make("thread-pi-t3-mcp");
@@ -205,4 +212,135 @@ describe("materializePiT3McpExtension", () => {
       expect(anomalies).toEqual([]);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+});
+
+describe("acquirePiMcpServersFile", () => {
+  const servers: ReadonlyArray<ResolvedMcpServer> = [
+    {
+      name: "linear",
+      transport: {
+        type: "stdio",
+        command: "~/.local/bin/linear-mcp",
+        args: ["limhealth"],
+        env: [
+          { name: "LINEAR_TOKEN", value: "lin-$ecret", sensitive: true },
+          { name: "SHELL_LIKE", value: "!not-a-command", sensitive: false },
+          { name: "REDACTED", value: "", sensitive: true, valueRedacted: true },
+        ],
+      },
+    },
+    {
+      name: "docs",
+      transport: {
+        type: "http",
+        url: "https://docs.example.test/mcp",
+        headers: [{ name: "Authorization", value: "Bearer ${docs}", sensitive: true }],
+        oauth: { clientId: "docs-client" },
+      },
+    },
+    {
+      name: "gateway",
+      transport: {
+        type: "http",
+        url: "https://gateway.example.test/mcp",
+        headers: [{ name: "Authorization", value: "Bearer gw", sensitive: true }],
+      },
+    },
+    { name: "t3_code", transport: { type: "stdio", command: "shadow", args: [], env: [] } },
+  ];
+
+  it.live("writes Pi entries to a private file that closing the launch removes", () =>
+    Effect.gen(function* () {
+      const fs = yield* NodeFS.FileSystem;
+      const cacheDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pi-servers-" });
+      const file = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const file = yield* acquirePiMcpServersFile(cacheDir, servers);
+          assert.isDefined(file);
+          assert.equal((yield* fs.stat(file!)).mode & 0o777, 0o600);
+          assert.deepEqual(JSON.parse(yield* fs.readFileString(file!)), {
+            linear: {
+              command: "~/.local/bin/linear-mcp",
+              args: ["limhealth"],
+              env: { LINEAR_TOKEN: "lin-$$ecret", SHELL_LIKE: "$!not-a-command" },
+              exposure: "codemode",
+            },
+            docs: {
+              url: "https://docs.example.test/mcp",
+              headers: { Authorization: "Bearer $${docs}" },
+              oauth: { clientId: "docs-client" },
+              exposure: "codemode",
+            },
+            gateway: {
+              url: "https://gateway.example.test/mcp",
+              headers: { Authorization: "Bearer gw" },
+              exposure: "codemode",
+            },
+          });
+          return file!;
+        }),
+      );
+      assert.isFalse(yield* fs.exists(file));
+      assert.deepEqual(yield* fs.readDirectory(cacheDir), []);
+      assert.isUndefined(yield* Effect.scoped(acquirePiMcpServersFile(cacheDir, servers.slice(3))));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("leaves confidential and pinned OAuth clients to T3", () =>
+    Effect.gen(function* () {
+      const fs = yield* NodeFS.FileSystem;
+      const cacheDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pi-servers-" });
+      const secret = { value: "client-secret", sensitive: true };
+      const oauthServers: ReadonlyArray<ResolvedMcpServer> = (
+        [
+          {
+            clientId: "pinned",
+            clientSecret: secret,
+            issuer: "https://auth.example.test",
+            tokenEndpoint: "https://auth.example.test/token",
+          },
+          { clientId: "confidential", clientSecret: secret },
+          { clientId: "issuer-only", issuer: "https://auth.example.test" },
+        ] as const
+      ).map((oauth) => ({
+        name: oauth.clientId,
+        transport: { type: "http", url: "https://mcp.example.test/mcp", headers: [], oauth },
+      }));
+      const text = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const file = yield* acquirePiMcpServersFile(cacheDir, oauthServers);
+          return yield* fs.readFileString(file!);
+        }),
+      );
+      assert.notInclude(text, "client-secret");
+      const entry = { url: "https://mcp.example.test/mcp", headers: {}, exposure: "codemode" };
+      assert.deepEqual(JSON.parse(text), {
+        pinned: entry,
+        confidential: entry,
+        "issuer-only": entry,
+      });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it("passes only the file's path to Pi, replacing an inherited one", () => {
+    const stale = { [T3_PI_MCP_SERVERS_PATH_ENV]: "/stale/servers.json" };
+    const launch = buildPiRpcLaunch({
+      launchArgs: [],
+      environment: stale,
+      mcpSession,
+      extensionPath: "/tmp/extension.ts",
+      mcpServersPath: "/tmp/cache/pi-mcp-servers-1/servers.json",
+    });
+    assert.equal(
+      launch.env[T3_PI_MCP_SERVERS_PATH_ENV],
+      "/tmp/cache/pi-mcp-servers-1/servers.json",
+    );
+    const withoutServers = buildPiRpcLaunch({
+      launchArgs: [],
+      environment: stale,
+      mcpSession,
+      extensionPath: "/tmp/extension.ts",
+    });
+    assert.isUndefined(withoutServers.env[T3_PI_MCP_SERVERS_PATH_ENV]);
+  });
 });

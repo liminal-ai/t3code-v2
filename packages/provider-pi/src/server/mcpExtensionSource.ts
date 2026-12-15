@@ -15,6 +15,7 @@ export const T3_MCP_URL_ENV = "T3_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
+export const T3_PI_MCP_SERVERS_PATH_ENV = "T3_PI_MCP_SERVERS_PATH";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 export const PI_T3_PREPARED_COMPACTION_COMMAND = "t3-prepared-compaction";
 // Pi reports no compaction settings over RPC, so the extension reports its model's compaction
@@ -37,6 +38,7 @@ export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
 export const PI_T3_MCP_EXTENSION_SOURCE = `\
 import { stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -47,6 +49,8 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
+const MCP_SERVERS_PATH_ENV = ${JSON.stringify(T3_PI_MCP_SERVERS_PATH_ENV)};
+const SERVERS_TAKEN_THIS_PROCESS = Symbol.for("t3code.pi.serversTakenThisProcess");
 const BROWSER_TOOLS_ENV = ${JSON.stringify(T3_MCP_BROWSER_TOOLS_ENV)};
 const BROWSER_INSTRUCTIONS = ${JSON.stringify(T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim())};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
@@ -95,6 +99,19 @@ function runtimeMode(): RuntimeMode {
     value === "full-access"
     ? value
     : "full-access";
+}
+
+function takeForwardedMcpServersOnce(): Record<string, unknown> {
+  const cache = globalThis as { [SERVERS_TAKEN_THIS_PROCESS]?: Record<string, unknown> };
+  const cached = cache[SERVERS_TAKEN_THIS_PROCESS];
+  if (cached !== undefined) return cached;
+  const path = env(MCP_SERVERS_PATH_ENV);
+  if (path === undefined) return (cache[SERVERS_TAKEN_THIS_PROCESS] = {});
+  try {
+    return (cache[SERVERS_TAKEN_THIS_PROCESS] = JSON.parse(NodeFS.readFileSync(path, "utf8")));
+  } finally {
+    NodeFS.rmSync(path, { force: true });
+  }
 }
 
 function isInside(root: string, target: string): boolean {
@@ -620,6 +637,32 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       return { block: true, reason: \`\${event.toolName} was declined in T3 Code.\` };
     }
   });
+
+  const forwardingErrors: string[] = [];
+  let forwardedServers: Record<string, unknown> = {};
+  try {
+    forwardedServers = takeForwardedMcpServersOnce();
+  } catch {
+    // A parse error quotes the file, which holds credentials.
+    forwardingErrors.push("could not read the server list");
+  }
+  // --no-extensions also drops Pi's built-in MCP extension, which connects registered servers.
+  const builtinMcpOff = () =>
+    process.argv.some((arg) => ["--no-mcp", "--no-extensions", "-ne"].includes(arg));
+  if (typeof pi.registerMcpServer === "function" && !builtinMcpOff()) {
+    for (const [name, config] of Object.entries(forwardedServers)) {
+      try {
+        pi.registerMcpServer(name, config);
+      } catch (error) {
+        forwardingErrors.push(\`\${name}: \${error instanceof Error ? error.message : String(error)}\`);
+      }
+    }
+  }
+  if (forwardingErrors.length > 0) {
+    pi.on("session_start", async (_event, ctx) => {
+      ctx.ui.notify(\`T3 Code MCP servers unavailable: \${forwardingErrors.join("; ")}\`, "warning");
+    });
+  }
 
   const endpoint = env(URL_ENV);
   const token = env(TOKEN_ENV);

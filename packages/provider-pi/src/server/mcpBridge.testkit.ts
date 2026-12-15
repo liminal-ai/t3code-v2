@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Executes the shipped Pi extension at its native JavaScript boundary.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
@@ -64,9 +65,13 @@ export async function loadMcpBridge(
     readonly allowsTool?: (name: string) => boolean;
     readonly runtimeMode?: string;
     readonly inputSchema?: Record<string, unknown>;
+    readonly env?: Record<string, string>;
+    readonly argv?: ReadonlyArray<string>;
+    readonly registerMcpServer?: (name: string, config: Record<string, unknown>) => void;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
+  const handlersInOrder: Array<{ readonly name: string; readonly handler: AgentStartHook }> = [];
   const tools: RegisteredTool[] = [];
   const requests: Array<{ readonly method: string; readonly params?: unknown }> = [];
   let activeTools = ["read"];
@@ -101,9 +106,11 @@ export async function loadMcpBridge(
       "async function",
     ),
   );
-  await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
+  const context = NodeVM.createContext({
     process: {
+      argv: options.argv ?? [],
       env: {
+        ...options.env,
         T3_MCP_BROWSER_TOOLS: options.browserToolsAvailable ? "1" : "0",
         T3_MCP_URL: "http://fixture.invalid/mcp",
         T3_MCP_BEARER_TOKEN: "fixture-token",
@@ -113,6 +120,7 @@ export async function loadMcpBridge(
     },
     AbortSignal,
     NodeCrypto,
+    NodeFS,
     NodePath,
     Type: { Unsafe: (schema: unknown) => schema },
     fetch: async (
@@ -142,7 +150,10 @@ export async function loadMcpBridge(
       });
     },
     pi: {
-      on: (name: string, handler: AgentStartHook) => handlers.set(name, handler),
+      on: (name: string, handler: AgentStartHook) => {
+        handlers.set(name, handler);
+        handlersInOrder.push({ name, handler });
+      },
       registerCommand: () => {},
       registerTool: (tool: RegisteredTool) => {
         if (options.allowsTool && !options.allowsTool(tool.name)) return;
@@ -173,13 +184,18 @@ export async function loadMcpBridge(
       ],
       ...(options.modern
         ? {
-            registerMcpServer: (name: string, config: Record<string, unknown>) =>
-              servers.push({ name, config }),
+            registerMcpServer: (name: string, config: Record<string, unknown>) => {
+              options.registerMcpServer?.(name, config);
+              servers.push({ name, config });
+            },
             unregisterMcpServer: () => servers.splice(0),
           }
         : {}),
     },
   });
+  NodeVM.runInContext(source, context);
+  const load = () => NodeVM.runInContext("t3McpExtension(pi)", context) as Promise<void>;
+  await load();
   const exposureOf = (name: string) =>
     tools.find((tool) => tool.name === name)?.exposure ?? "direct";
   // Pi resolves model tool calls against the active, non-hidden tools only.
@@ -225,6 +241,12 @@ export async function loadMcpBridge(
     },
     setBridgeSourcePath: (path: string) => {
       bridgeSourcePath = path;
+    },
+    reload: load,
+    emit: async (name: string, event: unknown, ctx: unknown) => {
+      for (const listener of handlersInOrder.filter((candidate) => candidate.name === name)) {
+        await (listener.handler as (event: unknown, ctx: unknown) => unknown)(event, ctx);
+      }
     },
     requests,
     servers,
