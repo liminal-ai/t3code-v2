@@ -1556,6 +1556,74 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("hands Pi the thread's MCP servers in a private file that outlives no launch", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const host = yield* ProviderHost.ProviderHost;
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      const secret = "linear-api-secret";
+      yield* sessions.set({
+        environmentId: EnvironmentId.make("environment-pi-mcp"),
+        threadId: THREAD_ID,
+        providerSessionId: "mcp-session-pi",
+        providerInstanceId: PI_INSTANCE_ID,
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer secret-pi-token",
+        browserToolsAvailable: true,
+        tools: {
+          servers: [
+            {
+              name: "linear",
+              transport: {
+                type: "stdio",
+                command: "linear-mcp",
+                args: ["limhealth"],
+                env: [{ name: "LINEAR_API_KEY", value: secret, sensitive: true }],
+              },
+            },
+          ],
+          disabledSkills: [],
+          fingerprint: "linear",
+        },
+      });
+      const serverFiles = Effect.map(
+        fs.readDirectory(host.paths.providerStatusCacheDir),
+        (entries) => entries.filter((entry) => entry.startsWith("pi-mcp-servers-")),
+      );
+
+      const fake = yield* makeFakePi;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* openRuntime(fake);
+          const spawn = fake.lastSpawn();
+          const path = spawn.env.T3_PI_MCP_SERVERS_PATH;
+          if (typeof path !== "string") return assert.fail("Pi got no MCP servers file");
+          assert.equal((yield* fs.stat(path)).mode & 0o777, 0o600);
+          assert.deepEqual(JSON.parse(yield* fs.readFileString(path)).linear, {
+            command: "linear-mcp",
+            args: ["limhealth"],
+            env: { LINEAR_API_KEY: secret },
+            exposure: "codemode",
+          });
+          assert.notInclude(JSON.stringify(spawn), secret);
+        }),
+      );
+      assert.deepEqual(yield* serverFiles, []);
+
+      const failing: FakePi = {
+        ...fake,
+        spawner: ChildProcessSpawner.make(() =>
+          Effect.fail(
+            PlatformError.systemError({ _tag: "NotFound", module: "test", method: "spawn" }),
+          ),
+        ),
+      };
+      const exit = yield* Effect.exit(Effect.scoped(openRuntime(failing)));
+      assert.isTrue(Exit.isFailure(exit));
+      assert.deepEqual(yield* serverFiles, []);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect(
     "resumes a persisted session at spawn without replacing it or clearing model selection",
     () =>

@@ -81,6 +81,7 @@ import {
 import {
   buildPiRpcLaunch,
   materializePiT3McpExtension,
+  acquirePiMcpServersFile,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
 import {
@@ -570,6 +571,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const startConnection = Effect.fnUntraced(function* (sessionPath?: string) {
         const connectionScope = yield* Scope.fork(scope, "sequential");
         return yield* Effect.gen(function* () {
+          const mcpServersPath =
+            mcpSession === undefined
+              ? undefined
+              : yield* acquirePiMcpServersFile(
+                  host.paths.providerStatusCacheDir,
+                  mcpSession.tools?.servers ?? [],
+                ).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
           const launch = buildPiRpcLaunch({
             launchArgs: resolvedLaunchArgs.args,
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
@@ -579,6 +587,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             ),
             mcpSession,
             extensionPath,
+            mcpServersPath,
             sessionPath,
             runtimeMode: input.runtimePolicy.runtimeMode,
           });

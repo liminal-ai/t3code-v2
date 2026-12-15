@@ -994,3 +994,95 @@ describe("Pi skill references", () => {
     }
   });
 });
+
+describe("Pi forwarded MCP servers", () => {
+  const servers = {
+    linear: { command: "linear-mcp", args: ["limhealth"], env: {}, exposure: "codemode" },
+    docs: {
+      url: "https://docs.example.test/mcp",
+      headers: { Authorization: "Bearer docs-secret" },
+      exposure: "codemode",
+    },
+  };
+
+  const writeServers = async (contents: string) => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pi-forwarded-"));
+    const file = NodePath.join(directory, "servers.json");
+    await NodeFSP.writeFile(file, contents, { mode: 0o600 });
+    return { directory, file };
+  };
+
+  const exists = (file: string) =>
+    NodeFSP.access(file).then(
+      () => true,
+      () => false,
+    );
+
+  it("registers every server with Pi, deletes the file, and registers again on reload", async () => {
+    const { directory, file } = await writeServers(JSON.stringify(servers));
+    try {
+      const bridge = await loadMcpBridge({ modern: true, env: { T3_PI_MCP_SERVERS_PATH: file } });
+      assert.deepEqual(bridge.servers, [
+        { name: "linear", config: servers.linear },
+        { name: "docs", config: servers.docs },
+      ]);
+      assert.isFalse(await exists(file));
+      await bridge.reload();
+      assert.deepEqual(
+        bridge.servers.map((server) => server.name),
+        ["linear", "docs", "linear", "docs"],
+      );
+      assert.isTrue(bridge.tools.some((tool) => tool.name === "mcp__t3-code__delegate_task"));
+    } finally {
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("deletes the file without registering on Pi without registerMcpServer or with --no-mcp", async () => {
+    for (const options of [{ modern: false }, { modern: true, argv: ["--no-mcp"] }]) {
+      const { directory, file } = await writeServers(JSON.stringify(servers));
+      try {
+        const bridge = await loadMcpBridge({ ...options, env: { T3_PI_MCP_SERVERS_PATH: file } });
+        assert.deepEqual(bridge.servers, []);
+        assert.isFalse(await exists(file));
+        assert.isTrue(bridge.tools.some((tool) => tool.name === "mcp__t3-code__delegate_task"));
+      } finally {
+        await NodeFSP.rm(directory, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("keeps the other servers and the bridge when Pi rejects one, and never echoes the file", async () => {
+    const { directory, file } = await writeServers(JSON.stringify(servers));
+    const unreadable = await writeServers('{"docs": "Bearer docs-secret"');
+    try {
+      const notices: string[] = [];
+      const ctx = { ui: { notify: (message: string) => notices.push(message) } };
+      const bridge = await loadMcpBridge({
+        modern: true,
+        env: { T3_PI_MCP_SERVERS_PATH: file },
+        registerMcpServer: (name) => {
+          if (name === "linear") throw new Error('MCP server "linear" is already registered');
+        },
+      });
+      assert.deepEqual(
+        bridge.servers.map((server) => server.name),
+        ["docs"],
+      );
+      assert.isTrue(bridge.tools.some((tool) => tool.name === "mcp__t3-code__delegate_task"));
+
+      const rejected = await loadMcpBridge({
+        modern: true,
+        env: { T3_PI_MCP_SERVERS_PATH: unreadable.file },
+      });
+      await rejected.emit("session_start", {}, ctx);
+      assert.deepEqual(rejected.servers, []);
+      assert.isFalse(await exists(unreadable.file));
+      assert.include(notices.join("\n"), "could not read the server list");
+      assert.notInclude(notices.join("\n"), "docs-secret");
+    } finally {
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+      await NodeFSP.rm(unreadable.directory, { recursive: true, force: true });
+    }
+  });
+});
