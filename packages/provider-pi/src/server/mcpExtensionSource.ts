@@ -646,7 +646,10 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     // A parse error quotes the file, which holds credentials.
     forwardingErrors.push("could not read the server list");
   }
-  if (typeof pi.registerMcpServer === "function" && !process.argv.includes("--no-mcp")) {
+  // --no-extensions also drops Pi's built-in MCP extension, which connects registered servers.
+  const builtinMcpOff = () =>
+    process.argv.some((arg) => ["--no-mcp", "--no-extensions", "-ne"].includes(arg));
+  if (typeof pi.registerMcpServer === "function" && !builtinMcpOff()) {
     for (const [name, config] of Object.entries(forwardedServers)) {
       try {
         pi.registerMcpServer(name, config);

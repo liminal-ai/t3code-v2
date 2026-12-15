@@ -1038,8 +1038,13 @@ describe("Pi forwarded MCP servers", () => {
     }
   });
 
-  it("deletes the file without registering on Pi without registerMcpServer or with --no-mcp", async () => {
-    for (const options of [{ modern: false }, { modern: true, argv: ["--no-mcp"] }]) {
+  it("deletes the file without registering when Pi cannot connect the servers", async () => {
+    for (const options of [
+      { modern: false },
+      { modern: true, argv: ["--no-mcp"] },
+      { modern: true, argv: ["--no-extensions"] },
+      { modern: true, argv: ["-ne"] },
+    ]) {
       const { directory, file } = await writeServers(JSON.stringify(servers));
       try {
         const bridge = await loadMcpBridge({ ...options, env: { T3_PI_MCP_SERVERS_PATH: file } });
