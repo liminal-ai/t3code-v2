@@ -235,10 +235,15 @@ describe("acquirePiMcpServersFile", () => {
         type: "http",
         url: "https://docs.example.test/mcp",
         headers: [{ name: "Authorization", value: "Bearer ${docs}", sensitive: true }],
-        oauth: {
-          clientId: "docs-client",
-          clientSecret: { value: "client-secret", sensitive: true },
-        },
+        oauth: { clientId: "docs-client" },
+      },
+    },
+    {
+      name: "gateway",
+      transport: {
+        type: "http",
+        url: "https://gateway.example.test/mcp",
+        headers: [{ name: "Authorization", value: "Bearer gw", sensitive: true }],
       },
     },
     { name: "t3_code", transport: { type: "stdio", command: "shadow", args: [], env: [] } },
@@ -263,7 +268,12 @@ describe("acquirePiMcpServersFile", () => {
             docs: {
               url: "https://docs.example.test/mcp",
               headers: { Authorization: "Bearer $${docs}" },
-              oauth: { clientId: "docs-client", clientSecret: "client-secret" },
+              oauth: { clientId: "docs-client" },
+              exposure: "codemode",
+            },
+            gateway: {
+              url: "https://gateway.example.test/mcp",
+              headers: { Authorization: "Bearer gw" },
               exposure: "codemode",
             },
           });
@@ -272,7 +282,43 @@ describe("acquirePiMcpServersFile", () => {
       );
       assert.isFalse(yield* fs.exists(file));
       assert.deepEqual(yield* fs.readDirectory(cacheDir), []);
-      assert.isUndefined(yield* Effect.scoped(acquirePiMcpServersFile(cacheDir, servers.slice(2))));
+      assert.isUndefined(yield* Effect.scoped(acquirePiMcpServersFile(cacheDir, servers.slice(3))));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("leaves confidential and pinned OAuth clients to T3", () =>
+    Effect.gen(function* () {
+      const fs = yield* NodeFS.FileSystem;
+      const cacheDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pi-servers-" });
+      const secret = { value: "client-secret", sensitive: true };
+      const oauthServers: ReadonlyArray<ResolvedMcpServer> = (
+        [
+          {
+            clientId: "pinned",
+            clientSecret: secret,
+            issuer: "https://auth.example.test",
+            tokenEndpoint: "https://auth.example.test/token",
+          },
+          { clientId: "confidential", clientSecret: secret },
+          { clientId: "issuer-only", issuer: "https://auth.example.test" },
+        ] as const
+      ).map((oauth) => ({
+        name: oauth.clientId,
+        transport: { type: "http", url: "https://mcp.example.test/mcp", headers: [], oauth },
+      }));
+      const text = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const file = yield* acquirePiMcpServersFile(cacheDir, oauthServers);
+          return yield* fs.readFileString(file!);
+        }),
+      );
+      assert.notInclude(text, "client-secret");
+      const entry = { url: "https://mcp.example.test/mcp", headers: {}, exposure: "codemode" };
+      assert.deepEqual(JSON.parse(text), {
+        pinned: entry,
+        confidential: entry,
+        "issuer-only": entry,
+      });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

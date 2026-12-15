@@ -1,6 +1,7 @@
 import {
   mcpServerVariableRecord,
   trimUnescapedCliArgEdges,
+  type McpServerOAuth,
   type ResolvedMcpServer,
 } from "@t3tools/contracts";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
@@ -267,6 +268,17 @@ function piLiterals(record: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.entries(record).map(([key, value]) => [key, piLiteral(value)]));
 }
 
+// Pi's OAuth follows whatever endpoints discovery names, so it can't keep T3's issuer,
+// token-endpoint and origin pins; a client with a secret or a pin signs in only through T3.
+function isPiPublicOAuthClient(oauth: McpServerOAuth | undefined): oauth is McpServerOAuth {
+  return (
+    oauth !== undefined &&
+    oauth.clientSecret === undefined &&
+    oauth.issuer === undefined &&
+    oauth.tokenEndpoint === undefined
+  );
+}
+
 const sharesBridgeNamespace = (name: string) => name.replaceAll("-", "_") === "t3_code";
 
 const CODEMODE_AND_TOOL_SEARCH_EXPOSURE = "codemode";
@@ -289,16 +301,9 @@ function piMcpServerConfigs(
           : {
               url: transport.url,
               headers: piLiterals(mcpServerVariableRecord(transport.headers)),
-              ...(transport.oauth === undefined
-                ? {}
-                : {
-                    oauth: {
-                      clientId: transport.oauth.clientId,
-                      ...(transport.oauth.clientSecret?.value
-                        ? { clientSecret: piLiteral(transport.oauth.clientSecret.value) }
-                        : {}),
-                    },
-                  }),
+              ...(isPiPublicOAuthClient(transport.oauth)
+                ? { oauth: { clientId: transport.oauth.clientId } }
+                : {}),
               exposure: CODEMODE_AND_TOOL_SEARCH_EXPOSURE,
             },
       ]),
