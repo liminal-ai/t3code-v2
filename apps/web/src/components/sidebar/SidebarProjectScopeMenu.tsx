@@ -16,6 +16,7 @@ import {
   useState,
 } from "react";
 
+import { ProjectArtifactsButton } from "~/fork/artifacts/projectEntry";
 import { useOrderWhileOpen } from "~/hooks/useOrderWhileOpen";
 import { useProjectPin } from "~/hooks/useProjectGroupUpdate";
 import { shortcutLabelForCommand } from "~/keybindings";
@@ -75,6 +76,7 @@ export interface SidebarProjectScopeMenuProps {
   readonly onSetProjectScopeKeys: (keys: readonly string[]) => void;
   readonly onToggleProjectScopeKey: (key: string) => void;
   readonly onOpenProjectSettings: (projectGroup: SidebarProjectSnapshot) => void;
+  readonly onOpenProjectArtifacts: (projectGroup: SidebarProjectSnapshot) => void;
   readonly onOpenAddProject: () => void;
 }
 
@@ -93,6 +95,7 @@ export function SidebarProjectScopeMenu({
   onSetProjectScopeKeys,
   onToggleProjectScopeKey,
   onOpenProjectSettings,
+  onOpenProjectArtifacts,
   onOpenAddProject,
 }: SidebarProjectScopeMenuProps) {
   const gt = useGT();
@@ -163,13 +166,14 @@ export function SidebarProjectScopeMenu({
   const handleProjectSettings = (
     event: ReactMouseEvent<HTMLElement> | ReactKeyboardEvent<HTMLInputElement>,
     projectGroup: SidebarProjectSnapshot,
+    open = onOpenProjectSettings,
   ) => {
     event.preventDefault();
     event.stopPropagation();
     suppressNextScopeChangeRef.current = true;
     combobox.clearHighlight();
     dispatchMenu({ type: "project-settings-opened" });
-    onOpenProjectSettings(projectGroup);
+    open(projectGroup);
   };
 
   const commitKeySelection = (key: string) => {
@@ -417,19 +421,29 @@ export function SidebarProjectScopeMenu({
                       ) : null
                     }
                     settings={
-                      <Button
-                        size="icon-xs"
-                        variant="ghost-muted"
-                        tabIndex={-1}
-                        aria-hidden="true"
-                        title={gt`Project settings for ${{ project: project.displayName }}`}
-                        onPointerDown={(event) => event.stopPropagation()}
-                        onClick={(event) => {
-                          handleProjectSettings(event, project);
-                        }}
-                      >
-                        <SettingsIcon className="size-3.5" />
-                      </Button>
+                      <>
+                        {project.isScratch ? null : (
+                          <ProjectArtifactsButton
+                            projectName={project.displayName}
+                            onClick={(event) =>
+                              handleProjectSettings(event, project, onOpenProjectArtifacts)
+                            }
+                          />
+                        )}
+                        <Button
+                          size="icon-xs"
+                          variant="ghost-muted"
+                          tabIndex={-1}
+                          aria-hidden="true"
+                          title={gt`Project settings for ${{ project: project.displayName }}`}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            handleProjectSettings(event, project);
+                          }}
+                        >
+                          <SettingsIcon className="size-3.5" />
+                        </Button>
+                      </>
                     }
                   />
                 ) : (

@@ -279,6 +279,8 @@ import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { SidebarProjectScopeMenu } from "./sidebar/SidebarProjectScopeMenu";
+import { openGroupArtifacts } from "../fork/artifacts/openFromApp";
+import { PROJECT_ARTIFACTS_MENU_ITEM } from "../fork/artifacts/projectEntry";
 import {
   composerDraftHasUserContent,
   DraftId,
@@ -1308,6 +1310,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       });
     },
   );
+  const openProjectArtifacts = useStableCallback((group: SidebarProjectSnapshot) =>
+    openGroupArtifacts(group, routeThreadRef),
+  );
   const { canPinProjectGroup: canPinProject, setProjectGroupPinned } = useProjectPin();
   const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
     if (isMobile) setOpenMobile(false);
@@ -1335,6 +1340,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             [
               { id: "new-thread", label: gt`New thread` },
               { id: "copy-path", label: gt`Copy path` },
+              ...(group.isScratch ? [] : [PROJECT_ARTIFACTS_MENU_ITEM]),
               ...(canPinProject(group)
                 ? [
                     group.pinned
@@ -1355,6 +1361,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "copy-path":
             copyPathToClipboard(group.workspaceRoot, { path: group.workspaceRoot });
+            return;
+          case PROJECT_ARTIFACTS_MENU_ITEM.id:
+            openProjectArtifacts(group);
             return;
           case "pin":
           case "unpin":
@@ -3573,6 +3582,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   onSetProjectScopeKeys={setProjectScopeKeys}
                   onToggleProjectScopeKey={toggleProjectScopeKey}
                   onOpenProjectSettings={openProjectSettings}
+                  onOpenProjectArtifacts={openProjectArtifacts}
                   onOpenAddProject={openAddProjectCommandPalette}
                 />
               }
