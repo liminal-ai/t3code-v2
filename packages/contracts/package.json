@@ -18,6 +18,10 @@
     "./relay": {
       "types": "./src/relay.ts",
       "import": "./src/relay.ts"
+    },
+    "./fork/artifacts": {
+      "types": "./src/fork/artifacts.ts",
+      "import": "./src/fork/artifacts.ts"
     }
   },
   "scripts": {

@@ -1,0 +1,161 @@
+import * as RpcSchema from "effect/rpc/RpcSchema";
+import * as Schema from "effect/Schema";
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
+} from "../auth.ts";
+import {
+  ArtifactError,
+  ArtifactEvent,
+  ArtifactListInput,
+  ArtifactSummary,
+  FORK_ARTIFACTS_RPCS,
+  FORK_ARTIFACTS_RPC_SCOPES,
+  FORK_ARTIFACTS_WS_METHODS,
+  artifactDirectPath,
+  artifactViewerPath,
+  decodeArtifactPathSegments,
+  encodeArtifactPathSegments,
+} from "./artifacts.ts";
+
+const decodeListInput = Schema.decodeUnknownExit(ArtifactListInput);
+const decodeEvent = Schema.decodeUnknownSync(ArtifactEvent);
+const decodeSummary = Schema.decodeUnknownExit(ArtifactSummary);
+
+describe("artifact links", () => {
+  it("encodes each path segment and keeps the slashes between them", () => {
+    expect(encodeArtifactPathSegments("trips/florida trip/100% done?.md")).toBe(
+      "trips/florida%20trip/100%25%20done%3F.md",
+    );
+    expect(encodeArtifactPathSegments("a#b/c&d")).toBe("a%23b/c%26d");
+  });
+
+  it("round-trips unicode, reserved, and percent characters", () => {
+    for (const path of [
+      "trips/florida/packing-checklist.md",
+      "notes/été/résumé #2.md",
+      "a/b%20c/d?e=f&g",
+      "emoji/🌴 beach.png",
+    ]) {
+      expect(decodeArtifactPathSegments(encodeArtifactPathSegments(path))).toBe(path);
+    }
+  });
+
+  it("builds viewer and direct paths from the project id and relative path", () => {
+    expect(artifactViewerPath("family", "trips/florida/trip-companion")).toBe(
+      "/artifacts/family/trips/florida/trip-companion",
+    );
+    expect(artifactDirectPath("family", "trips/florida/packing list.md")).toBe(
+      "/api/artifacts/direct/family/trips/florida/packing%20list.md",
+    );
+    expect(artifactViewerPath("a/b", "x.md")).toBe("/artifacts/a%2Fb/x.md");
+  });
+});
+
+describe("artifact schemas", () => {
+  it("bounds the list limit to 1 through 500", () => {
+    const base = { projectId: "family", scope: "project" };
+    expect(decodeListInput({ ...base, limit: 500 })._tag).toBe("Success");
+    expect(decodeListInput({ ...base, limit: 501 })._tag).toBe("Failure");
+    expect(decodeListInput({ ...base, limit: 0 })._tag).toBe("Failure");
+    expect(decodeListInput({ ...base, scope: "everything" })._tag).toBe("Failure");
+  });
+
+  it("accepts a site summary with its file count and entry path", () => {
+    const summary = {
+      key: "art_1",
+      artifactId: "art_1",
+      projectId: "family",
+      path: "trips/florida/trip-companion",
+      folder: "trips/florida",
+      title: "Trip Companion",
+      description: null,
+      kind: "site",
+      mimeType: "text/html",
+      sizeBytes: 2048,
+      fileCount: 4,
+      entryPath: "trips/florida/trip-companion/index.html",
+      updatedAt: "2026-12-24T00:00:00.000Z",
+      revision: null,
+      attachedToThread: false,
+      attachedThreadIds: [],
+      viewerPath: artifactViewerPath("family", "trips/florida/trip-companion"),
+      directPath: artifactDirectPath("family", "trips/florida/trip-companion"),
+    };
+    expect(decodeSummary(summary)._tag).toBe("Success");
+    expect(decodeSummary({ ...summary, kind: "folder" })._tag).toBe("Failure");
+  });
+
+  it("decodes both changed and present events", () => {
+    expect(
+      decodeEvent({ type: "changed", projectId: "family", reason: "moved", path: "a.md" }),
+    ).toEqual({ type: "changed", projectId: "family", reason: "moved", path: "a.md" });
+    const present = {
+      type: "present",
+      projectId: "family",
+      threadId: "thread-1",
+      artifactKey: "art_1",
+      path: "a.md",
+      title: "A",
+      kind: "markdown",
+      presentedBy: { kind: "agent", label: "Patrick", threadId: "thread-1" },
+      requestedAt: "2026-12-24T00:00:00.000Z",
+    };
+    expect(decodeEvent(present)).toEqual(present);
+    expect(() => decodeEvent({ ...present, type: "shown" })).toThrow();
+  });
+
+  it("carries the current revision and content on a conflict", () => {
+    const error = new ArtifactError({
+      code: "revision_conflict",
+      message: "Changed since you read it.",
+      currentRevision: "abc1234",
+      currentContent: "# New",
+    });
+    expect(error._tag).toBe("ArtifactError");
+    expect(error.code).toBe("revision_conflict");
+    expect(error.currentRevision).toBe("abc1234");
+  });
+});
+
+describe("artifact rpc surface", () => {
+  it("defines one rpc and one scope per method", () => {
+    const methods = Object.values(FORK_ARTIFACTS_WS_METHODS);
+    expect(FORK_ARTIFACTS_RPCS.map((rpc) => rpc._tag).toSorted()).toEqual(methods.toSorted());
+    expect(Object.keys(FORK_ARTIFACTS_RPC_SCOPES).toSorted()).toEqual(methods.toSorted());
+  });
+
+  it("reads with the read scope, mutates with operate, and sets the org with settings write", () => {
+    const reads = ["list", "get", "history", "deliveryGrant", "getRemote", "subscribe"] as const;
+    for (const method of reads) {
+      expect(FORK_ARTIFACTS_RPC_SCOPES[FORK_ARTIFACTS_WS_METHODS[method]]).toBe(
+        AuthOrchestrationReadScope,
+      );
+    }
+    expect(FORK_ARTIFACTS_RPC_SCOPES[FORK_ARTIFACTS_WS_METHODS.setDefaultGithubOrg]).toBe(
+      AuthSettingsWriteScope,
+    );
+    const mutations = Object.keys(FORK_ARTIFACTS_WS_METHODS).filter(
+      (method) => !(reads as ReadonlyArray<string>).includes(method),
+    );
+    for (const method of mutations.filter((name) => name !== "setDefaultGithubOrg")) {
+      expect(
+        FORK_ARTIFACTS_RPC_SCOPES[
+          FORK_ARTIFACTS_WS_METHODS[method as keyof typeof FORK_ARTIFACTS_WS_METHODS]
+        ],
+      ).toBe(AuthOrchestrationOperateScope);
+    }
+  });
+
+  it("streams subscribe events", () => {
+    const subscribe = FORK_ARTIFACTS_RPCS.find(
+      (rpc) => rpc._tag === FORK_ARTIFACTS_WS_METHODS.subscribe,
+    );
+    expect(subscribe !== undefined && RpcSchema.isStreamSchema(subscribe.successSchema)).toBe(true);
+    const list = FORK_ARTIFACTS_RPCS.find((rpc) => rpc._tag === FORK_ARTIFACTS_WS_METHODS.list);
+    expect(list !== undefined && RpcSchema.isStreamSchema(list.successSchema)).toBe(false);
+  });
+});

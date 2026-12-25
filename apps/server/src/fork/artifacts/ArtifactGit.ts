@@ -1,0 +1,672 @@
+import {
+  ArtifactError,
+  type ArtifactActor,
+  type ArtifactHistoryEntry,
+  type ArtifactSyncDirection,
+} from "@t3tools/contracts/fork/artifacts";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
+
+import * as ProcessRunner from "../../processRunner.ts";
+import { describeCause, toStorageError } from "./ArtifactPaths.ts";
+
+export interface ArtifactCommandInput {
+  readonly command: "git" | "gh";
+  readonly args: ReadonlyArray<string>;
+  readonly cwd: string;
+  readonly timeoutMs?: number;
+}
+
+export interface ArtifactCommandResult {
+  readonly exitCode: number;
+  readonly stdout: Uint8Array;
+  readonly stderr: string;
+}
+
+export class ArtifactCommandRunner extends Context.Service<
+  ArtifactCommandRunner,
+  {
+    readonly run: (
+      input: ArtifactCommandInput,
+    ) => Effect.Effect<ArtifactCommandResult, ArtifactError>;
+  }
+>()("t3/fork/artifacts/ArtifactGit/ArtifactCommandRunner") {}
+
+const DEFAULT_TIMEOUT_MS = 60_000;
+const NETWORK_TIMEOUT_MS = 180_000;
+
+const concatChunks = (chunks: ReadonlyArray<Uint8Array>) => {
+  const bytes = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
+};
+
+/** Runs `git` and `gh` directly, never through a shell, and never waits on a prompt. */
+export const commandRunnerLayer = Layer.effect(
+  ArtifactCommandRunner,
+  Effect.gen(function* () {
+    const processes = yield* ProcessRunner.ProcessRunner;
+    return ArtifactCommandRunner.of({
+      run: Effect.fn("ArtifactCommandRunner.run")(function* (input: ArtifactCommandInput) {
+        const chunks: Array<Uint8Array> = [];
+        return yield* processes
+          .run({
+            command: input.command,
+            args: input.args,
+            cwd: input.cwd,
+            timeout: Duration.millis(input.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+            env: { GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1", LC_ALL: "C" },
+            outputMode: "truncate",
+            onStdoutChunk: (chunk) => {
+              chunks.push(chunk);
+            },
+          })
+          .pipe(
+            Effect.map((output) => ({
+              exitCode: output.code ?? -1,
+              stdout: concatChunks(chunks),
+              stderr: output.stderr,
+            })),
+            Effect.mapError(
+              (cause) =>
+                new ArtifactError({
+                  code: "storage_error",
+                  message: `Could not run ${input.command}: ${cause.message}`,
+                  cause,
+                }),
+            ),
+          );
+      }),
+    });
+  }),
+);
+
+const GIT_OPTIONS = [
+  "--literal-pathspecs",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "commit.gpgsign=false",
+  "-c",
+  "core.quotePath=false",
+  "-c",
+  "protocol.ext.allow=never",
+];
+
+const REVISION_PATTERN = /^[0-9a-f]{7,40}$/;
+const GITHUB_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+
+const decoder = new TextDecoder();
+const text = (bytes: Uint8Array) => decoder.decode(bytes);
+
+const invalidInput = (message: string) => new ArtifactError({ code: "invalid_input", message });
+const remoteError = (message: string, cause?: unknown) =>
+  new ArtifactError({ code: "remote_error", message, ...(cause === undefined ? {} : { cause }) });
+
+export const isValidGithubName = (name: string) =>
+  GITHUB_NAME_PATTERN.test(name) && name !== "." && name !== "..";
+
+/** HTTPS and SSH remotes only; local paths only when the layer allows them, for tests. */
+export const checkRemoteUrl = (url: string, allowLocal: boolean) => {
+  if (
+    url.length === 0 ||
+    url.startsWith("-") ||
+    url.includes("::") ||
+    /[\s\u0000-\u001f]/.test(url)
+  ) {
+    return false;
+  }
+  if (/^https:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(:\d+)?\/[^@]+$/.test(url)) return true;
+  if (/^ssh:\/\/([A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9.-]*(:\d+)?\/.+$/.test(url)) return true;
+  if (/^[A-Za-z0-9._-]+@[A-Za-z0-9][A-Za-z0-9.-]*:[^-/].*$/.test(url)) return true;
+  return allowLocal && (url.startsWith("/") || url.startsWith("file:///"));
+};
+
+export const parseRemoteOwnerRepo = (url: string) => {
+  const match = /[/:]([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/.exec(url);
+  return match?.[1] === undefined || match[2] === undefined
+    ? { owner: null, repo: null }
+    : { owner: match[1], repo: match[2] };
+};
+
+const sanitizeIdentity = (label: string) => label.replace(/[<>\n\r\u0000]/g, "").trim() || "T3";
+
+export interface ArtifactGitOptions {
+  readonly allowLocalRemotes?: boolean;
+}
+
+export class ArtifactGit extends Context.Service<
+  ArtifactGit,
+  {
+    /** Serializes every mutation of one project's folder and repository. */
+    readonly withProjectLock: <A, E, R>(
+      projectDir: string,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
+    readonly isRepo: (projectDir: string) => Effect.Effect<boolean>;
+    readonly ensureRepo: (projectDir: string) => Effect.Effect<void, ArtifactError>;
+    readonly hasCommits: (projectDir: string) => Effect.Effect<boolean, ArtifactError>;
+    /** The committed or staged files at or under each path. */
+    readonly trackedFiles: (
+      projectDir: string,
+      paths: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyArray<string>, ArtifactError>;
+    /** Stages `paths` and commits them; returns null when nothing changed. */
+    readonly commit: (input: {
+      readonly projectDir: string;
+      readonly paths: ReadonlyArray<string>;
+      readonly message: string;
+      readonly actor: ArtifactActor;
+    }) => Effect.Effect<string | null, ArtifactError>;
+    /** The newest commit touching each committed path, as an index into history order. */
+    readonly latestCommitByPath: (
+      projectDir: string,
+    ) => Effect.Effect<
+      ReadonlyMap<string, { readonly sha: string; readonly order: number }>,
+      ArtifactError
+    >;
+    readonly latestRevision: (
+      projectDir: string,
+      relativePath: string,
+    ) => Effect.Effect<string | null, ArtifactError>;
+    readonly logForArtifact: (
+      projectDir: string,
+      relativePath: string,
+      limit: number,
+    ) => Effect.Effect<ReadonlyArray<ArtifactHistoryEntry>, ArtifactError>;
+    readonly resolveRevision: (
+      projectDir: string,
+      rev: string,
+    ) => Effect.Effect<string, ArtifactError>;
+    readonly readFileAtRevision: (
+      projectDir: string,
+      repoRelativePath: string,
+      rev: string,
+    ) => Effect.Effect<Uint8Array, ArtifactError>;
+    readonly listFilesAtRevision: (
+      projectDir: string,
+      dirRelativePath: string,
+      rev: string,
+    ) => Effect.Effect<
+      ReadonlyArray<{ readonly relativePath: string; readonly sizeBytes: number }>,
+      ArtifactError
+    >;
+    /** Puts the file or site back as it was at `rev`, in a new commit; history is never rewritten. */
+    readonly restoreFromRevision: (input: {
+      readonly projectDir: string;
+      readonly relativePath: string;
+      readonly isSite: boolean;
+      readonly rev: string;
+      readonly actor: ArtifactActor;
+    }) => Effect.Effect<string, ArtifactError>;
+    readonly createPrivateGithubRepo: (input: {
+      readonly projectDir: string;
+      readonly org: string;
+      readonly repoName: string;
+      readonly description?: string | undefined;
+    }) => Effect.Effect<{ readonly remoteUrl: string }, ArtifactError>;
+    readonly connectRemote: (input: {
+      readonly projectDir: string;
+      readonly remoteUrl: string;
+      readonly branch: string;
+    }) => Effect.Effect<void, ArtifactError>;
+    readonly syncRemote: (input: {
+      readonly projectDir: string;
+      readonly branch: string;
+      readonly direction: ArtifactSyncDirection;
+    }) => Effect.Effect<void, ArtifactError>;
+    readonly disconnectRemote: (input: {
+      readonly projectDir: string;
+    }) => Effect.Effect<void, ArtifactError>;
+  }
+>()("t3/fork/artifacts/ArtifactGit") {}
+
+const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOptions = {}) {
+  const runner = yield* ArtifactCommandRunner;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const locks = new Map<string, Semaphore.Semaphore>();
+
+  const lockFor = (projectDir: string) =>
+    Effect.sync(() => {
+      const existing = locks.get(projectDir);
+      if (existing !== undefined) return existing;
+      const created = Semaphore.makeUnsafe(1);
+      locks.set(projectDir, created);
+      return created;
+    });
+
+  const run = (projectDir: string, args: ReadonlyArray<string>, timeoutMs?: number) =>
+    runner.run({
+      command: "git",
+      args: [...GIT_OPTIONS, ...args],
+      cwd: projectDir,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    });
+
+  const git = Effect.fn("ArtifactGit.git")(function* (
+    projectDir: string,
+    args: ReadonlyArray<string>,
+  ) {
+    const result = yield* run(projectDir, args);
+    if (result.exitCode !== 0) {
+      return yield* new ArtifactError({
+        code: "storage_error",
+        message: `git ${args[0] ?? ""} failed: ${result.stderr.trim() || `exit ${result.exitCode}`}`,
+      });
+    }
+    return result.stdout;
+  });
+
+  const isRepo = (projectDir: string) =>
+    fs.exists(path.join(projectDir, ".git")).pipe(Effect.orElseSucceed(() => false));
+
+  const ensureRepo = Effect.fn("ArtifactGit.ensureRepo")(function* (projectDir: string) {
+    yield* fs
+      .makeDirectory(projectDir, { recursive: true })
+      .pipe(Effect.mapError(toStorageError("Could not create the project folder")));
+    if (yield* isRepo(projectDir)) return;
+    yield* git(projectDir, ["init", "-q", "-b", "main"]);
+  });
+
+  const hasCommits = Effect.fn("ArtifactGit.hasCommits")(function* (projectDir: string) {
+    if (!(yield* isRepo(projectDir))) return false;
+    const result = yield* run(projectDir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    return result.exitCode === 0;
+  });
+
+  const trackedFiles = Effect.fn("ArtifactGit.trackedFiles")(function* (
+    projectDir: string,
+    paths: ReadonlyArray<string>,
+  ) {
+    if (paths.length === 0) return [];
+    const output = text(yield* git(projectDir, ["ls-files", "-z", "--", ...paths]));
+    return output.split("\u0000").filter((file) => file.length > 0);
+  });
+
+  const commit = Effect.fn("ArtifactGit.commit")(function* (input: {
+    readonly projectDir: string;
+    readonly paths: ReadonlyArray<string>;
+    readonly message: string;
+    readonly actor: ArtifactActor;
+  }) {
+    const tracked = yield* trackedFiles(input.projectDir, input.paths);
+    const present: Array<string> = [];
+    for (const relativePath of input.paths) {
+      const onDisk = yield* fs
+        .exists(path.join(input.projectDir, ...relativePath.split("/")))
+        .pipe(Effect.orElseSucceed(() => false));
+      if (
+        onDisk ||
+        tracked.some((file) => file === relativePath || file.startsWith(`${relativePath}/`))
+      ) {
+        present.push(relativePath);
+      }
+    }
+    if (present.length > 0) yield* git(input.projectDir, ["add", "-A", "--", ...present]);
+    const staged = yield* run(input.projectDir, ["diff", "--cached", "--quiet"]);
+    if (staged.exitCode === 0) return null;
+    const name = sanitizeIdentity(input.actor.label);
+    const trailers = [
+      `T3-Actor: ${input.actor.kind}:${name}`,
+      ...(input.actor.threadId === undefined ? [] : [`T3-Thread: ${input.actor.threadId}`]),
+    ].join("\n");
+    yield* git(input.projectDir, [
+      "-c",
+      `user.name=${name}`,
+      "-c",
+      `user.email=${input.actor.kind}@t3.local`,
+      "commit",
+      "--no-verify",
+      "-q",
+      "-m",
+      input.message,
+      "-m",
+      trailers,
+    ]);
+    return text(yield* git(input.projectDir, ["rev-parse", "HEAD"])).trim();
+  });
+
+  const latestCommitByPath = Effect.fn("ArtifactGit.latestCommitByPath")(function* (
+    projectDir: string,
+  ) {
+    const latest = new Map<string, { readonly sha: string; readonly order: number }>();
+    if (!(yield* hasCommits(projectDir))) return latest;
+    const output = text(
+      yield* git(projectDir, ["log", "--no-renames", "--format=%x01%H", "--name-only", "-z"]),
+    );
+    let order = 0;
+    for (const block of output.split("\u0001")) {
+      if (block.length === 0) continue;
+      const [sha = "", ...files] = block.split("\u0000");
+      for (const file of files) {
+        const name = file.replace(/^\n/, "");
+        if (name.length > 0 && !latest.has(name)) latest.set(name, { sha, order });
+      }
+      order += 1;
+    }
+    return latest;
+  });
+
+  const latestRevision = Effect.fn("ArtifactGit.latestRevision")(function* (
+    projectDir: string,
+    relativePath: string,
+  ) {
+    if (!(yield* hasCommits(projectDir))) return null;
+    const sha = text(
+      yield* git(projectDir, ["log", "-n", "1", "--format=%H", "--", relativePath]),
+    ).trim();
+    return sha.length === 0 ? null : sha;
+  });
+
+  const logForArtifact = Effect.fn("ArtifactGit.logForArtifact")(function* (
+    projectDir: string,
+    relativePath: string,
+    limit: number,
+  ) {
+    if (!(yield* hasCommits(projectDir))) return [];
+    const output = text(
+      yield* git(projectDir, [
+        "log",
+        "-n",
+        String(limit),
+        "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1e",
+        "--",
+        relativePath,
+      ]),
+    );
+    return output
+      .split("\u001e")
+      .map((record) => record.replace(/^\n/, ""))
+      .filter((record) => record.length > 0)
+      .map((record) => {
+        const [sha = "", shortSha = "", authorName = "", authoredAt = "", message = ""] =
+          record.split("\u001f");
+        return { sha, shortSha, authorName, authoredAt, message } satisfies ArtifactHistoryEntry;
+      });
+  });
+
+  const resolveRevision = Effect.fn("ArtifactGit.resolveRevision")(function* (
+    projectDir: string,
+    rev: string,
+  ) {
+    if (!REVISION_PATTERN.test(rev)) {
+      return yield* invalidInput(`"${rev}" is not a commit id.`);
+    }
+    if (!(yield* hasCommits(projectDir))) {
+      return yield* new ArtifactError({ code: "not_found", message: `No revision ${rev}.` });
+    }
+    const result = yield* run(projectDir, ["rev-parse", "--verify", "--quiet", `${rev}^{commit}`]);
+    const sha = text(result.stdout).trim();
+    if (result.exitCode !== 0 || sha.length === 0) {
+      return yield* new ArtifactError({ code: "not_found", message: `No revision ${rev}.` });
+    }
+    return sha;
+  });
+
+  const readFileAtRevision = Effect.fn("ArtifactGit.readFileAtRevision")(function* (
+    projectDir: string,
+    repoRelativePath: string,
+    rev: string,
+  ) {
+    const sha = yield* resolveRevision(projectDir, rev);
+    const result = yield* run(projectDir, ["cat-file", "blob", `${sha}:${repoRelativePath}`]);
+    if (result.exitCode !== 0) {
+      return yield* new ArtifactError({
+        code: "not_found",
+        message: `${repoRelativePath} did not exist at ${rev}.`,
+      });
+    }
+    return result.stdout;
+  });
+
+  const listFilesAtRevision = Effect.fn("ArtifactGit.listFilesAtRevision")(function* (
+    projectDir: string,
+    dirRelativePath: string,
+    rev: string,
+  ) {
+    const sha = yield* resolveRevision(projectDir, rev);
+    const output = text(
+      yield* git(projectDir, ["ls-tree", "-r", "-l", "-z", sha, "--", dirRelativePath]),
+    );
+    const prefix = `${dirRelativePath}/`;
+    return output
+      .split("\u0000")
+      .filter((record) => record.length > 0)
+      .flatMap((record) => {
+        const tab = record.indexOf("\t");
+        const [, type = "", , size = "0"] = record.slice(0, tab).split(/\s+/);
+        const file = record.slice(tab + 1);
+        return type === "blob" && file.startsWith(prefix)
+          ? [{ relativePath: file.slice(prefix.length), sizeBytes: Number(size) }]
+          : [];
+      });
+  });
+
+  const restoreFromRevision = Effect.fn("ArtifactGit.restoreFromRevision")(function* (input: {
+    readonly projectDir: string;
+    readonly relativePath: string;
+    readonly isSite: boolean;
+    readonly rev: string;
+    readonly actor: ArtifactActor;
+  }) {
+    const sha = yield* resolveRevision(input.projectDir, input.rev);
+    const existed = input.isSite
+      ? (yield* listFilesAtRevision(input.projectDir, input.relativePath, sha)).length > 0
+      : (yield* run(input.projectDir, ["cat-file", "-e", `${sha}:${input.relativePath}`]))
+          .exitCode === 0;
+    if (!existed) {
+      return yield* new ArtifactError({
+        code: "not_found",
+        message: `${input.relativePath} did not exist at ${input.rev}.`,
+      });
+    }
+    const absolute = path.join(input.projectDir, ...input.relativePath.split("/"));
+    yield* fs
+      .remove(absolute, { recursive: true, force: true })
+      .pipe(Effect.mapError(toStorageError("Could not clear the current version")));
+    yield* git(input.projectDir, [
+      "restore",
+      `--source=${sha}`,
+      "--staged",
+      "--worktree",
+      "--",
+      input.relativePath,
+    ]);
+    const committed = yield* commit({
+      projectDir: input.projectDir,
+      paths: [input.relativePath],
+      message: `Restore ${input.relativePath} from ${sha.slice(0, 7)}`,
+      actor: input.actor,
+    });
+    return committed ?? sha;
+  });
+
+  const hasOrigin = Effect.fn("ArtifactGit.hasOrigin")(function* (projectDir: string) {
+    return (yield* run(projectDir, ["remote", "get-url", "origin"])).exitCode === 0;
+  });
+
+  const createPrivateGithubRepo = Effect.fn("ArtifactGit.createPrivateGithubRepo")(
+    function* (input: {
+      readonly projectDir: string;
+      readonly org: string;
+      readonly repoName: string;
+      readonly description?: string | undefined;
+    }) {
+      if (!isValidGithubName(input.org)) {
+        return yield* invalidInput(`"${input.org}" is not a GitHub owner name.`);
+      }
+      if (!isValidGithubName(input.repoName)) {
+        return yield* invalidInput(`"${input.repoName}" is not a repository name.`);
+      }
+      if (yield* hasOrigin(input.projectDir)) {
+        return yield* remoteError("This library already has a remote; disconnect it first.");
+      }
+      const created = yield* runner.run({
+        command: "gh",
+        args: [
+          "repo",
+          "create",
+          `${input.org}/${input.repoName}`,
+          "--private",
+          "--source=.",
+          "--remote=origin",
+          "--push",
+          ...(input.description === undefined || input.description.trim().length === 0
+            ? []
+            : ["--description", input.description.trim()]),
+        ],
+        cwd: input.projectDir,
+        timeoutMs: NETWORK_TIMEOUT_MS,
+      });
+      if (created.exitCode !== 0) {
+        return yield* remoteError(
+          `GitHub could not create ${input.org}/${input.repoName}: ${created.stderr.trim() || `exit ${created.exitCode}`}`,
+        );
+      }
+      const url = yield* run(input.projectDir, ["remote", "get-url", "origin"]);
+      if (url.exitCode !== 0) {
+        return yield* remoteError("GitHub created the repository but did not set the remote.");
+      }
+      return { remoteUrl: text(url.stdout).trim() };
+    },
+  );
+
+  const checkBranch = (branch: string) =>
+    BRANCH_PATTERN.test(branch) && !branch.includes("..") && !branch.endsWith("/")
+      ? Effect.void
+      : Effect.fail(invalidInput(`"${branch}" is not a branch name.`));
+
+  const networkGit = Effect.fn("ArtifactGit.networkGit")(function* (
+    projectDir: string,
+    args: ReadonlyArray<string>,
+    failure: string,
+  ) {
+    const result = yield* run(projectDir, args, NETWORK_TIMEOUT_MS).pipe(
+      Effect.mapError((cause) => remoteError(`${failure}: ${describeCause(cause)}`, cause)),
+    );
+    if (result.exitCode !== 0) {
+      return yield* remoteError(`${failure}: ${result.stderr.trim() || `exit ${result.exitCode}`}`);
+    }
+    return text(result.stdout);
+  });
+
+  const connectRemote = Effect.fn("ArtifactGit.connectRemote")(function* (input: {
+    readonly projectDir: string;
+    readonly remoteUrl: string;
+    readonly branch: string;
+  }) {
+    if (!checkRemoteUrl(input.remoteUrl, options.allowLocalRemotes === true)) {
+      return yield* invalidInput("Use an HTTPS or SSH Git remote URL.");
+    }
+    yield* checkBranch(input.branch);
+    const heads = yield* networkGit(
+      input.projectDir,
+      ["ls-remote", "--heads", "--", input.remoteUrl],
+      "Could not reach the remote",
+    );
+    yield* git(
+      input.projectDir,
+      (yield* hasOrigin(input.projectDir))
+        ? ["remote", "set-url", "origin", input.remoteUrl]
+        : ["remote", "add", "origin", input.remoteUrl],
+    );
+    if (heads.trim().length > 0) {
+      yield* networkGit(input.projectDir, ["fetch", "-q", "origin"], "Could not fetch the remote");
+    }
+  });
+
+  const pull = Effect.fn("ArtifactGit.pull")(function* (projectDir: string, branch: string) {
+    const heads = yield* networkGit(
+      projectDir,
+      ["ls-remote", "--heads", "origin", `refs/heads/${branch}`],
+      "Could not reach the remote",
+    );
+    if (heads.trim().length === 0) return;
+    yield* networkGit(
+      projectDir,
+      ["fetch", "-q", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
+      "Could not fetch the remote",
+    );
+    const merged = yield* run(projectDir, [
+      "merge",
+      "--ff-only",
+      "-q",
+      `refs/remotes/origin/${branch}`,
+    ]);
+    if (merged.exitCode !== 0) {
+      return yield* remoteError(
+        `The remote and this library have both changed; nothing was merged. ${merged.stderr.trim()}`.trim(),
+      );
+    }
+  });
+
+  const push = Effect.fn("ArtifactGit.push")(function* (projectDir: string, branch: string) {
+    if (!(yield* hasCommits(projectDir))) return;
+    yield* networkGit(
+      projectDir,
+      ["push", "-q", "origin", `HEAD:refs/heads/${branch}`],
+      "The remote refused the push",
+    );
+  });
+
+  const syncRemote = Effect.fn("ArtifactGit.syncRemote")(function* (input: {
+    readonly projectDir: string;
+    readonly branch: string;
+    readonly direction: ArtifactSyncDirection;
+  }) {
+    yield* checkBranch(input.branch);
+    if (!(yield* hasOrigin(input.projectDir))) {
+      return yield* remoteError("This library has no remote to sync with.");
+    }
+    if (input.direction !== "push") yield* pull(input.projectDir, input.branch);
+    if (input.direction !== "pull") yield* push(input.projectDir, input.branch);
+  });
+
+  const disconnectRemote = Effect.fn("ArtifactGit.disconnectRemote")(function* (input: {
+    readonly projectDir: string;
+  }) {
+    if (!(yield* isRepo(input.projectDir)) || !(yield* hasOrigin(input.projectDir))) return;
+    yield* git(input.projectDir, ["remote", "remove", "origin"]);
+  });
+
+  const withProjectLock = Effect.fn("ArtifactGit.withProjectLock")(function* <A, E, R>(
+    projectDir: string,
+    effect: Effect.Effect<A, E, R>,
+  ) {
+    const lock = yield* lockFor(projectDir);
+    return yield* lock.withPermit(effect);
+  });
+
+  return ArtifactGit.of({
+    withProjectLock,
+    isRepo,
+    ensureRepo,
+    hasCommits,
+    trackedFiles,
+    commit,
+    latestCommitByPath,
+    latestRevision,
+    logForArtifact,
+    resolveRevision,
+    readFileAtRevision,
+    listFilesAtRevision,
+    restoreFromRevision,
+    createPrivateGithubRepo,
+    connectRemote,
+    syncRemote,
+    disconnectRemote,
+  });
+});
+
+export const layer = (options?: ArtifactGitOptions) => Layer.effect(ArtifactGit, make(options));
