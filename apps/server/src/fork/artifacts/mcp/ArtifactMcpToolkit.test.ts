@@ -105,7 +105,7 @@ const layerArtifacts = ArtifactService.layer.pipe(
   Layer.provideMerge(
     Layer.mergeAll(
       ArtifactConfigStore.layer,
-      ArtifactGit.layer().pipe(Layer.provide(ArtifactGit.commandRunnerLayer)),
+      ArtifactGit.layer().pipe(Layer.provideMerge(ArtifactGit.commandRunnerLayer)),
     ),
   ),
 );
@@ -516,6 +516,78 @@ describe("artifact MCP toolkit", () => {
       expect(
         (yield* failed(A, "artifact_read", { key: created.key, siteFile: "index.html" })).code,
       ).toBe("invalid_input");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("reads a moved site's file as it was before the move, and never a symlink", () =>
+    Effect.gen(function* () {
+      const site = yield* write(A, {
+        action: "create",
+        path: "trips/companion",
+        siteFiles: TRIP_SITE,
+      });
+      yield* write(A, {
+        action: "update",
+        key: site.key,
+        siteFiles: TRIP_SITE.map((file) =>
+          file.relativePath === "app.js" ? { ...file, content: "console.log('new');\n" } : file,
+        ),
+      });
+      yield* manage(A, { action: "move", key: site.key, toPath: "archive/companion" });
+      const before = yield* read(A, { key: site.key, siteFile: "app.js", revision: site.revision });
+      expect(before).toMatchObject({
+        path: "archive/companion",
+        revision: site.revision,
+        siteFile: "app.js",
+        content: "console.log('stops');\n",
+      });
+      expect(before.siteFiles?.map((file) => file.relativePath).toSorted()).toEqual([
+        "app.js",
+        "data/stops.json",
+        "index.html",
+      ]);
+
+      yield* write(A, { action: "create", path: "notes/secret.md", content: "TOP-SECRET\n" });
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* projectDir(FAMILY);
+      yield* fs.symlink("../../notes/secret.md", path.join(dir, "archive", "companion", "leak.md"));
+      const runner = yield* ArtifactGit.ArtifactCommandRunner;
+      const git = (args: ReadonlyArray<string>) =>
+        runner
+          .run({ command: "git", args, cwd: dir })
+          .pipe(Effect.map((result) => new TextDecoder().decode(result.stdout).trim()));
+      yield* git(["add", "--", "archive/companion/leak.md"]);
+      yield* git([
+        "-c",
+        "user.name=Hand",
+        "-c",
+        "user.email=hand@t3.local",
+        "commit",
+        "-q",
+        "-m",
+        "by hand",
+      ]);
+      const linkRev = yield* git(["rev-parse", "HEAD"]);
+      expect(yield* git(["ls-tree", linkRev, "--", "archive/companion/leak.md"])).toMatch(
+        /^120000 /,
+      );
+
+      for (const [siteFile, revision, code] of [
+        ["leak.md", linkRev, "invalid_path"],
+        ["leak.md", undefined, "not_found"],
+        ["../../notes/secret.md", linkRev, "invalid_path"],
+        [".git/config", linkRev, "invalid_path"],
+        [".t3-artifacts/meta.json", site.revision, "invalid_path"],
+      ] as const) {
+        const refusal = yield* failed(A, "artifact_read", {
+          key: site.key,
+          siteFile,
+          ...(revision === undefined ? {} : { revision }),
+        });
+        expect({ siteFile, revision, code: refusal.code }).toEqual({ siteFile, revision, code });
+        expect(JSON.stringify(refusal)).not.toContain("TOP-SECRET");
+      }
     }).pipe(Effect.provide(layerTest)),
   );
 
