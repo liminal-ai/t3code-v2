@@ -544,30 +544,58 @@ async function descendants(active, rootId, parentOf) {
 }
 
 async function archiveTree(row, { archive, show, family, parentOf }) {
-  const found = family
-    ? await descendants(await family(row.threadId), row.threadId, parentOf)
-    : { ids: [], unresolved: [] };
+  const checks = [];
+  const unverified = [];
+  let found = { ids: [], unresolved: [] };
+  let discoveryError;
+  if (family) {
+    try {
+      found = await descendants(await family(row.threadId), row.threadId, parentOf);
+    } catch (error) {
+      discoveryError = error.message;
+      checks.push(`family discovery failed: ${error.message}`);
+    }
+  }
   row.children = found.ids;
   const failures = [];
+  const failed = [];
   for (const id of [...row.children].reverse().concat(row.threadId)) {
     try {
       await archive(id);
     } catch (error) {
+      failed.push(id);
       failures.push(id === row.threadId ? error.message : `${id}: ${error.message}`);
     }
   }
   const visible = [];
   const unresolved = [...found.unresolved];
-  if ((await show(row.threadId))?.thread?.archived !== true) visible.push(row.threadId);
+  try {
+    if ((await show(row.threadId))?.thread?.archived !== true) visible.push(row.threadId);
+  } catch (error) {
+    checks.push(`archive check failed: ${error.message}`);
+    unverified.push(row.threadId);
+  }
   if (family) {
-    const after = await family(row.threadId);
-    const left = await descendants(after, row.threadId, parentOf);
-    const owned = new Set([...row.children, ...left.ids]);
-    visible.push(...after.filter((t) => owned.has(t.id)).map((t) => t.id));
-    unresolved.push(...left.unresolved);
+    try {
+      const after = await family(row.threadId);
+      const left = await descendants(after, row.threadId, parentOf);
+      const owned = new Set([...row.children, ...left.ids]);
+      visible.push(...after.filter((t) => owned.has(t.id)).map((t) => t.id));
+      unresolved.push(...left.unresolved);
+    } catch (error) {
+      checks.push(`family check failed: ${error.message}`);
+      unverified.push(...row.children, ...failed);
+    }
   }
   const reasons = new Map(unresolved.map((u) => [`${u.id}: ${u.reason}`, u.id]));
-  return { visible: [...new Set(visible)], failures, unresolved: reasons };
+  return {
+    visible: [...new Set(visible)],
+    unverified,
+    failures,
+    checks,
+    discoveryError,
+    unresolved: reasons,
+  };
 }
 
 export async function archiveOwn(rows, { title, archive, show, list, family }) {
@@ -587,6 +615,7 @@ export async function archiveOwn(rows, { title, archive, show, list, family }) {
   let listFailed = false;
   const unfound = [];
   const stuck = [];
+  const undiscovered = [];
   try {
     listed = await list();
   } catch (error) {
@@ -604,27 +633,21 @@ export async function archiveOwn(rows, { title, archive, show, list, family }) {
     }
   }
   for (const row of rows.filter((r) => r.threadId)) {
-    try {
-      const { visible, failures, unresolved } = await archiveTree(row, {
-        archive,
-        show,
-        family,
-        parentOf,
-      });
-      const problems = [
-        failures.length > 0 && `archive failed: ${failures.join("; ")}`,
-        unresolved.size > 0 && `ancestry unresolved: ${[...unresolved.keys()].join("; ")}`,
-        visible.length > 0 && `still visible after archive: ${visible.join(", ")}`,
-      ].filter(Boolean);
-      stuck.push(...visible, ...unresolved.values());
-      row.archived = problems.length === 0;
-      if (!row.archived)
-        row.error = `${row.error ?? row.reply ?? ""} (${problems.join("; ")})`.trim();
-    } catch (error) {
-      stuck.push(row.threadId);
-      row.archived = false;
-      row.error = `${row.error ?? row.reply ?? ""} (archive failed: ${error.message})`.trim();
-    }
+    const { visible, unverified, failures, checks, discoveryError, unresolved } = await archiveTree(
+      row,
+      { archive, show, family, parentOf },
+    );
+    const problems = [
+      failures.length > 0 && `archive failed: ${failures.join("; ")}`,
+      ...checks,
+      unresolved.size > 0 && `ancestry unresolved: ${[...unresolved.keys()].join("; ")}`,
+      visible.length > 0 && `still visible after archive: ${visible.join(", ")}`,
+    ].filter(Boolean);
+    stuck.push(...visible, ...unverified, ...unresolved.values());
+    if (discoveryError !== undefined) undiscovered.push(`${row.threadId} (${discoveryError})`);
+    row.archived = problems.length === 0;
+    if (!row.archived)
+      row.error = `${row.error ?? row.reply ?? ""} (${problems.join("; ")})`.trim();
   }
   const leftovers = listed.filter(
     (t) =>
@@ -634,6 +657,8 @@ export async function archiveOwn(rows, { title, archive, show, list, family }) {
   return [
     stuck.length > 0 &&
       `Still visible after archive (unresolved): ${[...new Set(stuck)].join(", ")}`,
+    undiscovered.length > 0 &&
+      `Child threads not found because family discovery failed for: ${undiscovered.join(", ")}`,
     unfound.length > 0 &&
       `Not archived because the thread list failed, threads not found: ${unfound.join(", ")}`,
     leftovers.length > 0 &&

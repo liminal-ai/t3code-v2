@@ -685,6 +685,65 @@ NodeTest.test("a long archive error never hides an unresolved thread id", async 
   ]);
 });
 
+NodeTest.test("a failed family discovery still archives the root and fails the row", async () => {
+  const server = fakeServer([shell("parent")]);
+  const rows = [{ instance: "a", threadId: "parent", pass: true, reply: "pong" }];
+  let calls = 0;
+  const facts = await archiveOwn(rows, {
+    ...server,
+    family: async (id) => {
+      calls += 1;
+      if (calls === 1) throw new Error("getThreadFamily timed out");
+      return server.family(id);
+    },
+    title: () => "",
+    list: async () => [],
+  });
+  NodeAssert.deepEqual([...server.archived], ["parent"]);
+  NodeAssert.equal(rows[0].archived, false);
+  NodeAssert.equal(rows[0].error, "pong (family discovery failed: getThreadFamily timed out)");
+  NodeAssert.deepEqual(facts, [
+    "Child threads not found because family discovery failed for: parent (getThreadFamily timed out)",
+  ]);
+  NodeAssert.ok(!passed(rows));
+});
+
+NodeTest.test(
+  "a failed archive check keeps earlier archive errors and unverified ids",
+  async () => {
+    const server = fakeServer([
+      shell("parent"),
+      shell("child", "parent"),
+      shell("grandchild", "child"),
+    ]);
+    const rows = [{ instance: "a", threadId: "parent", pass: true, reply: "pong" }];
+    const facts = await archiveOwn(rows, {
+      ...server,
+      archive: async (id) => {
+        if (id === "grandchild") throw new Error("archive request failed");
+        server.archived.add(id);
+      },
+      show: async () => {
+        throw new Error("thread show failed");
+      },
+      family: async () => {
+        if (server.archived.size > 0) throw new Error("thread family failed");
+        return server.family();
+      },
+      title: () => "",
+      list: async () => [],
+    });
+    NodeAssert.equal(
+      rows[0].error,
+      "pong (archive failed: grandchild: archive request failed; archive check failed: thread show failed; family check failed: thread family failed)",
+    );
+    NodeAssert.deepEqual(facts, [
+      "Still visible after archive (unresolved): parent, child, grandchild",
+    ]);
+    NodeAssert.ok(!passed(rows));
+  },
+);
+
 NodeTest.test("a child thread still visible after archiving fails its row by id", async () => {
   const server = fakeServer([shell("t-a"), shell("sub-1", "t-a")]);
   const rows = [{ instance: "a", threadId: "t-a", pass: true }];
