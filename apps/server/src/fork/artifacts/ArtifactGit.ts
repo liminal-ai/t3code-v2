@@ -95,6 +95,8 @@ const GIT_OPTIONS = [
   "-c",
   "core.hooksPath=/dev/null",
   "-c",
+  "core.excludesFile=/dev/null",
+  "-c",
   "commit.gpgsign=false",
   "-c",
   "core.quotePath=false",
@@ -365,7 +367,7 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
         present.push(relativePath);
       }
     }
-    if (present.length > 0) yield* git(input.projectDir, ["add", "-A", "--", ...present]);
+    if (present.length > 0) yield* git(input.projectDir, ["add", "-A", "-f", "--", ...present]);
     return yield* commitStaged(input);
   });
 
@@ -445,6 +447,8 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
         "--porcelain=v1",
         "-z",
         "--untracked-files=all",
+        // A site's own .gitignore must not hide files; with all untracked files, git names each one.
+        "--ignored",
         "--no-renames",
         "--",
         ...paths,
@@ -574,7 +578,7 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
     readonly artifactIds?: ReadonlyArray<string>;
   }) {
     if ((yield* uncommittedPaths(input.projectDir, [input.targetPath])).length === 0) return;
-    yield* git(input.projectDir, ["add", "-A", "--", input.targetPath]);
+    yield* git(input.projectDir, ["add", "-A", "-f", "--", input.targetPath]);
     const links = text(
       yield* git(input.projectDir, ["ls-files", "-s", "-z", "--", input.targetPath]),
     )

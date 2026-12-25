@@ -345,6 +345,53 @@ it.layer(layer)("ArtifactGit", (it) => {
     }),
   );
 
+  it.effect("keeps every file a site's .gitignore or a configured excludes file would skip", () =>
+    Effect.gen(function* () {
+      const { path, root, git, write, gitText, project } = yield* setup;
+      const dir = yield* project("ignored");
+      yield* write(root, "excludes", "*.log\n");
+      yield* gitText(dir, ["config", "core.excludesFile", path.join(root, "excludes")]);
+      yield* write(dir, "site/index.html", "v1");
+      yield* write(dir, "site/.gitignore", "data.json\nbuild/\n");
+      yield* write(dir, "site/data.json", "{}");
+      yield* write(dir, "site/build/out.js", "out");
+      yield* write(dir, "site/debug.log", "debug");
+      const v1 = yield* git.commit({
+        projectDir: dir,
+        paths: ["site"],
+        message: "v1",
+        actor: PATRICK,
+      });
+      assert(v1 !== null);
+      expect((yield* gitText(dir, ["ls-files"])).split("\n")).toEqual([
+        "site/.gitignore",
+        "site/build/out.js",
+        "site/data.json",
+        "site/debug.log",
+        "site/index.html",
+      ]);
+      expect(yield* git.uncommittedPaths(dir, ["site"])).toEqual([]);
+
+      yield* write(dir, "site/build/extra.js", "extra");
+      yield* write(dir, "site/trace.log", "trace");
+      expect((yield* git.uncommittedPaths(dir, ["site"])).toSorted()).toEqual([
+        "site/build/extra.js",
+        "site/trace.log",
+      ]);
+      yield* git.restoreFromRevision({
+        projectDir: dir,
+        sourcePath: "site",
+        targetPath: "site",
+        isSite: true,
+        rev: v1,
+        actor: LEE,
+      });
+      const snapshot = pathLog(yield* git.readHistory(dir), "site")[1];
+      expect(snapshot?.message).toBe("Snapshot uncommitted edits to site before restore");
+      expect(snapshot?.files.toSorted()).toEqual(["site/build/extra.js", "site/trace.log"]);
+    }),
+  );
+
   it.effect("never reads, lists, or restores a symlink committed to history", () =>
     Effect.gen(function* () {
       const { fs, path, git, write, project } = yield* setup;
