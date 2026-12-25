@@ -506,6 +506,78 @@ describe("history", () => {
     await expect.element(task("Eggs")).toBeVisible();
     expect(task("Bread").elements()).toHaveLength(0);
   });
+
+  it("previews and restores the last saved version over edits on disk", async () => {
+    using env = await setup();
+    const saved = env.fake.summary("art_groceries_md").revision;
+    env.fake.editOnDisk("art_groceries_md", "- [ ] Milk\n- [ ] Eggs\n- [ ] Bread\n", "dirty:b7ead");
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_groceries_md");
+    await expect.element(task("Bread")).toBeVisible();
+
+    await page.getByRole("button", { name: "History" }).click();
+    await expect
+      .element(page.getByRole("button", { name: /Edited on disk · Current/ }))
+      .toBeVisible();
+    const lastSaved = page.getByRole("button", { name: /Create groceries\.md/ });
+    await expect.element(lastSaved).not.toHaveTextContent("Current");
+    await lastSaved.click();
+    await expect.element(page.getByText(/Viewing/)).toBeVisible();
+    expect(task("Bread").elements()).toHaveLength(0);
+
+    await page.getByRole("button", { name: "Restore this version" }).click();
+    await expect.poll(() => env.fake.callsTo("restore")).toHaveLength(1);
+    expect(env.fake.callsTo("restore")[0]!.input).toMatchObject({
+      key: "art_groceries_md",
+      revision: saved,
+    });
+    await expect.element(page.getByText(/Viewing/)).not.toBeInTheDocument();
+    await expect.element(task("Eggs")).toBeVisible();
+    expect(task("Bread").elements()).toHaveLength(0);
+  });
+});
+
+describe("tables", () => {
+  const wide = Array.from({ length: 31 }, (_, column) => `c${column}`).join(",");
+  const TABLES: readonly FakeArtifactSeed[] = [
+    {
+      path: "data/prices.tsv",
+      title: "Prices",
+      content: "name\tprice\nPear\t3\nApple\t2\n",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    },
+    {
+      path: "data/wide.csv",
+      title: "Wide table",
+      content: `${wide}\n${wide}\n`,
+      updatedAt: "2026-12-19T00:00:00.000Z",
+    },
+  ];
+
+  it("splits a TSV into sortable columns and offers it raw as TSV", async () => {
+    using env = await setup(TABLES);
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_data_prices_tsv");
+    await expect.element(heading("Prices")).toBeVisible();
+    await expect.element(page.getByRole("columnheader", { name: "name" })).toBeVisible();
+    await page.getByRole("button", { name: "price" }).click();
+    const firstCells = () =>
+      Array.from(document.querySelectorAll("tbody tr td:first-child"), (cell) => cell.textContent);
+    await expect.poll(firstCells).toEqual(["Apple", "Pear"]);
+    await expect.element(page.getByRole("button", { name: "Raw TSV" })).toBeVisible();
+    expect(page.getByText(/Showing a preview/).elements()).toHaveLength(0);
+  });
+
+  it("says when a large table shows only a preview", async () => {
+    using env = await setup(TABLES);
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_data_wide_csv");
+    await expect.element(heading("Wide table")).toBeVisible();
+    await expect
+      .element(page.getByText("Showing a preview of a large table. Download to see all of it."))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Raw CSV" })).toBeVisible();
+  });
 });
 
 describe("adding and changing artifacts", () => {

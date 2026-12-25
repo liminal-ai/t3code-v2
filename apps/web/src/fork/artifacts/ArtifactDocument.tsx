@@ -24,6 +24,7 @@ import { toArtifactRequestError } from "./artifactsClient";
 import {
   csvTable,
   decodeBase64Text,
+  delimiterOf,
   folderSegments,
   formatBytes,
   formatJson,
@@ -33,6 +34,7 @@ import {
   splitTitle,
   timeAgo,
   typeLabel,
+  type TableDelimiter,
 } from "./model";
 import { ArtifactFrame } from "./SiteArtifact";
 
@@ -48,8 +50,8 @@ function measureClass(kind: ArtifactSummary["kind"], fullWidth: boolean): string
   return fullWidth ? "max-w-none" : "max-w-[1000px]";
 }
 
-function CsvView(props: { readonly text: string }) {
-  const table = csvTable(props.text);
+function CsvView(props: { readonly text: string; readonly delimiter: TableDelimiter }) {
+  const table = csvTable(props.text, props.delimiter);
   const [sort, setSort] = useState<{ column: number; direction: 1 | -1 } | null>(null);
   const columns = table.header.map((name, column) => ({ name, column }));
   const numbered = table.rows.map((cells, row) => ({ cells, row }));
@@ -128,6 +130,11 @@ function CsvView(props: { readonly text: string }) {
       <p className="border-t px-3 py-1.5 text-2xs text-muted-foreground">
         {table.rows.length} rows · {table.header.length} columns
       </p>
+      {table.truncated ? (
+        <p role="note" className="border-t bg-muted/60 px-3 py-1.5 text-xs text-muted-foreground">
+          Showing a preview of a large table. Download to see all of it.
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -333,7 +340,7 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
       case "pdf":
         return props.frameUrl ? <PdfView src={props.frameUrl} title={artifact.title} /> : null;
       case "csv":
-        return text === null ? null : <CsvView text={text} />;
+        return text === null ? null : <CsvView text={text} delimiter={delimiterOf(artifact)} />;
       case "json":
         return text === null ? null : <CodeView text={formatJson(text)} />;
       case "text":
@@ -437,7 +444,7 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
           {kind === "csv" ? (
             <Button size="micro" variant="outline" onClick={props.onDownload}>
               <DownloadIcon />
-              Raw CSV
+              {delimiterOf(artifact) === "\t" ? "Raw TSV" : "Raw CSV"}
             </Button>
           ) : null}
           <span className="flex-1" />

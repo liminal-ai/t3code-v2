@@ -1,6 +1,6 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import type { ArtifactKind, ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
-import { parseDelimitedPreview } from "@t3tools/shared/delimitedPreview";
+import { filePreviewDelimiter, parseDelimitedPreview } from "@t3tools/shared/delimitedPreview";
 
 const DIRTY_REVISION_PREFIX = "dirty:";
 
@@ -187,6 +187,16 @@ export interface CsvTable {
   readonly rows: readonly (readonly string[])[];
   /** Per column: whether every filled cell is a number. */
   readonly numeric: readonly boolean[];
+  /** Rows, columns, or long cells were cut to keep the preview small. */
+  readonly truncated: boolean;
+}
+
+export type TableDelimiter = "," | "\t";
+
+export function delimiterOf(artifact: Pick<ArtifactSummary, "path" | "mimeType">): TableDelimiter {
+  return filePreviewDelimiter({ name: artifact.path, mimeType: artifact.mimeType }) === "\t"
+    ? "\t"
+    : ",";
 }
 
 const NUMBER_CELL = /^-?\$?[\d,]+(?:\.\d+)?$/;
@@ -196,13 +206,14 @@ export function parseNumberCell(cell: string): number | null {
   return NUMBER_CELL.test(trimmed) ? Number(trimmed.replace(/[$,]/g, "")) : null;
 }
 
-export function csvTable(text: string): CsvTable {
-  const [header = [], ...rows] = parseDelimitedPreview(text, ",", { maxRows: 10_000 }).rows;
+export function csvTable(text: string, delimiter: TableDelimiter = ","): CsvTable {
+  const preview = parseDelimitedPreview(text, delimiter, { maxRows: 10_000 });
+  const [header = [], ...rows] = preview.rows;
   const numeric = header.map((_, column) => {
     const cells = rows.map((row) => row[column]?.trim() ?? "").filter(Boolean);
     return cells.length > 0 && cells.every((cell) => parseNumberCell(cell) !== null);
   });
-  return { header, rows, numeric };
+  return { header, rows, numeric, truncated: preview.truncated };
 }
 
 export function formatJson(text: string): string {

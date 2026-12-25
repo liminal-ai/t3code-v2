@@ -79,6 +79,7 @@ import {
   ancestorPaths,
   buildFolderTree,
   byRecent,
+  isEditedOnDisk,
   matchesQuery,
   PATH_KEY_PREFIX,
   timeAgo,
@@ -118,9 +119,33 @@ function BarSeparator(props: { readonly className?: string }) {
   return <span aria-hidden className={cn("mx-1 h-4 w-px shrink-0 bg-border", props.className)} />;
 }
 
+const HISTORY_ROW =
+  "flex w-full flex-col items-start gap-0.5 rounded-md px-2 py-1.5 text-start outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+
+function HistoryRow(props: {
+  readonly shown: boolean;
+  readonly onClick: () => void;
+  readonly title: string;
+  readonly children: ReactNode;
+}) {
+  return (
+    <li>
+      <PopoverClose
+        render={<button type="button" className={cn(HISTORY_ROW, props.shown && "bg-accent")} />}
+        onClick={props.onClick}
+      >
+        <span className="text-sm font-medium">{props.title}</span>
+        <span className="text-2xs text-muted-foreground">{props.children}</span>
+      </PopoverClose>
+    </li>
+  );
+}
+
 function HistoryList(props: {
   readonly target: ArtifactsTarget;
   readonly artifactKey: string;
+  /** The files on disk differ from the newest commit, so that commit is not what is shown. */
+  readonly editedOnDisk: boolean;
   readonly viewingRevision: string | null;
   readonly nowMs: number;
   readonly onView: (entry: ArtifactHistoryEntry | null) => void;
@@ -135,38 +160,32 @@ function HistoryList(props: {
     return <p className="px-2 py-1.5 text-sm text-muted-foreground">Loading…</p>;
   }
   const entries = result.value;
-  if (entries.length === 0) {
+  if (entries.length === 0 && !props.editedOnDisk) {
     return <p className="px-2 py-1.5 text-sm text-muted-foreground">No saved versions yet.</p>;
   }
   return (
     <ol className="flex max-h-96 flex-col overflow-y-auto">
+      {props.editedOnDisk ? (
+        <HistoryRow
+          shown={props.viewingRevision === null}
+          onClick={() => props.onView(null)}
+          title="Edited on disk · Current"
+        >
+          Uncommitted changes on disk
+        </HistoryRow>
+      ) : null}
       {entries.map((entry, index) => {
-        const latest = index === 0;
-        const shown = latest ? props.viewingRevision === null : props.viewingRevision === entry.sha;
+        const current = index === 0 && !props.editedOnDisk;
         return (
-          <li key={entry.sha}>
-            <PopoverClose
-              render={
-                <button
-                  type="button"
-                  className={cn(
-                    "flex w-full flex-col items-start gap-0.5 rounded-md px-2 py-1.5 text-start outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                    shown && "bg-accent",
-                  )}
-                />
-              }
-              onClick={() => props.onView(latest ? null : entry)}
-            >
-              <span className="text-sm font-medium">
-                {entry.message}
-                {latest ? " · Current" : ""}
-              </span>
-              <span className="text-2xs text-muted-foreground">
-                {entry.authorName} · {timeAgo(entry.authoredAt, props.nowMs)} ·{" "}
-                <span className="font-mono">{entry.shortSha}</span>
-              </span>
-            </PopoverClose>
-          </li>
+          <HistoryRow
+            key={entry.sha}
+            shown={current ? props.viewingRevision === null : props.viewingRevision === entry.sha}
+            onClick={() => props.onView(current ? null : entry)}
+            title={current ? `${entry.message} · Current` : entry.message}
+          >
+            {entry.authorName} · {timeAgo(entry.authoredAt, props.nowMs)} ·{" "}
+            <span className="font-mono">{entry.shortSha}</span>
+          </HistoryRow>
         );
       })}
     </ol>
@@ -573,6 +592,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
                   <HistoryList
                     target={target}
                     artifactKey={selected.key}
+                    editedOnDisk={isEditedOnDisk(selected.revision)}
                     viewingRevision={viewing?.sha ?? null}
                     nowMs={nowMs}
                     onView={setViewing}

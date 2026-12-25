@@ -22,6 +22,7 @@ const KINDS: ReadonlyArray<readonly [RegExp, ArtifactKind, string]> = [
   [/\.md$/i, "markdown", "text/markdown"],
   [/\.html?$/i, "html", "text/html"],
   [/\.csv$/i, "csv", "text/csv"],
+  [/\.tsv$/i, "csv", "text/tab-separated-values"],
   [/\.json$/i, "json", "application/json"],
   [/\.txt$/i, "text", "text/plain"],
   [/\.pdf$/i, "pdf", "application/pdf"],

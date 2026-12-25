@@ -8,6 +8,7 @@ import {
   buildFolderTree,
   byRecent,
   csvTable,
+  delimiterOf,
   downloadFileName,
   isEditedOnDisk,
   matchesQuery,
@@ -111,5 +112,27 @@ describe("artifact details", () => {
     const table = csvTable('Item,Cost,Nights\nHotel,"$1,200.50",2\nGas,85,1\n');
     expect(table.header).toEqual(["Item", "Cost", "Nights"]);
     expect(table.numeric).toEqual([false, true, true]);
+    expect(table.truncated).toBe(false);
+  });
+
+  it("splits a TSV on tabs", () => {
+    const table = csvTable("name\tprice\nApple\t2\n", "\t");
+    expect(table.header).toEqual(["name", "price"]);
+    expect(table.rows).toEqual([["Apple", "2"]]);
+    expect(table.numeric).toEqual([false, true]);
+  });
+
+  it("picks tabs for a TSV artifact and commas for a CSV one", () => {
+    expect(delimiterOf({ path: "data/prices.tsv", mimeType: "text/tab-separated-values" })).toBe(
+      "\t",
+    );
+    expect(delimiterOf({ path: "data/prices.TSV", mimeType: "text/plain" })).toBe("\t");
+    expect(delimiterOf({ path: "data/prices.csv", mimeType: "text/csv" })).toBe(",");
+  });
+
+  it("says when a table is only a preview", () => {
+    const wide = Array.from({ length: 31 }, (_, column) => `c${column}`).join(",");
+    expect(csvTable(`${wide}\n${wide}\n`).truncated).toBe(true);
+    expect(csvTable(`Note\n${"x".repeat(2001)}\n`).truncated).toBe(true);
   });
 });
