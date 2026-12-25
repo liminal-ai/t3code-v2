@@ -664,6 +664,27 @@ NodeTest.test("a child archive failure still names every thread left visible", a
   NodeAssert.ok(!passed(rows));
 });
 
+NodeTest.test("a long archive error never hides an unresolved thread id", async () => {
+  const server = fakeServer([
+    shell("parent"),
+    shell("child", "parent"),
+    shell("grandchild", "child"),
+  ]);
+  const rows = [{ instance: "a", threadId: "parent", pass: true, reply: "pong" }];
+  const facts = await archiveOwn(rows, {
+    ...server,
+    archive: async (id) => {
+      if (id === "child") throw new Error(`has running delegated tasks ${"x".repeat(330)}`);
+    },
+    title: () => "",
+    list: async () => [],
+  });
+  NodeAssert.doesNotMatch(renderTable(rows), /grandchild/);
+  NodeAssert.deepEqual(facts, [
+    "Still visible after archive (unresolved): parent, child, grandchild",
+  ]);
+});
+
 NodeTest.test("a child thread still visible after archiving fails its row by id", async () => {
   const server = fakeServer([shell("t-a"), shell("sub-1", "t-a")]);
   const rows = [{ instance: "a", threadId: "t-a", pass: true }];

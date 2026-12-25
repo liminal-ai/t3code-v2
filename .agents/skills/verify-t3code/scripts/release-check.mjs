@@ -535,7 +535,7 @@ async function descendants(active, rootId, parentOf) {
         depth += 1;
       }
     } catch (error) {
-      unresolved.push(`${thread.id}: parent ${id} unreadable: ${error.message}`);
+      unresolved.push({ id: thread.id, reason: `parent ${id} unreadable: ${error.message}` });
       continue;
     }
     if (id === rootId) owned.push({ id: thread.id, depth });
@@ -566,7 +566,8 @@ async function archiveTree(row, { archive, show, family, parentOf }) {
     visible.push(...after.filter((t) => owned.has(t.id)).map((t) => t.id));
     unresolved.push(...left.unresolved);
   }
-  return { visible: [...new Set(visible)], failures, unresolved: [...new Set(unresolved)] };
+  const reasons = new Map(unresolved.map((u) => [`${u.id}: ${u.reason}`, u.id]));
+  return { visible: [...new Set(visible)], failures, unresolved: reasons };
 }
 
 export async function archiveOwn(rows, { title, archive, show, list, family }) {
@@ -584,6 +585,8 @@ export async function archiveOwn(rows, { title, archive, show, list, family }) {
   };
   let listed = [];
   let listFailed = false;
+  const unfound = [];
+  const stuck = [];
   try {
     listed = await list();
   } catch (error) {
@@ -597,6 +600,7 @@ export async function archiveOwn(rows, { title, archive, show, list, family }) {
       row.archived = false;
       row.error =
         `${row.error ?? ""} (not archived: thread list failed, so its thread "${title(row)}" was not found)`.trim();
+      unfound.push(`"${title(row)}"`);
     }
   }
   for (const row of rows.filter((r) => r.threadId)) {
@@ -609,13 +613,15 @@ export async function archiveOwn(rows, { title, archive, show, list, family }) {
       });
       const problems = [
         failures.length > 0 && `archive failed: ${failures.join("; ")}`,
-        unresolved.length > 0 && `ancestry unresolved: ${unresolved.join("; ")}`,
+        unresolved.size > 0 && `ancestry unresolved: ${[...unresolved.keys()].join("; ")}`,
         visible.length > 0 && `still visible after archive: ${visible.join(", ")}`,
       ].filter(Boolean);
+      stuck.push(...visible, ...unresolved.values());
       row.archived = problems.length === 0;
       if (!row.archived)
         row.error = `${row.error ?? row.reply ?? ""} (${problems.join("; ")})`.trim();
     } catch (error) {
+      stuck.push(row.threadId);
       row.archived = false;
       row.error = `${row.error ?? row.reply ?? ""} (archive failed: ${error.message})`.trim();
     }
@@ -625,11 +631,14 @@ export async function archiveOwn(rows, { title, archive, show, list, family }) {
       !t.archived &&
       !rows.some((r) => r.threadId === t.threadId || r.children?.includes(t.threadId)),
   );
-  return leftovers.length === 0
-    ? []
-    : [
-        `Left alone ${leftovers.length} unarchived threads this run did not start: ${leftovers.map((t) => t.threadId).join(", ")}`,
-      ];
+  return [
+    stuck.length > 0 &&
+      `Still visible after archive (unresolved): ${[...new Set(stuck)].join(", ")}`,
+    unfound.length > 0 &&
+      `Not archived because the thread list failed, threads not found: ${unfound.join(", ")}`,
+    leftovers.length > 0 &&
+      `Left alone ${leftovers.length} unarchived threads this run did not start: ${leftovers.map((t) => t.threadId).join(", ")}`,
+  ].filter(Boolean);
 }
 
 const STOP_SIGNALS = ["SIGINT", "SIGTERM"];
