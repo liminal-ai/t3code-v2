@@ -533,7 +533,14 @@ function descendantIds(family, rootId) {
 
 async function archiveTree(row, { archive, show, family }) {
   row.children = family ? descendantIds(await family(row.threadId), row.threadId) : [];
-  for (const id of [...row.children, row.threadId]) await archive(id);
+  const failures = [];
+  for (const id of [...row.children].reverse().concat(row.threadId)) {
+    try {
+      await archive(id);
+    } catch (error) {
+      failures.push(id === row.threadId ? error.message : `${id}: ${error.message}`);
+    }
+  }
   const visible = [];
   if ((await show(row.threadId))?.thread?.archived !== true) visible.push(row.threadId);
   if (family) {
@@ -541,7 +548,7 @@ async function archiveTree(row, { archive, show, family }) {
     const owned = new Set([...row.children, ...descendantIds(after, row.threadId)]);
     visible.push(...after.filter((t) => owned.has(t.id)).map((t) => t.id));
   }
-  return [...new Set(visible)];
+  return { visible: [...new Set(visible)], failures };
 }
 
 export async function archiveOwn(rows, { title, archive, show, list, family }) {
@@ -564,11 +571,13 @@ export async function archiveOwn(rows, { title, archive, show, list, family }) {
   }
   for (const row of rows.filter((r) => r.threadId)) {
     try {
-      const visible = await archiveTree(row, { archive, show, family });
+      const { visible, failures } = await archiveTree(row, { archive, show, family });
       row.archived = visible.length === 0;
       if (!row.archived)
         row.error =
-          `${row.error ?? ""} (still visible after archive: ${visible.join(", ")})`.trim();
+          failures.length > 0
+            ? `${row.error ?? row.reply ?? ""} (archive failed: ${failures.join("; ")})`.trim()
+            : `${row.error ?? ""} (still visible after archive: ${visible.join(", ")})`.trim();
     } catch (error) {
       row.archived = false;
       row.error = `${row.error ?? row.reply ?? ""} (archive failed: ${error.message})`.trim();

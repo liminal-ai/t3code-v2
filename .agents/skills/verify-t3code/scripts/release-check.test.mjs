@@ -604,6 +604,23 @@ NodeTest.test("a child thread still visible after archiving fails its row by id"
   NodeAssert.ok(!passed(rows));
 });
 
+NodeTest.test("a child that will not archive still lets its parent archive", async () => {
+  const server = fakeServer([shell("t-a"), shell("sub-1", "t-a"), shell("sub-2", "sub-1")]);
+  const rows = [{ instance: "a", threadId: "t-a", pass: true, reply: "pong" }];
+  await archiveOwn(rows, {
+    ...server,
+    archive: async (id) => {
+      if (id === "sub-1") throw new Error("has running delegated tasks");
+      server.archived.add(id);
+    },
+    title: () => "",
+    list: async () => [],
+  });
+  NodeAssert.deepEqual([...server.archived], ["sub-2", "t-a"]);
+  NodeAssert.equal(rows[0].error, "pong (archive failed: sub-1: has running delegated tasks)");
+  NodeAssert.ok(!passed(rows));
+});
+
 NodeTest.test("a failed thread list fails a started row whose thread was never found", async () => {
   const title = (row) => `release-check n1 ${row.instance} pong`;
   const rows = [
