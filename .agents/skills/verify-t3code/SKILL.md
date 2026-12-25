@@ -7,7 +7,7 @@ description: Launch this worktree's T3 Code dev server on its own state, drive t
 
 T3 Code is a web app for running coding agents in threads. The web UI is the primary surface, and the desktop app wraps it. The server's HTTP and WebSocket API and the MCP tools an agent gets inside a thread sit behind it. Native mobile is out of scope here. Use [test-t3-mobile](../test-t3-mobile/SKILL.md) for it.
 
-Read [features/README.md](features/README.md) before you drive. It indexes one recipe per feature, and the feature you changed is the one a review drives.
+Read [features/README.md](features/README.md) before you drive. It indexes one recipe per feature, and the feature you changed is the one a review drives. A change to Project Artifacts drives [features/artifacts.md](features/artifacts.md).
 
 ## Two rules that protect the live install
 

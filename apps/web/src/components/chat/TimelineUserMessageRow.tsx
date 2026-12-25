@@ -114,6 +114,7 @@ import {
   userMessageFileLabel,
 } from "./TimelineUserMessageRow.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { PromoteToArtifactsButton } from "../../fork/artifacts/PromoteToArtifactsButton";
 
 // Drawn inside the media so dark screenshots keep an edge on the dark background.
 const MEDIA_EDGE_CLASS_NAME =
@@ -252,11 +253,21 @@ function UserFileCard({
                 <T>
                   Download <Var>{label}</Var>
                 </T>
+                <PromoteToArtifactsButton
+                  threadRef={ctx.threadRef}
+                  attachmentId={file.id}
+                  title={file.name}
+                />
               </>
             }
           >
             <DownloadIcon />
           </SharedTooltipTrigger>
+          <PromoteToArtifactsButton
+            threadRef={ctx.threadRef}
+            attachmentId={file.id}
+            title={file.name}
+          />
         </>
       )}
     </div>
@@ -1326,6 +1337,11 @@ function UserTimelineRow({
                           >
                             <DownloadIcon />
                           </SharedTooltipTrigger>
+                          <PromoteToArtifactsButton
+                            threadRef={ctx.threadRef}
+                            attachmentId={file.id}
+                            title={file.name}
+                          />
                         </div>
                       );
                     }

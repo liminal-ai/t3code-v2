@@ -1,41 +1,30 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { useAtomValue } from "@effect/atom-react";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import * as Option from "effect/Option";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import { cn } from "~/lib/utils";
-import { useProject, useThreadShell } from "~/state/entities";
 import { THREAD_DETAILS_FOOT_ROW_CLASS } from "../threadDetailsFootStyles";
-import { useAttachedCount, type ProjectInfo, type ThreadInfo } from "./artifactsStore";
-import { openThreadArtifacts, projectInfo, threadInfo } from "./openFromApp";
+import { openArtifactFromHome, useThreadArtifactsHome, type ArtifactsHome } from "./ArtifactsHome";
+import { libraryAtom } from "./artifactsStore";
 
 export function ThreadArtifactsRow(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly className?: string;
 }) {
-  const thread = useThreadShell(scopeThreadRef(props.environmentId, props.threadId));
-  const project = useProject(
-    thread ? scopeProjectRef(thread.environmentId, thread.projectId) : null,
-  );
-  if (!thread || !project || project.isScratch) return null;
-  const target = projectInfo(project.environmentId, project.id, project.title);
-  return (
-    <ArtifactsFootRow
-      project={target}
-      thread={threadInfo(thread)}
-      className={props.className}
-      onOpen={() => openThreadArtifacts(thread, target)}
-    />
-  );
+  const home = useThreadArtifactsHome(scopeThreadRef(props.environmentId, props.threadId));
+  return home ? <ArtifactsFootRow home={home} className={props.className} /> : null;
 }
 
 export function ArtifactsFootRow(props: {
-  readonly project: ProjectInfo;
-  readonly thread: ThreadInfo;
+  readonly home: ArtifactsHome;
   readonly className?: string | undefined;
-  readonly onOpen: () => void;
 }) {
-  const count = useAttachedCount(props.project, props.thread);
+  const library = useAtomValue(libraryAtom(props.home.environmentId, props.home.projectId));
+  const count = Option.getOrNull(AsyncResult.value(library))?.totalCount ?? 0;
   return (
     <button
       type="button"
@@ -45,12 +34,11 @@ export function ArtifactsFootRow(props: {
         props.className,
       )}
       data-testid="thread-details-artifacts-row"
-      onClick={props.onOpen}
+      aria-label={count > 0 ? `Artifacts, ${count} in ${props.home.projectName}` : "Artifacts"}
+      onClick={() => openArtifactFromHome(props.home, null)}
     >
       <span className="min-w-0 truncate text-muted-foreground">Artifacts</span>
-      <span className={cn("shrink-0", count > 0 ? "text-foreground" : "text-muted-foreground")}>
-        {count > 0 ? `${count} attached` : "Library"}
-      </span>
+      {count > 0 ? <span className="shrink-0 text-foreground tabular-nums">{count}</span> : null}
     </button>
   );
 }

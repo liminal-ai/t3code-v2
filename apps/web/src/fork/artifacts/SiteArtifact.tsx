@@ -1,166 +1,184 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
-import { FileCodeIcon, FileImageIcon, XIcon } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ArtifactSiteFileEntry } from "@t3tools/contracts/fork/artifacts";
+import * as Effect from "effect/Effect";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import { DownloadIcon, FileCodeIcon, FileIcon, FileImageIcon, XIcon } from "lucide-react";
+import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
-import {
-  SITE_HEIGHT_MESSAGE,
-  SITE_THEME_MESSAGE,
-  siteDocument,
-  type SiteFile,
-  type SiteTheme,
-} from "./model";
+import { toArtifactRequestError } from "./artifactsClient";
+import { artifactsClient } from "./artifactsStore";
+import { formatBytes } from "./model";
 
-const SITE_TOKENS = [
-  "background",
-  "foreground",
-  "card",
-  "muted",
-  "muted-foreground",
-  "accent",
-  "border",
-  "primary",
-  "primary-foreground",
-  "font-sans",
-];
-const MAX_FRAME_HEIGHT = 20_000;
+/** The sandbox the delivery route also sets, so a site never gets T3's origin. */
+export const ARTIFACT_FRAME_SANDBOX = "allow-scripts allow-forms allow-popups allow-downloads";
 
-let lastTheme: { readonly key: string; readonly theme: SiteTheme } | null = null;
-
-// T3 themes by the root's class, inline variables and theme id, not only by the system scheme.
-function readSiteTheme(): SiteTheme {
-  const root = document.documentElement;
-  const style = getComputedStyle(root);
-  const theme: SiteTheme = {
-    scheme: root.classList.contains("dark") ? "dark" : "light",
-    tokens: Object.fromEntries(
-      SITE_TOKENS.map((name) => [name, style.getPropertyValue(`--${name}`).trim()]),
-    ),
-  };
-  const key = JSON.stringify(theme);
-  if (lastTheme?.key !== key) lastTheme = { key, theme };
-  return lastTheme.theme;
-}
-
-function subscribeTheme(onChange: () => void): () => void {
-  const observer = new MutationObserver(onChange);
-  observer.observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ["class", "style", "data-theme-id"],
-  });
-  return () => observer.disconnect();
-}
-
-function sendTheme(frame: HTMLIFrameElement | null, theme: SiteTheme): void {
-  // The sandboxed page has an opaque origin, which no target origin can name.
-  frame?.contentWindow?.postMessage({ type: SITE_THEME_MESSAGE, theme }, "*");
-}
-
-export function SiteFrame(props: { readonly title: string; readonly files: readonly SiteFile[] }) {
-  const theme = useSyncExternalStore(subscribeTheme, readSiteTheme);
-  const frameRef = useRef<HTMLIFrameElement>(null);
-  // The page keeps the theme it loaded with; later changes reach it as messages, without a reload.
-  const [loadTheme] = useState(theme);
-  const [height, setHeight] = useState<number | null>(null);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- sends T3's new theme into the running site, which cannot read the parent page
-  useEffect(() => sendTheme(frameRef.current, theme), [theme]);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for the height the running site reports, so the frame fits its page
-  useEffect(() => {
-    const onMessage = (event: MessageEvent) => {
-      const data: unknown = event.data;
-      if (event.source !== frameRef.current?.contentWindow) return;
-      if (typeof data !== "object" || data === null) return;
-      const message = data as { readonly type?: unknown; readonly height?: unknown };
-      if (message.type !== SITE_HEIGHT_MESSAGE || typeof message.height !== "number") return;
-      setHeight(Math.min(message.height, MAX_FRAME_HEIGHT));
-    };
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, []);
-
+/** A document from its delivery grant: never `srcdoc`, so it runs in its own opaque origin. */
+export function ArtifactFrame(props: {
+  readonly src: string;
+  readonly title: string;
+  readonly className?: string;
+}) {
   return (
     <iframe
-      ref={frameRef}
-      sandbox="allow-scripts allow-forms"
+      sandbox={ARTIFACT_FRAME_SANDBOX}
+      referrerPolicy="no-referrer"
       title={props.title}
-      srcDoc={siteDocument(props.files, loadTheme)}
-      onLoad={(event) => sendTheme(event.currentTarget, theme)}
-      style={height === null ? undefined : { height }}
-      className="min-h-[540px] w-full grow rounded-xl border bg-background"
+      src={props.src}
+      className={cn("min-h-[480px] w-full flex-1 rounded-xl border bg-white", props.className)}
     />
   );
 }
 
-function byteSize(text: string): string {
-  const size = new Blob([text]).size;
-  return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`;
+/** A file of the site, read from the same grant that serves its page. */
+function siteFileUrl(frameUrl: string, relativePath: string): string {
+  const encoded = relativePath.split("/").map(encodeURIComponent).join("/");
+  return new URL(encoded, frameUrl).toString();
 }
 
+const siteFileText = Atom.family((key: string) => {
+  const [environmentId, url] = JSON.parse(key) as [EnvironmentId, string];
+  return Atom.make(
+    Effect.tryPromise({
+      try: () => artifactsClient(environmentId).readGrantedText(url),
+      catch: toArtifactRequestError,
+    }),
+  ).pipe(Atom.setIdleTTL(30_000));
+});
+
+const isImage = (file: ArtifactSiteFileEntry) => file.mimeType.startsWith("image/");
+const isText = (file: ArtifactSiteFileEntry) =>
+  /^text\/|json|javascript|xml|svg/.test(file.mimeType);
+
+function SiteFileView(props: {
+  readonly environmentId: EnvironmentId;
+  readonly file: ArtifactSiteFileEntry;
+  readonly url: string;
+}) {
+  if (isImage(props.file)) {
+    return (
+      <img
+        alt={props.file.relativePath}
+        className="m-4 max-w-[calc(100%-2rem)] rounded-lg border bg-white"
+        src={props.url}
+      />
+    );
+  }
+  if (!isText(props.file)) {
+    return (
+      <p className="p-4 text-sm text-muted-foreground">
+        {props.file.mimeType} · {formatBytes(props.file.sizeBytes)}. Download the site to open it.
+      </p>
+    );
+  }
+  return <SiteFileText environmentId={props.environmentId} url={props.url} />;
+}
+
+function SiteFileText(props: { readonly environmentId: EnvironmentId; readonly url: string }) {
+  const text = useAtomValue(siteFileText(JSON.stringify([props.environmentId, props.url])));
+  if (AsyncResult.isFailure(text)) {
+    return <p className="p-4 text-sm text-muted-foreground">This file could not be read.</p>;
+  }
+  if (!AsyncResult.isSuccess(text)) {
+    return <p className="p-4 text-sm text-muted-foreground">Loading…</p>;
+  }
+  return (
+    <pre className="p-4 font-mono text-xs leading-5 whitespace-pre-wrap text-foreground/90">
+      {text.value}
+    </pre>
+  );
+}
+
+function FileTypeIcon(props: { readonly file: ArtifactSiteFileEntry }) {
+  const Icon = isImage(props.file) ? FileImageIcon : isText(props.file) ? FileCodeIcon : FileIcon;
+  return <Icon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />;
+}
+
+/** Every file of a site, read only; editing a site goes through its agent or a new upload. */
 export function SiteFilesPanel(props: {
+  readonly environmentId: EnvironmentId;
   readonly root: string;
-  readonly files: readonly SiteFile[];
+  readonly files: readonly ArtifactSiteFileEntry[];
+  readonly frameUrl: string;
+  readonly onDownloadZip: () => void;
   readonly onClose: () => void;
 }) {
-  const [path, setPath] = useState(props.files[0]?.path ?? "");
-  const file = props.files.find((candidate) => candidate.path === path) ?? props.files[0];
+  const [path, setPath] = useState(
+    props.files.find((file) => file.relativePath === "index.html")?.relativePath ??
+      props.files[0]?.relativePath ??
+      "",
+  );
+  const file = props.files.find((candidate) => candidate.relativePath === path) ?? props.files[0];
   return (
     <aside
       aria-label="Site files"
       className="absolute inset-y-0 end-0 z-10 flex w-[min(480px,100%)] flex-col border-s bg-popover shadow-2xl"
     >
       <header className="flex h-11 shrink-0 items-center gap-2 border-b ps-4 pe-2">
-        <span className="text-sm font-medium">Site files ({props.files.length})</span>
-        <span className="truncate text-xs text-muted-foreground">{props.root}/ · read only</span>
+        <span className="shrink-0 text-sm font-medium">Site files ({props.files.length})</span>
+        <span className="min-w-0 truncate text-xs text-muted-foreground">
+          {props.root}/ · read only
+        </span>
+        <span className="flex-1" />
+        <Button size="xs" variant="ghost-muted" onClick={props.onDownloadZip}>
+          <DownloadIcon />
+          .zip
+        </Button>
         <Button
           size="icon-xs"
           variant="ghost-muted"
-          className="ms-auto"
           aria-label="Close site files"
           onClick={props.onClose}
         >
           <XIcon />
         </Button>
       </header>
-      <div className="flex shrink-0 flex-col border-b p-1.5" role="tablist" aria-label="Files">
+      <div
+        className="flex max-h-[40%] shrink-0 flex-col overflow-y-auto border-b p-1.5"
+        role="tablist"
+        aria-label="Files"
+      >
         {props.files.map((candidate) => {
-          const Icon = candidate.path.endsWith(".svg") ? FileImageIcon : FileCodeIcon;
-          const selected = candidate.path === file?.path;
+          const selected = candidate.relativePath === file?.relativePath;
           return (
             <button
-              key={candidate.path}
+              key={candidate.relativePath}
               type="button"
               role="tab"
               aria-selected={selected}
               className={cn(
-                "flex h-7 items-center gap-2 rounded-md px-2 text-start text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                "flex h-7 shrink-0 items-center gap-2 rounded-md px-2 text-start text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                 selected && "bg-accent font-medium",
               )}
-              onClick={() => setPath(candidate.path)}
+              onClick={() => setPath(candidate.relativePath)}
             >
-              <Icon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1 truncate font-mono text-xs">{candidate.path}</span>
+              <FileTypeIcon file={candidate} />
+              <span className="min-w-0 flex-1 truncate font-mono text-xs">
+                {candidate.relativePath}
+              </span>
               <span className="text-2xs font-normal text-muted-foreground tabular-nums">
-                {byteSize(candidate.text)}
+                {formatBytes(candidate.sizeBytes)}
               </span>
             </button>
           );
         })}
       </div>
       {file ? (
-        <div role="tabpanel" aria-label={file.path} className="min-h-0 flex-1 overflow-auto">
-          {file.path.endsWith(".svg") ? (
-            <img
-              alt={file.path}
-              className="m-4 max-w-[calc(100%-2rem)] rounded-lg border"
-              src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(file.text)}`}
-            />
-          ) : null}
-          <pre className="p-4 font-mono text-xs leading-5 whitespace-pre-wrap text-foreground/90">
-            {file.text}
-          </pre>
+        <div
+          role="tabpanel"
+          aria-label={file.relativePath}
+          className="min-h-0 flex-1 overflow-auto scrollbar-gutter-both"
+        >
+          <SiteFileView
+            key={file.relativePath}
+            environmentId={props.environmentId}
+            file={file}
+            url={siteFileUrl(props.frameUrl, file.relativePath)}
+          />
         </div>
       ) : null}
     </aside>

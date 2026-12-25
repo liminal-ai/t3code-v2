@@ -1,287 +1,179 @@
-import { beforeEach, describe, expect, it } from "vite-plus/test";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ArtifactPresentEvent } from "@t3tools/contracts/fork/artifacts";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import type * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
-  attachArtifact,
-  attachedIds,
-  attachedThreads,
+  createFakeArtifactsClient,
+  TEST_ENVIRONMENT_ID,
+  TEST_PROJECT_ID,
+} from "./artifacts.testkit";
+import {
+  artifactViewAtom,
+  canPresent,
   closeArtifacts,
-  deleteArtifact,
-  detachArtifact,
+  handleArtifactEvent,
+  libraryAtom,
   openArtifacts,
-  presentArtifactIfActive,
-  renameArtifact,
-  resetSampleData,
-  restoreVersion,
-  saveFromAgent,
-  setArtifactTaskChecked,
+  presentArtifact,
+  provideArtifactsClient,
+  resetArtifactsStore,
   setForegroundThread,
   useArtifactsStore,
 } from "./artifactsStore";
-import { currentContent } from "./model";
 
-const family = { key: "env:family", name: "Family" };
-const workshop = { key: "env:workshop", name: "Workshop" };
-const patrick = { key: "env:t-patrick", title: "Patrick" };
-const savannah = { key: "env:t-savannah", title: "Savannah hotels" };
-const groceries = { key: "env:t-groceries", title: "Grocery run" };
+const PATRICK = ThreadId.make("thread-patrick");
+const GROCERIES = ThreadId.make("thread-groceries");
+const OTHER_ENVIRONMENT = EnvironmentId.make("environment-other");
 
-const state = () => useArtifactsStore.getState();
-const library = (key = family.key) => state().libraries[key] ?? [];
-const titles = (threadKey: string) =>
-  (state().attachments[threadKey] ?? []).map(
-    (id) => library().find((artifact) => artifact.id === id)?.title,
-  );
-
-beforeEach(() => {
-  useArtifactsStore.setState({
-    libraries: {},
-    attachments: {},
-    threads: {},
-    selection: {},
-    open: false,
-    target: null,
-    foregroundThreadKey: null,
-  });
-  openArtifacts({ project: family, thread: patrick, projectThreads: [savannah, groceries] });
+const present = (threadId = PATRICK): ArtifactPresentEvent => ({
+  type: "present",
+  projectId: TEST_PROJECT_ID,
+  threadId,
+  artifactKey: "art_travel_drive_md",
+  path: "travel/drive.md",
+  title: "Drive itinerary",
+  kind: "markdown",
+  presentedBy: { kind: "agent", label: "Patrick" },
+  requestedAt: "2026-12-24T12:00:00.000Z",
 });
 
-describe("opening", () => {
-  it("seeds the project library and each thread's attachments from its title", () => {
-    expect(library()).toHaveLength(30);
-    expect(titles(patrick.key)).toEqual(["Drive itinerary", "Trip Companion", "Packing checklist"]);
-    expect(titles(savannah.key)).toEqual(["Hotels", "Trip budget.csv"]);
-    expect(titles(groceries.key)).toEqual([]);
-    expect(state().target).toEqual({
-      project: family,
-      thread: patrick,
-      tab: "thread",
-      artifactId: null,
-      presentedBy: null,
-    });
-  });
+afterEach(() => resetArtifactsStore());
 
-  it("opens on the project when the thread has nothing attached", () => {
-    openArtifacts({ project: family, thread: groceries, projectThreads: [] });
-    expect(state().target?.tab).toBe("project");
-  });
+async function settled<A>(
+  registry: AtomRegistry.AtomRegistry,
+  atom: Atom.Atom<AsyncResult.AsyncResult<A, unknown>>,
+): Promise<A> {
+  await expect
+    .poll(() => {
+      const result = registry.get(atom);
+      return AsyncResult.isSuccess(result) && !result.waiting;
+    })
+    .toBe(true);
+  return (registry.get(atom) as AsyncResult.Success<A, unknown>).value;
+}
 
-  it("gives each project its own library", () => {
-    openArtifacts({ project: workshop, thread: null, projectThreads: [] });
-    expect(library(workshop.key).map((artifact) => artifact.title)).toEqual([
-      "Workbench joinery plan",
-      "Cut list optimizer",
-      "Lumber price sheet.csv",
-      "Shop layout.svg",
-      "Dust collector manual.pdf",
-      "Router jig template.dxf",
-    ]);
-    expect(library()).toHaveLength(30);
-  });
-
-  it("falls back to a starter library for any other project", () => {
-    openArtifacts({
-      project: { key: "env:other", name: "Taxes 2027" },
-      thread: null,
-      projectThreads: [],
-    });
-    expect(library("env:other")).toHaveLength(4);
-  });
-
-  it("shows which threads share an artifact, sample peers included", () => {
-    const hotels = library().find((artifact) => artifact.title === "Hotels")!;
-    expect(attachedThreads(state(), family.key, hotels.id).map((thread) => thread.title)).toEqual([
-      "Savannah hotels",
-      "Savannah hotel options",
-    ]);
-  });
-});
-
-describe("opening on one artifact", () => {
-  it("opens on the thread tab when the artifact is attached there, and remembers it", () => {
-    openArtifacts({
-      project: family,
-      thread: patrick,
-      projectThreads: [],
-      artifactId: "packing-checklist",
-      presentedBy: "Patrick",
-    });
-    expect(state().target).toMatchObject({
-      tab: "thread",
-      artifactId: "packing-checklist",
-      presentedBy: "Patrick",
-    });
-    expect(state().selection[family.key]).toBe("packing-checklist");
-  });
-
-  it("opens on the project tab for an artifact the thread has not attached", () => {
-    openArtifacts({ project: family, thread: patrick, projectThreads: [], artifactId: "hotels" });
-    expect(state().target).toMatchObject({
-      tab: "project",
-      artifactId: "hotels",
-      presentedBy: null,
-    });
-  });
-
-  it("ignores an artifact the project does not have", () => {
-    const before = state().selection;
-    openArtifacts({
-      project: family,
-      thread: patrick,
-      projectThreads: [],
-      artifactId: "deleted-long-ago",
-      presentedBy: "Patrick",
-    });
-    expect(state().target).toMatchObject({ tab: "thread", artifactId: null, presentedBy: null });
-    expect(state().selection).toBe(before);
-  });
-});
-
-describe("an agent presenting an artifact", () => {
-  const present = () =>
-    presentArtifactIfActive({
-      project: family,
-      thread: patrick,
-      projectThreads: [savannah],
-      artifactId: "packing-checklist",
-      presentedBy: "Patrick",
-    });
-
-  it("opens it while the user is looking at the agent's thread", () => {
-    closeArtifacts();
-    setForegroundThread(patrick.key);
-    expect(present()).toBe(true);
-    expect(state().open).toBe(true);
-    expect(state().target).toMatchObject({
-      thread: patrick,
-      artifactId: "packing-checklist",
-      presentedBy: "Patrick",
-    });
-  });
-
-  it("does nothing while the user is elsewhere, and nothing when they come back", () => {
-    closeArtifacts();
-    const session = state().session;
-    setForegroundThread(savannah.key);
-    expect(present()).toBe(false);
-    setForegroundThread(patrick.key);
-    expect(state()).toMatchObject({ open: false, session });
-    setForegroundThread(null);
-    expect(present()).toBe(false);
-    expect(state().open).toBe(false);
-  });
-
-  it("leaves a library the user already has open alone", () => {
-    setForegroundThread(patrick.key);
-    const session = state().session;
-    expect(present()).toBe(false);
-    expect(state().session).toBe(session);
-  });
-});
-
-describe("an agent saving from chat", () => {
-  it("adds a version under the agent's name and attaches it to the thread", () => {
-    const fresh = { key: "env:t-florida", title: "Florida plans" };
-    saveFromAgent(
-      { project: family, thread: fresh, projectThreads: [] },
-      "trip-budget-csv",
-      "Patrick",
-      "Updated from chat",
+describe("artifact_show presentation", () => {
+  it("opens only over the visible thread on screen, and never over an open library", () => {
+    const onPatrick = {
+      open: false,
+      foregroundThread: { environmentId: TEST_ENVIRONMENT_ID, threadId: PATRICK },
+    };
+    expect(canPresent(onPatrick, TEST_ENVIRONMENT_ID, present(), true)).toBe(true);
+    expect(canPresent(onPatrick, TEST_ENVIRONMENT_ID, present(), false)).toBe(false);
+    expect(canPresent(onPatrick, TEST_ENVIRONMENT_ID, present(GROCERIES), true)).toBe(false);
+    expect(canPresent(onPatrick, OTHER_ENVIRONMENT, present(), true)).toBe(false);
+    expect(canPresent({ ...onPatrick, open: true }, TEST_ENVIRONMENT_ID, present(), true)).toBe(
+      false,
     );
-    expect(titles(fresh.key)).toEqual([
-      "Drive itinerary",
-      "Trip Companion",
-      "Packing checklist",
-      "Trip budget.csv",
-    ]);
-    const budget = library().find((artifact) => artifact.id === "trip-budget-csv")!;
-    expect(budget.versions).toHaveLength(3);
-    expect(budget.versions[0]).toMatchObject({ author: "Patrick", summary: "Updated from chat" });
-    expect(budget.versions[0].content).toBe(budget.versions[1]!.content);
-  });
-});
-
-describe("attach, detach and delete", () => {
-  const itinerary = () => library().find((artifact) => artifact.title === "Drive itinerary")!;
-
-  it("detaches from one thread and keeps the artifact in the project", () => {
-    const index = detachArtifact(patrick.key, itinerary().id);
-    expect(index).toBe(0);
-    expect(titles(patrick.key)).toEqual(["Trip Companion", "Packing checklist"]);
-    expect(library()).toHaveLength(30);
-
-    attachArtifact(patrick.key, itinerary().id, index);
-    expect(titles(patrick.key)[0]).toBe("Drive itinerary");
+    expect(
+      canPresent({ open: false, foregroundThread: null }, TEST_ENVIRONMENT_ID, present(), true),
+    ).toBe(false);
   });
 
-  it("attaches once, at the end", () => {
-    const hotels = library().find((artifact) => artifact.title === "Hotels")!;
-    attachArtifact(patrick.key, hotels.id);
-    attachArtifact(patrick.key, hotels.id);
-    expect(titles(patrick.key)).toEqual([
-      "Drive itinerary",
-      "Trip Companion",
-      "Packing checklist",
-      "Hotels",
-    ]);
-  });
-
-  it("deletes from the project and from every thread", () => {
-    const hotels = library().find((artifact) => artifact.title === "Hotels")!;
-    attachArtifact(patrick.key, hotels.id);
-    deleteArtifact(family.key, hotels.id);
-    expect(library()).toHaveLength(29);
-    expect(titles(patrick.key)).not.toContain("Hotels");
-    expect(titles(savannah.key)).toEqual(["Trip budget.csv"]);
-  });
-
-  it("counts a thread not seen yet without the artifacts deleted since", () => {
-    const hotels = library().find((artifact) => artifact.title === "Hotels")!;
-    deleteArtifact(family.key, hotels.id);
-    expect(attachedIds(state(), family, { key: "env:new", title: "Hotel ideas" })).toHaveLength(1);
-  });
-});
-
-describe("editing", () => {
-  it("keeps thread attachments through a rename and move", () => {
-    const id = library()[0]!.id;
-    renameArtifact(family.key, id, { title: "Road trip plan", folder: ["Travel"] });
-    expect(titles(patrick.key)[0]).toBe("Road trip plan");
-    expect(library()[0]).toMatchObject({ title: "Road trip plan", folder: ["Travel"] });
-  });
-
-  it("checks a task in the markdown itself", () => {
-    const checklist = library().find((artifact) => artifact.title === "Packing checklist")!;
-    const content = currentContent(checklist);
-    if (content.kind !== "markdown") throw new Error("expected markdown");
-    const offset = content.body.indexOf("[ ] Sunglasses");
-    setArtifactTaskChecked(family.key, checklist.id, offset, true);
-    const after = currentContent(library().find((artifact) => artifact.id === checklist.id)!);
-    expect(after.kind === "markdown" && after.body).toContain("- [x] Sunglasses");
-  });
-
-  it("restores an old version as a new version on top", () => {
-    const itinerary = library()[0]!;
-    const first = itinerary.versions.at(-1)!;
-    restoreVersion(family.key, itinerary.id, first.id);
-    const restored = library()[0]!;
-    expect(restored.versions).toHaveLength(4);
-    expect(restored.versions[0]).toMatchObject({
-      summary: "Restored version 1",
-      content: first.content,
+  it("opens the presented artifact with who showed it", () => {
+    setForegroundThread({ environmentId: TEST_ENVIRONMENT_ID, threadId: PATRICK });
+    expect(presentArtifact(TEST_ENVIRONMENT_ID, present())).toBe(true);
+    expect(useArtifactsStore.getState()).toMatchObject({
+      open: true,
+      target: {
+        environmentId: TEST_ENVIRONMENT_ID,
+        projectId: TEST_PROJECT_ID,
+        threadId: PATRICK,
+        artifactKey: "art_travel_drive_md",
+        presentedBy: "Patrick",
+      },
     });
   });
+
+  it("drops a presentation made while away, so nothing pops up on return", () => {
+    setForegroundThread({ environmentId: TEST_ENVIRONMENT_ID, threadId: GROCERIES });
+    expect(presentArtifact(TEST_ENVIRONMENT_ID, present())).toBe(false);
+    setForegroundThread({ environmentId: TEST_ENVIRONMENT_ID, threadId: PATRICK });
+    expect(useArtifactsStore.getState().open).toBe(false);
+    expect(useArtifactsStore.getState().target).toBeNull();
+  });
+
+  it("keeps the library the user has open when an agent presents something else", () => {
+    setForegroundThread({ environmentId: TEST_ENVIRONMENT_ID, threadId: PATRICK });
+    openArtifacts({
+      environmentId: TEST_ENVIRONMENT_ID,
+      projectId: TEST_PROJECT_ID,
+      projectName: "Family",
+      threadId: PATRICK,
+      threadTitle: "Patrick",
+      artifactKey: "art_groceries_md",
+      presentedBy: null,
+    });
+    const session = useArtifactsStore.getState().session;
+    expect(presentArtifact(TEST_ENVIRONMENT_ID, present())).toBe(false);
+    expect(useArtifactsStore.getState()).toMatchObject({
+      session,
+      target: { artifactKey: "art_groceries_md", presentedBy: null },
+    });
+    closeArtifacts();
+    expect(useArtifactsStore.getState().open).toBe(false);
+  });
 });
 
-describe("reset", () => {
-  it("puts the sample back and keeps the library open on the same threads", () => {
-    deleteArtifact(family.key, library()[0]!.id);
-    detachArtifact(savannah.key, library()[0]!.id);
-    resetSampleData();
-    expect(library()).toHaveLength(30);
-    expect(titles(savannah.key)).toEqual(["Hotels", "Trip budget.csv"]);
-    expect(titles(patrick.key)).toHaveLength(3);
-    expect(state().open).toBe(true);
-    closeArtifacts();
-    expect(state().open).toBe(false);
+describe("live library data", () => {
+  it("reads the library again when the server says it changed", async () => {
+    const fake = createFakeArtifactsClient([{ path: "travel/drive.md" }]);
+    using _client = provideArtifactsClient(() => fake.client);
+    const registry = AtomRegistry.make();
+    const atom = libraryAtom(TEST_ENVIRONMENT_ID, TEST_PROJECT_ID);
+    const unmount = registry.mount(atom);
+    try {
+      expect((await settled(registry, atom)).totalCount).toBe(1);
+      await fake.client.create({
+        projectId: TEST_PROJECT_ID,
+        path: "travel/packing.md",
+        content: "- [ ] Sunscreen",
+        actor: { kind: "agent", label: "Patrick" },
+      });
+      handleArtifactEvent(registry, TEST_ENVIRONMENT_ID, {
+        type: "changed",
+        projectId: TEST_PROJECT_ID,
+        reason: "created",
+      });
+      await expect
+        .poll(() => {
+          const result = registry.get(atom);
+          return AsyncResult.isSuccess(result) ? result.value.totalCount : null;
+        })
+        .toBe(2);
+      expect(fake.callsTo("list")).toHaveLength(2);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("opens a document with its content, and a page with a short-lived frame URL", async () => {
+    const fake = createFakeArtifactsClient([
+      { path: "notes/plan.md", content: "# Plan\n\n- [ ] Book" },
+      { path: "pages/menu.html", content: "<h1>Menu</h1>" },
+      { path: "photos/beach.png" },
+    ]);
+    using _client = provideArtifactsClient(() => fake.client);
+    const registry = AtomRegistry.make();
+    const read = async (key: string) => {
+      const atom = artifactViewAtom(TEST_ENVIRONMENT_ID, TEST_PROJECT_ID, key, null);
+      const unmount = registry.mount(atom);
+      try {
+        return await settled(registry, atom);
+      } finally {
+        unmount();
+      }
+    };
+    expect(await read("art_notes_plan_md")).toMatchObject({
+      read: { content: "# Plan\n\n- [ ] Book" },
+      frameUrl: null,
+    });
+    const page = await read("art_pages_menu_html");
+    expect(page.read.content).toBe("<h1>Menu</h1>");
+    expect(page.frameUrl).toContain("/serve/");
+    expect((await read("art_photos_beach_png")).read.content).toBeUndefined();
   });
 });

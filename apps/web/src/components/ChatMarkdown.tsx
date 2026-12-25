@@ -1692,7 +1692,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
     if (artifactLink) {
       const written = hastPlainTextDeep(node);
       const label = written && parseArtifactLinkHref(written) === null ? written : null;
-      return <MarkdownArtifactLink link={artifactLink} label={label} />;
+      return (
+        <MarkdownArtifactLink link={artifactLink} label={label} threadRef={threadRef ?? null} />
+      );
     }
     const contextReference = href ? parseComposerContextHref(href) : null;
     if (contextReference) {

@@ -1,68 +1,59 @@
-import { extensionOf, slug, type Artifact } from "./model";
+import type { ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
 
-/** `t3-artifact://<ref>?project=<name>`, where `ref` is an artifact's id, slug or project path. */
+import { PATH_KEY_PREFIX } from "./model";
+
+/** `t3-artifact://<key>`: a reference to an artifact of the thread's project, not membership. */
 export interface ArtifactLink {
-  readonly ref: string;
-  /** The project the link names, when it names one; otherwise the thread's own. */
-  readonly project: string | null;
+  /** An artifact id (`art_…`), a `path:<path>` key, or a bare project path. */
+  readonly key: string;
+  readonly href: string;
 }
 
-const ARTIFACT_HREF = /^t3-artifact:\/\/([^?#]*)(?:\?([^#]*))?(?:#.*)?$/i;
+const ARTIFACT_HREF = /^t3-artifact:\/\/([^?#]*)(?:[?#].*)?$/i;
 const EDGE_SLASHES = /^\/+|\/+$/g;
-const DOCUMENT_SUFFIX = /\.(?:md|markdown|html?)$/i;
+const PAREN = /[()]/g;
 
 export function parseArtifactLinkHref(href: string): ArtifactLink | null {
-  const match = ARTIFACT_HREF.exec(href.trim());
+  const trimmed = href.trim();
+  const match = ARTIFACT_HREF.exec(trimmed);
   if (!match) return null;
-  let ref: string;
+  let key: string;
   try {
-    ref = decodeURIComponent(match[1]!).replace(EDGE_SLASHES, "").trim();
+    key = decodeURIComponent(match[1]!).replace(EDGE_SLASHES, "").trim();
   } catch {
     return null;
   }
-  if (!ref) return null;
-  const project = new URLSearchParams(match[2] ?? "").get("project")?.trim() || null;
-  return { ref, project };
+  return key ? { key, href: trimmed } : null;
 }
 
-function withoutExtension(name: string): string {
-  const extension = extensionOf(name);
-  return extension ? name.slice(0, -extension.length - 1) : name;
+export function artifactLinkHref(key: string): string {
+  const encoded = encodeURIComponent(key).replace(
+    PAREN,
+    (paren) => `%${paren.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `t3-artifact://${encoded}`;
 }
 
-function normalizePath(path: string): string {
-  return path
-    .split("/")
-    .map((part) => part.trim().replace(/\s+/g, " "))
-    .filter(Boolean)
-    .join("/")
-    .toLowerCase();
+function escapeLabel(label: string): string {
+  return label.replace(/\s+/g, " ").replace(/[\\[\]]/g, "\\$&");
 }
 
-function matchKeys(artifact: Artifact): ReadonlySet<string> {
-  const path = normalizePath([...artifact.folder, artifact.title].join("/"));
-  return new Set([
-    artifact.id,
-    slug(artifact.title),
-    slug(withoutExtension(artifact.title)),
-    path,
-    withoutExtension(path),
-  ]);
+/** The Markdown an agent writes for an artifact, which copying a reply gives back. */
+export function artifactMarkdownLink(label: string, href: string): string {
+  return `[${escapeLabel(label)}](${href})`;
 }
 
-/**
- * Finds the artifact a link means by its exact id first, then by slug or project path, ignoring
- * case and edge slashes, then once more without a `.md` or `.html` suffix.
- */
-export function resolveArtifactByRef(library: readonly Artifact[], ref: string): Artifact | null {
-  const wanted = normalizePath(ref);
-  if (!wanted) return null;
-  const exact = library.find((artifact) => artifact.id === wanted);
-  if (exact) return exact;
-  const find = (candidate: string) => {
-    const keys = candidate.includes("/") ? [candidate] : [candidate, slug(candidate)];
-    return library.find((artifact) => keys.some((key) => matchKeys(artifact).has(key))) ?? null;
-  };
-  const bare = wanted.replace(DOCUMENT_SUFFIX, "");
-  return find(wanted) ?? (bare !== wanted ? find(bare) : null);
+export function findArtifactByKey(
+  items: readonly ArtifactSummary[],
+  key: string,
+): ArtifactSummary | null {
+  if (key.startsWith(PATH_KEY_PREFIX)) {
+    const path = key.slice(PATH_KEY_PREFIX.length).replace(EDGE_SLASHES, "");
+    return items.find((item) => item.path === path) ?? null;
+  }
+  return (
+    items.find((item) => item.key === key || item.artifactId === key) ??
+    items.find((item) => item.path === key) ??
+    null
+  );
 }

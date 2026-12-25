@@ -1,23 +1,45 @@
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { createFakeArtifactsClient } from "./artifacts.testkit";
 import {
   ancestorPaths,
   buildFolderTree,
   byRecent,
   csvTable,
   downloadFileName,
+  isEditedOnDisk,
   matchesQuery,
-  siteDocument,
-  timeAgo,
   treeOrder,
-  type Artifact,
+  viewerLinkKey,
   type ArtifactTreeNode,
 } from "./model";
-import { sampleLibrary } from "./sampleData";
 
-const NOW = Date.parse("2026-12-24T12:00:00.000Z");
-const family = sampleLibrary("Family", NOW);
-const byTitle = (title: string): Artifact => family.find((artifact) => artifact.title === title)!;
+const PROJECT = ProjectId.make("project-model");
+
+async function library(): Promise<readonly ArtifactSummary[]> {
+  const { client } = createFakeArtifactsClient(
+    [
+      {
+        path: "travel/florida/drive.md",
+        title: "Drive itinerary",
+        updatedAt: "2026-12-22T00:00:00Z",
+      },
+      {
+        path: "travel/florida/companion",
+        title: "Trip Companion",
+        description: "Live map and packing list",
+        siteFiles: { "index.html": "<p>x</p>", "css/site.css": "p{}" },
+        updatedAt: "2026-12-23T00:00:00Z",
+      },
+      { path: "travel/cabin/budget.csv", title: "Cabin budget", updatedAt: "2026-12-10T00:00:00Z" },
+      { path: "groceries.md", title: "Groceries", updatedAt: "2026-12-24T00:00:00Z" },
+    ],
+    PROJECT,
+  );
+  return (await client.list(PROJECT)).items;
+}
 
 function outline(nodes: readonly ArtifactTreeNode[]): unknown[] {
   return nodes.map((node) =>
@@ -28,142 +50,66 @@ function outline(nodes: readonly ArtifactTreeNode[]): unknown[] {
 }
 
 describe("buildFolderTree", () => {
-  it("nests folders first, in library order, with descendant counts", () => {
-    const tree = buildFolderTree(family);
-    expect(
-      tree.map((node) => (node.type === "folder" ? `${node.name} ${node.count}` : "")),
-    ).toEqual(["Travel 14", "Household 7", "Finance 5", "Health 2", "Kitchen 2"]);
-    expect(outline(tree)[0]).toEqual({
-      "Travel (14)": [
-        {
-          "Florida trip (8)": [
-            "Drive itinerary",
-            "Trip Companion",
-            "Packing checklist",
-            "Hotels",
-            "Trip budget.csv",
-            "Hotel confirmation - Perry Lane.pdf",
-            "Savannah route map.svg",
-            "Florida waypoints.gpx",
-          ],
-        },
-        { "Summer cabin (4)": expect.any(Array) },
-        { "Weekend ideas (2)": ["Weekend away", "Blue Ridge trails"] },
-      ],
-    });
+  it("nests folders before artifacts and keeps a site as one artifact", async () => {
+    const tree = buildFolderTree(await library());
+    expect(outline(tree)).toEqual([
+      {
+        "travel (3)": [
+          { "cabin (1)": ["Cabin budget"] },
+          { "florida (2)": ["Drive itinerary", "Trip Companion"] },
+        ],
+      },
+      "Groceries",
+    ]);
+    expect(treeOrder(tree).map((artifact) => artifact.title)).not.toContain("index.html");
   });
 
-  it("keeps a compound site as one artifact, not a folder of its files", () => {
-    const florida = buildFolderTree(family)[0]!;
-    const paths = treeOrder([florida]).map((artifact) => artifact.title);
-    expect(paths).toContain("Trip Companion");
-    expect(paths).not.toContain("index.html");
-    expect(byTitle("Trip Companion").versions[0].content).toMatchObject({
-      kind: "site",
-      root: "trip-companion",
-      files: [
-        { path: "index.html" },
-        { path: "app.js" },
-        { path: "styles.css" },
-        { path: "stops.json" },
-        { path: "coast.svg" },
-      ],
-    });
-  });
-
-  it("orders artifacts depth first, collapsed folders included, for previous and next", () => {
-    const order = treeOrder(buildFolderTree(family));
-    expect(order).toHaveLength(family.length);
-    expect(order[0]?.title).toBe("Drive itinerary");
-    expect(order.at(-1)?.title).toBe("Weeknight meal rotation");
-  });
-
-  it("names every folder that holds an artifact", () => {
-    expect(ancestorPaths(byTitle("Hotels").folder)).toEqual(["Travel", "Travel / Florida trip"]);
+  it("names every folder that holds an artifact, outermost first", () => {
+    expect(ancestorPaths("travel/florida")).toEqual(["travel", "travel/florida"]);
+    expect(ancestorPaths("")).toEqual([]);
   });
 });
 
-describe("matchesQuery", () => {
-  it("matches every word against title, folder, type and summary", () => {
+describe("search and order", () => {
+  it("matches every word against the title, path, and description", async () => {
+    const items = await library();
     const titles = (query: string) =>
-      family.filter((artifact) => matchesQuery(artifact, query)).map((a) => a.title);
-    expect(titles("savannah")).toEqual(["Drive itinerary", "Hotels", "Savannah route map.svg"]);
-    expect(titles("pdf taxes")).toEqual(["Property tax statement.pdf"]);
-    expect(titles("site")).toEqual(["Trip Companion", "Kitchen Layout Planner"]);
-    expect(titles("summer cabin csv")).toEqual(["Boat rental quotes.csv"]);
-    expect(titles("  ")).toHaveLength(family.length);
+      items.filter((artifact) => matchesQuery(artifact, query)).map((artifact) => artifact.title);
+    expect(titles("packing")).toEqual(["Trip Companion"]);
+    expect(titles("florida drive")).toEqual(["Drive itinerary"]);
+    expect(titles("CABIN")).toEqual(["Cabin budget"]);
+    expect(titles("")).toHaveLength(4);
+  });
+
+  it("lists the most recently updated first", async () => {
+    expect(byRecent(await library()).map((artifact) => artifact.title)).toEqual([
+      "Groceries",
+      "Trip Companion",
+      "Drive itinerary",
+      "Cabin budget",
+    ]);
   });
 });
 
-describe("byRecent", () => {
-  it("puts the most recently updated first", () => {
-    expect(
-      byRecent(family)
-        .slice(0, 2)
-        .map((artifact) => artifact.title),
-    ).toEqual(["Drive itinerary", expect.stringMatching(/Trip Companion|Packing checklist/)]);
+describe("artifact details", () => {
+  it("reads a dirty revision as edited on disk", () => {
+    expect(isEditedOnDisk("dirty:4f2a")).toBe(true);
+    expect(isEditedOnDisk("4f2a9c1")).toBe(false);
   });
-});
 
-describe("csvTable", () => {
-  it("right-aligns numeric columns and totals them in their own format", () => {
-    const table = csvTable('Item,Cost,Count\nHotel,$289,1\nFuel,"$1,096.50",2\n');
-    expect(table.header).toEqual(["Item", "Cost", "Count"]);
+  it("downloads a site as a zip named for its folder", async () => {
+    const site = (await library()).find((artifact) => artifact.kind === "site")!;
+    expect(downloadFileName(site)).toBe("companion.zip");
+  });
+
+  it("keys a viewer link by its id, or by its path when it has none", () => {
+    expect(viewerLinkKey("notes/a.md", "art_1")).toBe("art_1");
+    expect(viewerLinkKey("notes/a.md", null)).toBe("path:notes/a.md");
+  });
+
+  it("reads numeric CSV columns", () => {
+    const table = csvTable('Item,Cost,Nights\nHotel,"$1,200.50",2\nGas,85,1\n');
+    expect(table.header).toEqual(["Item", "Cost", "Nights"]);
     expect(table.numeric).toEqual([false, true, true]);
-    expect(table.totals).toEqual([null, "$1,385.50", "3"]);
-  });
-});
-
-describe("siteDocument", () => {
-  it("inlines the folder so a sandboxed frame needs no network", () => {
-    const html = siteDocument(
-      [
-        {
-          path: "index.html",
-          text: '<html><head><link rel="stylesheet" href="a.css"></head><body><img src="b.svg"><script src="c.js"></script></body></html>',
-        },
-        { path: "a.css", text: "body{color:red}" },
-        { path: "b.svg", text: "<svg/>" },
-        { path: "c.js", text: "fetch('d.json')" },
-        { path: "d.json", text: '{"x":"</script>"}' },
-      ],
-      { scheme: "dark", tokens: { background: "#000" } },
-    );
-    expect(html).toContain("<style>body{color:red}</style>");
-    expect(html).toContain("<script>fetch('d.json')</script>");
-    expect(html).toContain('src="data:image/svg+xml;charset=utf-8,%3Csvg%2F%3E"');
-    expect(html).toContain(":root{color-scheme:dark;--background:#000;}");
-    expect(html).toContain('"d.json":"{\\"x\\":\\"\\u003c/script>\\"}"');
-    expect(html).not.toContain('href="a.css"');
-  });
-});
-
-describe("downloadFileName", () => {
-  it("adds the extension a kind needs only when the title lacks it", () => {
-    expect(downloadFileName(byTitle("Drive itinerary"))).toBe("Drive itinerary.md");
-    expect(downloadFileName(byTitle("Trip budget.csv"))).toBe("Trip budget.csv");
-    expect(downloadFileName(byTitle("Trip Companion"))).toBe("Trip Companion.zip");
-    expect(downloadFileName(byTitle("Florida waypoints.gpx"))).toBe("Florida waypoints.gpx");
-  });
-});
-
-describe("timeAgo", () => {
-  it("reads like a person would say it", () => {
-    expect(timeAgo("2026-12-22T12:00:00.000Z", NOW)).toBe("2 days ago");
-    expect(timeAgo("2026-12-17T12:00:00.000Z", NOW)).toBe("last week");
-    expect(timeAgo("2026-12-24T11:59:30.000Z", NOW)).toBe("just now");
-  });
-});
-
-describe("sample PDFs", () => {
-  it("are valid PDF files with one page per entry", () => {
-    const content = byTitle("Hotel confirmation - Perry Lane.pdf").versions[0].content;
-    if (content.kind !== "pdf") throw new Error("expected a PDF");
-    const text = atob(content.src.replace("data:application/pdf;base64,", ""));
-    expect(text.startsWith("%PDF-1.4\n")).toBe(true);
-    expect(text.trimEnd().endsWith("%%EOF")).toBe(true);
-    expect(text).toContain("/Count 3");
-    const startxref = Number(/startxref\n(\d+)/.exec(text)?.[1]);
-    expect(text.slice(startxref, startxref + 4)).toBe("xref");
   });
 });

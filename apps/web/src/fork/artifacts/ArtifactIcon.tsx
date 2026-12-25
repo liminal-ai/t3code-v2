@@ -1,29 +1,31 @@
+import type { ArtifactKind } from "@t3tools/contracts/fork/artifacts";
 import {
   AppWindowIcon,
+  BracesIcon,
+  CodeIcon,
   FileIcon,
   FileImageIcon,
   FileTextIcon,
   FileTypeIcon,
-  ListChecksIcon,
   Table2Icon,
+  TextIcon,
 } from "lucide-react";
 
 import { cn } from "~/lib/utils";
-import { currentContent, hasTasks, type Artifact } from "./model";
 
-const ICONS = {
+const ICONS: Record<ArtifactKind, typeof FileIcon> = {
   markdown: FileTextIcon,
-  checklist: ListChecksIcon,
+  html: CodeIcon,
   site: AppWindowIcon,
-  csv: Table2Icon,
-  pdf: FileTypeIcon,
   image: FileImageIcon,
-  file: FileIcon,
+  pdf: FileTypeIcon,
+  csv: Table2Icon,
+  json: BracesIcon,
+  text: TextIcon,
+  binary: FileIcon,
 };
 
-export function ArtifactIcon(props: { readonly artifact: Artifact; readonly className?: string }) {
-  const content = currentContent(props.artifact);
-  const Icon =
-    ICONS[content.kind === "markdown" && hasTasks(content.body) ? "checklist" : content.kind];
+export function ArtifactIcon(props: { readonly kind: ArtifactKind; readonly className?: string }) {
+  const Icon = ICONS[props.kind];
   return <Icon aria-hidden className={cn("size-4 shrink-0", props.className)} />;
 }

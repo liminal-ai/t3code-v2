@@ -1,4 +1,3 @@
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 
 import { ThreadRouteView } from "../components/ThreadRouteView";
@@ -9,8 +8,10 @@ import { resolveThreadRouteTarget } from "../threadRoutes";
 import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
 import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
-import { ThreadArtifactsHome } from "../fork/artifacts/ArtifactsHome";
-import { ArtifactsWorkspaceModal } from "../fork/artifacts/ArtifactsWorkspaceModal";
+import {
+  ArtifactEventSubscriptions,
+  ArtifactsWorkspaceModal,
+} from "../fork/artifacts/ArtifactsWorkspaceModal";
 
 function ChatRouteLayout() {
   // Render both routes here so draft promotion keeps the same ChatView mounted.
@@ -21,11 +22,7 @@ function ChatRouteLayout() {
         <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
       ) : null}
       {shownTarget ? (
-        <ThreadArtifactsHome
-          threadRef={shownTarget.kind === "server" ? shownTarget.threadRef : null}
-        >
-          <ThreadRouteView target={shownTarget} background={modalOpen} />
-        </ThreadArtifactsHome>
+        <ThreadRouteView target={shownTarget} background={modalOpen} />
       ) : modalOpen ? (
         <SidebarInset className="h-dvh" />
       ) : (
@@ -33,11 +30,10 @@ function ChatRouteLayout() {
       )}
       {modalOpen ? <Outlet /> : null}
       <GlobalVoiceInputIndicator hidden={modalOpen} />
+      <ArtifactEventSubscriptions />
       <ArtifactsWorkspaceModal
-        foregroundThreadKey={
-          shownTarget?.kind === "server" && !modalOpen
-            ? scopedThreadKey(shownTarget.threadRef)
-            : null
+        foregroundThread={
+          shownTarget?.kind === "server" && !modalOpen ? shownTarget.threadRef : null
         }
       />
     </>

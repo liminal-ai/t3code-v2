@@ -1,22 +1,120 @@
 import "~/index.css";
 
+import { RegistryContext } from "@effect/atom-react";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import type { ReactNode } from "react";
 import { describe, expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
+import {
+  createFakeArtifactsClient,
+  TEST_ENVIRONMENT_ID,
+  TEST_PROJECT_ID,
+  type FakeArtifactSeed,
+} from "./artifacts.testkit";
+import type { ArtifactsHome } from "./ArtifactsHome";
 import { ArtifactsWorkspaceModal } from "./ArtifactsWorkspaceModal";
-import { closeArtifacts, openArtifacts, useArtifactsStore } from "./artifactsStore";
+import {
+  openArtifacts,
+  presentArtifact,
+  provideArtifactsClient,
+  resetArtifactsStore,
+  setForegroundThread,
+  useArtifactsStore,
+} from "./artifactsStore";
 import { ArtifactsFootRow } from "./ThreadArtifactsRow";
 
-const family = { key: "env:family", name: "Family" };
-const patrick = { key: "env:t-patrick", title: "Patrick" };
-const savannah = { key: "env:t-savannah", title: "Savannah hotels" };
-const groceries = { key: "env:t-groceries", title: "Grocery run" };
+const PATRICK = ThreadId.make("thread-patrick");
+const home: ArtifactsHome = {
+  environmentId: TEST_ENVIRONMENT_ID,
+  projectId: TEST_PROJECT_ID,
+  projectName: "Family",
+  threadId: PATRICK,
+  threadTitle: "Patrick",
+};
 
-const openFromPatrick = () =>
-  openArtifacts({ project: family, thread: patrick, projectThreads: [savannah] });
-const openProject = () =>
-  openArtifacts({ project: family, thread: null, projectThreads: [], tab: "project" });
+const LIBRARY: readonly FakeArtifactSeed[] = [
+  {
+    path: "travel/florida/drive.md",
+    title: "Drive itinerary",
+    description: "Day by day, with stops",
+    content: "# The drive to Florida\n\n- [ ] Gas up\n- [x] Pack snacks\n",
+    updatedAt: "2026-12-22T00:00:00.000Z",
+  },
+  {
+    path: "travel/florida/companion",
+    title: "Trip Companion",
+    description: "Live map and packing list",
+    siteFiles: { "index.html": "<h1>Companion</h1>", "css/site.css": "h1{color:teal}" },
+    updatedAt: "2026-12-23T00:00:00.000Z",
+  },
+  {
+    path: "travel/florida/budget.csv",
+    title: "Trip budget",
+    content: "Item,Cost\nHotel,200\nGas,85\n",
+    updatedAt: "2026-12-21T00:00:00.000Z",
+  },
+  {
+    path: "travel/cabin/notes.txt",
+    title: "Cabin notes",
+    content: "Bring firewood.",
+    updatedAt: "2026-12-10T00:00:00.000Z",
+  },
+  { path: "photos/beach.png", title: "Beach photo", updatedAt: "2026-12-05T00:00:00.000Z" },
+  {
+    path: "data/plan.json",
+    title: "Plan data",
+    content: '{"days":3}',
+    updatedAt: "2026-12-01T00:00:00.000Z",
+  },
+  {
+    path: "files/route.gpx",
+    title: "Route.gpx",
+    content: "<gpx/>",
+    updatedAt: "2026-11-30T00:00:00.000Z",
+    revision: "dirty:5e1f",
+  },
+  {
+    path: "groceries.md",
+    title: "Grocery list",
+    content: "- [ ] Milk\n- [ ] Eggs\n",
+    updatedAt: "2026-12-24T00:00:00.000Z",
+  },
+];
+
+const dialog = () => page.getByRole("dialog", { name: "Artifacts" });
+const heading = (name: string | RegExp) => page.getByRole("heading", { level: 1, name });
+const rows = () =>
+  Array.from(document.querySelectorAll("[data-artifact-row]"), (row) =>
+    row.getAttribute("data-artifact-row"),
+  );
+const position = () => page.getByLabelText("Position in list");
+const task = (label: string) =>
+  page.getByRole("listitem").filter({ hasText: label }).getByRole("checkbox");
+const moreActions = () => page.getByRole("button", { name: "More actions" });
+
+function openLibrary(artifactKey: string | null = null, threadTitle = "Patrick") {
+  openArtifacts({ ...home, threadTitle, artifactKey, presentedBy: null });
+}
+
+async function setup(seeds = LIBRARY, width = 1400, height = 900) {
+  await page.viewport(width, height);
+  resetArtifactsStore();
+  const fake = createFakeArtifactsClient(seeds);
+  const client = provideArtifactsClient(() => fake.client);
+  const registry = AtomRegistry.make();
+  const wrap = (ui: ReactNode) => <RegistryContext value={registry}>{ui}</RegistryContext>;
+  return {
+    fake,
+    wrap,
+    [Symbol.dispose]: () => {
+      client[Symbol.dispose]();
+      resetArtifactsStore();
+    },
+  };
+}
 
 function ChatWithLibrary() {
   return (
@@ -25,310 +123,442 @@ function ChatWithLibrary() {
         <div style={{ height: 3000 }}>Conversation</div>
       </div>
       <textarea aria-label="Draft" />
-      <ArtifactsFootRow project={family} thread={patrick} onOpen={openFromPatrick} />
-      <ArtifactsFootRow project={family} thread={groceries} onOpen={() => {}} />
+      <ArtifactsFootRow home={home} />
       <ArtifactsWorkspaceModal />
     </>
   );
 }
 
-const dialog = () => page.getByRole("dialog", { name: "Artifacts" });
-const heading = (name: string) => page.getByRole("heading", { level: 1, name });
-const rows = () =>
-  Array.from(document.querySelectorAll("[data-artifact-row]"), (row) =>
-    row.getAttribute("data-artifact-row"),
-  );
-const position = () => page.getByLabelText("Position in list");
-
-async function freshLibrary(height = 900): Promise<Disposable> {
-  await page.viewport(1400, height);
-  const empty = () =>
-    useArtifactsStore.setState({
-      libraries: {},
-      attachments: {},
-      threads: {},
-      selection: {},
-      open: false,
-      target: null,
-    });
-  empty();
-  return { [Symbol.dispose]: empty };
-}
-
-describe("opening from the thread details row", () => {
-  it("opens over the thread and closes back to the same scroll, draft and focus", async () => {
-    using _library = await freshLibrary();
-    await using _screen = await render(<ChatWithLibrary />);
+describe("opening the project library", () => {
+  it("opens over the chat and closes back to the same scroll, draft and focus", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ChatWithLibrary />));
     const conversation = page.getByTestId("conversation").element();
     conversation.scrollTop = 1200;
     await userEvent.fill(page.getByLabelText("Draft"), "Half-written reply");
-    const patrickRow = page.getByTestId("thread-details-artifacts-row").nth(0);
-    await expect.element(patrickRow).toHaveTextContent("Artifacts3 attached");
-    await expect
-      .element(page.getByTestId("thread-details-artifacts-row").nth(1))
-      .toHaveTextContent("ArtifactsLibrary");
+    const row = page.getByTestId("thread-details-artifacts-row");
+    await expect.element(row).toHaveTextContent("Artifacts8");
+    expect(row.element().textContent).not.toMatch(/attached/i);
 
-    await patrickRow.click();
+    await row.click();
     await expect.element(dialog()).toBeVisible();
-    await expect.element(heading("The drive to Florida")).toBeVisible();
-    await expect
-      .element(page.getByRole("button", { name: "Thread · 3" }))
-      .toHaveAttribute("aria-pressed", "true");
+    await expect.element(page.getByRole("button", { name: "Back to Patrick" })).toBeVisible();
+    await expect.element(page.getByText("8 artifacts")).toBeVisible();
 
     await userEvent.keyboard("{Escape}");
     await expect.element(dialog()).not.toBeInTheDocument();
     expect(page.getByTestId("conversation").element()).toBe(conversation);
     expect(conversation.scrollTop).toBe(1200);
     await expect.element(page.getByLabelText("Draft")).toHaveValue("Half-written reply");
-    await expect.element(patrickRow).toHaveFocus();
+    await expect.element(row).toHaveFocus();
+  });
+
+  it("is one project library, with no thread switch and no attach or detach", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary();
+    await expect.element(heading("Grocery list")).toBeVisible();
+    const text = dialog().element().textContent ?? "";
+    expect(text).not.toMatch(/\bThread\b|\bAttach|\bDetach|attached/i);
+    expect(page.getByRole("button", { name: /^Project/ }).elements()).toHaveLength(0);
+    await moreActions().click();
+    await expect.element(page.getByRole("menuitem", { name: "Copy link" })).toBeVisible();
+    expect(
+      page
+        .getByRole("menuitem")
+        .elements()
+        .map((item) => item.textContent),
+    ).not.toContainEqual(expect.stringMatching(/Attach|Detach/));
   });
 });
 
 describe("navigating the library", () => {
-  it("switches between the thread's attachments and the project's folders or recent list", async () => {
-    using _library = await freshLibrary();
-    await using _screen = await render(<ChatWithLibrary />);
-    openFromPatrick();
-    await expect.element(heading("The drive to Florida")).toBeVisible();
-    expect(rows()).toEqual(["Drive itinerary", "Trip Companion", "Packing checklist"]);
-
-    await page.getByRole("button", { name: "Project · 30" }).click();
-    await expect
-      .element(page.getByRole("button", { name: /^Summer cabin/ }))
-      .toHaveAttribute("aria-expanded", "false");
-    expect(rows()).toHaveLength(8);
-    expect(rows()).toContain("Florida waypoints.gpx");
-
-    await page.getByRole("button", { name: /^Household/ }).click();
-    await expect.element(page.getByRole("button", { name: /^Renovation/ })).toBeVisible();
+  it("arranges by folders or recent and filters by title, path, and description", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary();
+    await expect.element(heading("Grocery list")).toBeVisible();
+    expect(rows()).toEqual(["Grocery list"]);
+    await page.getByRole("button", { name: /^travel/ }).click();
+    await page.getByRole("button", { name: /^florida/ }).click();
+    expect(rows()).toEqual(["Drive itinerary", "Trip budget", "Trip Companion", "Grocery list"]);
 
     await page.getByRole("button", { name: "Recent" }).click();
-    await expect.poll(rows).toHaveLength(30);
-    expect(rows()[0]).toBe("Drive itinerary");
-  });
+    await expect
+      .poll(rows)
+      .toEqual([
+        "Grocery list",
+        "Trip Companion",
+        "Drive itinerary",
+        "Trip budget",
+        "Cabin notes",
+        "Beach photo",
+        "Plan data",
+        "Route.gpx",
+      ]);
 
-  it("filters all 30 artifacts and opens the folders that hold matches", async () => {
-    using _library = await freshLibrary();
-    await using _screen = await render(<ArtifactsWorkspaceModal />);
-    openProject();
     const search = page.getByRole("textbox", { name: "Find an artifact" });
-    await userEvent.fill(search, "pdf");
-    await expect.element(page.getByText("5 of 30 match")).toBeVisible();
-    expect(rows()).toEqual([
-      "Hotel confirmation - Perry Lane.pdf",
-      "Driving directions.pdf",
-      "Contractor estimate.pdf",
-      "Property tax statement.pdf",
-      "Allergy action card.pdf",
-    ]);
-
-    await userEvent.fill(search, "summer cabin csv");
-    await expect.poll(rows).toEqual(["Boat rental quotes.csv"]);
-
-    await userEvent.fill(search, "nothing like this");
-    await expect.element(page.getByText("Nothing matches.")).toBeVisible();
-
+    await userEvent.fill(search, "packing");
+    await expect.element(page.getByText("1 of 8 match")).toBeVisible();
+    expect(rows()).toEqual(["Trip Companion"]);
+    await userEvent.fill(search, "cabin");
+    await expect.poll(rows).toEqual(["Cabin notes"]);
     await page.getByRole("button", { name: "Clear search" }).click();
     await expect.poll(rows).toHaveLength(8);
   });
 
-  it("replaces the document on a single click and starts it at the top", async () => {
-    using _library = await freshLibrary(560);
-    await using _screen = await render(<ArtifactsWorkspaceModal />);
-    openProject();
-    await expect.element(heading("The drive to Florida")).toBeVisible();
-    const stage = page.getByRole("main").element();
-    stage.scrollTop = 300;
-    expect(stage.scrollTop).toBeGreaterThan(0);
+  it("replaces the document in one click and steps with buttons and arrow keys", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary();
+    await page.getByRole("button", { name: "Recent" }).click();
+    await expect.element(position()).toHaveTextContent("1 / 8");
 
-    await page.getByRole("button", { name: "Hotels" }).click();
-    await expect.element(heading("Overnight in Savannah")).toBeVisible();
-    expect(page.getByRole("main").element().scrollTop).toBe(0);
-    await expect.element(position()).toHaveTextContent("4 / 30");
-  });
-
-  it("steps with previous, next and the arrow keys, opening folders on the way", async () => {
-    using _library = await freshLibrary();
-    await using _screen = await render(<ArtifactsWorkspaceModal />);
-    openProject();
+    await page.getByRole("button", { name: /^Drive itinerary/ }).click();
     await expect.element(heading("The drive to Florida")).toBeVisible();
+    await expect.element(page.getByText("Day by day, with stops")).toBeVisible();
+    await expect.element(position()).toHaveTextContent("3 / 8");
 
     await page.getByRole("button", { name: "Next artifact" }).click();
-    await expect.element(heading("Trip Companion")).toBeVisible();
+    await expect.element(heading("Trip budget")).toBeVisible();
+    await expect.element(page.getByRole("cell", { name: "Hotel" })).toBeVisible();
+    await page.getByRole("main", { name: "Trip budget" }).element().focus();
     await userEvent.keyboard("{ArrowRight}");
-    await expect.element(heading("Packing checklist")).toBeVisible();
-    await expect.element(position()).toHaveTextContent("3 / 30");
-    await userEvent.keyboard("{ArrowLeft}");
-    await userEvent.keyboard("{ArrowLeft}");
+    await expect.element(heading("Cabin notes")).toBeVisible();
+    await expect.element(page.getByText("Bring firewood.")).toBeVisible();
+    await userEvent.keyboard("{ArrowLeft}{ArrowLeft}");
     await expect.element(heading("The drive to Florida")).toBeVisible();
-
     await page.getByRole("button", { name: "Previous artifact" }).click();
-    await expect.element(heading("Weeknight meal rotation")).toBeVisible();
-    await expect.element(position()).toHaveTextContent("30 / 30");
-    expect(rows()).toContain("Weeknight meal rotation");
-
-    await page.getByRole("textbox", { name: "Find an artifact" }).click();
-    await userEvent.keyboard("{ArrowLeft}");
-    await expect.element(heading("Weeknight meal rotation")).toBeVisible();
+    await expect.element(heading("Trip Companion")).toBeVisible();
   });
 
-  it("widens to full width and back", async () => {
-    using _library = await freshLibrary();
-    await using _screen = await render(<ArtifactsWorkspaceModal />);
-    openProject();
-    await expect.element(dialog()).toBeVisible();
-    const width = () => (dialog().element() as HTMLElement).offsetWidth;
-    expect(width()).toBe(1240);
-
+  it("hides the library and widens the stage on request", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary();
+    await expect.element(heading("Grocery list")).toBeVisible();
+    const narrowWidth = dialog().element().getBoundingClientRect().width;
     await page.getByRole("button", { name: "Full width" }).click();
-    await expect.poll(width).toBe(1400 - 32);
-    await page.getByRole("button", { name: "Exit full width" }).click();
-    await expect.poll(width).toBe(1240);
+    await expect
+      .poll(() => dialog().element().getBoundingClientRect().width)
+      .toBeGreaterThan(narrowWidth);
+    await page.getByRole("button", { name: "Hide library" }).click();
+    await expect
+      .element(page.getByRole("complementary", { name: "Artifact library" }))
+      .not.toBeInTheDocument();
+    await page.getByRole("button", { name: "Show library" }).click();
+    await expect
+      .element(page.getByRole("complementary", { name: "Artifact library" }))
+      .toBeVisible();
+  });
+
+  it("marks an artifact whose files changed on disk", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_files_route_gpx");
+    await expect.element(heading("Route.gpx")).toBeVisible();
+    await expect.element(page.getByText("Edited on disk")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Download" })).toBeVisible();
+    await page.getByRole("button", { name: "Grocery list" }).click();
+    await expect.element(heading("Grocery list")).toBeVisible();
+    expect(page.getByText("Edited on disk").elements()).toHaveLength(0);
   });
 });
 
-describe("artifact kinds", () => {
-  it("keeps a compound site as one artifact, running in a sandbox, with its files inspector", async () => {
-    using _library = await freshLibrary();
-    await using _screen = await render(<ArtifactsWorkspaceModal />);
-    openProject();
-    await expect.element(heading("The drive to Florida")).toBeVisible();
-    expect(rows()).toContain("Trip Companion");
-    expect(rows()).not.toContain("index.html");
+describe("editing", () => {
+  it("saves a ticked checklist item against the revision it read", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_groceries_md");
+    const milk = task("Milk");
+    await expect.element(milk).not.toBeChecked();
+    const revision = env.fake.summary("art_groceries_md").revision;
+    await milk.click();
+    await expect.poll(() => env.fake.callsTo("update")).toHaveLength(1);
+    expect(env.fake.callsTo("update")[0]!.input).toMatchObject({
+      key: "art_groceries_md",
+      content: "- [x] Milk\n- [ ] Eggs\n",
+      expectedRevision: revision,
+    });
+    await expect.element(milk).toBeChecked();
+  });
 
-    await page.getByRole("button", { name: "Trip Companion" }).click();
-    const frame = page.getByTitle("Trip Companion");
-    await expect.element(frame).toHaveAttribute("sandbox", "allow-scripts allow-forms");
-    // The frame has an opaque origin, so only Playwright's own click can reach into it; it
-    // finds the stop tabs the site's script renders from stops.json.
-    await page
-      .frameLocator(frame)
-      .getByRole("tab", { name: /Savannah, Georgia/ })
-      .click();
+  it("shows a calm conflict when the artifact moved on, and reloads or retries", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_groceries_md");
+    await expect.element(task("Eggs")).toBeVisible();
+    const elsewhere = env.fake.editElsewhere(
+      "art_groceries_md",
+      "- [ ] Milk\n- [ ] Eggs\n- [ ] Bread\n",
+    );
+    await task("Eggs").click();
+    await expect
+      .element(page.getByRole("alert").filter({ hasText: "This changed while you were editing." }))
+      .toBeVisible();
+    await expect.element(task("Eggs")).not.toBeChecked();
 
-    await page.getByRole("button", { name: "Site files (5)" }).click();
-    const files = page.getByRole("complementary", { name: "Site files" });
+    await page.getByRole("button", { name: "Retry with my version" }).click();
+    await expect.poll(() => env.fake.callsTo("update")).toHaveLength(2);
+    expect(env.fake.callsTo("update")[1]!.input).toMatchObject({
+      content: "- [ ] Milk\n- [x] Eggs\n",
+      expectedRevision: elsewhere.revision,
+    });
+    await expect.element(task("Eggs")).toBeChecked();
+
+    env.fake.editElsewhere("art_groceries_md", "- [ ] Bread\n");
+    await task("Milk").click();
+    await page.getByRole("button", { name: "Reload" }).click();
+    await expect.element(task("Bread")).toBeVisible();
+    expect(task("Milk").elements()).toHaveLength(0);
+  });
+
+  it("edits text in place and saves it", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_cabin_notes_txt");
+    await expect.element(page.getByText("Bring firewood.")).toBeVisible();
+    await page.getByRole("button", { name: "Edit" }).click();
+    const editor = page.getByRole("textbox", { name: "Edit Cabin notes" });
+    await userEvent.fill(editor, "Bring firewood and matches.");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.element(page.getByText("Bring firewood and matches.")).toBeVisible();
+    expect(env.fake.callsTo("update")[0]!.input).toMatchObject({
+      content: "Bring firewood and matches.",
+    });
+  });
+});
+
+describe("history", () => {
+  it("previews an older commit and restores it without losing the newer one", async () => {
+    using env = await setup();
+    const first = env.fake.summary("art_groceries_md").revision;
+    env.fake.editElsewhere("art_groceries_md", "- [x] Milk\n- [ ] Eggs\n- [ ] Bread\n");
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_groceries_md");
+    await expect.element(task("Bread")).toBeVisible();
+
+    await page.getByRole("button", { name: "History" }).click();
+    const older = page.getByRole("button", { name: /Create groceries\.md/ });
+    await expect
+      .element(page.getByRole("button", { name: /Edited elsewhere · Current/ }))
+      .toBeVisible();
+    await older.click();
+    await expect.element(page.getByText(/Viewing/)).toBeVisible();
+    expect(task("Bread").elements()).toHaveLength(0);
     expect(
-      files
-        .getByRole("tab")
-        .elements()
-        .map((tab) => tab.querySelector(".font-mono")?.textContent),
-    ).toEqual(["index.html", "app.js", "styles.css", "stops.json", "coast.svg"]);
-    await files.getByRole("tab", { name: /^app\.js/ }).click();
-    await expect.element(files.getByText(/fetch\("stops\.json"\)/)).toBeVisible();
-  });
-
-  it("sizes a site's frame to its whole page, so the document scrolls instead", async () => {
-    using _library = await freshLibrary();
-    await using _screen = await render(<ArtifactsWorkspaceModal />);
-    openProject();
-    await page.getByRole("button", { name: "Trip Companion" }).click();
-    const frame = page.getByTitle("Trip Companion").element() as HTMLIFrameElement;
-    await expect.poll(() => frame.getBoundingClientRect().height).toBeGreaterThan(800);
-    const stage = page.getByRole("main").element();
-    expect(stage.scrollHeight).toBeGreaterThan(stage.clientHeight);
-  });
-
-  it("checks off a task and keeps it checked after moving away", async () => {
-    using _library = await freshLibrary();
-    await using _screen = await render(<ArtifactsWorkspaceModal />);
-    openProject();
-    await page.getByRole("button", { name: "Packing checklist" }).click();
-    const sunglasses = page.getByRole("checkbox", { name: "Toggle task" }).nth(1);
-    await expect.element(sunglasses).not.toBeChecked();
-    await sunglasses.click();
-    await expect.element(sunglasses).toBeChecked();
-
-    await page.getByRole("button", { name: "Hotels" }).click();
-    await page.getByRole("button", { name: "Packing checklist" }).click();
-    await expect.element(page.getByRole("checkbox", { name: "Toggle task" }).nth(1)).toBeChecked();
-  });
-
-  it("previews an older version and restores it as the newest", async () => {
-    using _library = await freshLibrary();
-    await using _screen = await render(<ArtifactsWorkspaceModal />);
-    openProject();
-    await page.getByRole("button", { name: "History, 3 versions" }).click();
-    await page.getByRole("button", { name: /^Version 1/ }).click();
-    await expect.element(page.getByText(/^Viewing version 1 from/)).toBeVisible();
-    await expect.element(page.getByText(/Drive straight through on I-95/)).toBeVisible();
+      env.fake
+        .callsTo("get")
+        .some((call) => (call.input as { revision?: string }).revision === first),
+    ).toBe(true);
 
     await page.getByRole("button", { name: "Restore this version" }).click();
-    await expect.element(page.getByRole("button", { name: "History, 4 versions" })).toBeVisible();
-    await expect.element(page.getByText(/Drive straight through on I-95/)).toBeVisible();
-    await expect.element(page.getByRole("status")).not.toBeInTheDocument();
+    await expect.poll(() => env.fake.callsTo("restore")).toHaveLength(1);
+    expect(env.fake.callsTo("restore")[0]!.input).toMatchObject({
+      key: "art_groceries_md",
+      revision: first,
+    });
+    await expect.element(page.getByText(/Viewing/)).not.toBeInTheDocument();
+    await expect.element(task("Eggs")).toBeVisible();
+    expect(task("Bread").elements()).toHaveLength(0);
   });
 });
 
-describe("narrow screens", () => {
-  it("keeps the close button on screen and working at phone width", async () => {
-    using _library = await freshLibrary();
-    await page.viewport(390, 844);
-    await using _screen = await render(<ChatWithLibrary />);
-    openArtifacts({ project: family, thread: patrick, projectThreads: [], artifactId: "hotels" });
-    await expect.element(heading("Overnight in Savannah")).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Attach" })).toBeVisible();
-
-    const close = page.getByRole("button", { name: "Back to Patrick" });
-    const box = close.element().getBoundingClientRect();
-    expect(box.left).toBeGreaterThanOrEqual(0);
-    expect(box.right).toBeLessThanOrEqual(390);
-    const bar = close.element().parentElement!;
-    expect(bar.scrollWidth).toBeLessThanOrEqual(bar.clientWidth);
-
-    await close.click();
-    await expect.element(dialog()).not.toBeInTheDocument();
+describe("adding and changing artifacts", () => {
+  it("writes a new Markdown note in the selected folder", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_florida_drive_md");
+    await expect.element(heading("The drive to Florida")).toBeVisible();
+    await page.getByRole("button", { name: "New or upload" }).click();
+    await userEvent.fill(page.getByLabelText("File name"), "packing");
+    await userEvent.fill(page.getByLabelText("Title (optional)"), "Packing list");
+    await userEvent.fill(page.getByLabelText("Short description (optional)"), "What to bring");
+    await userEvent.fill(page.getByLabelText("Content"), "- [ ] Sunscreen");
+    await page.getByRole("button", { name: "Create" }).click();
+    await expect.element(heading("Packing list")).toBeVisible();
+    expect(env.fake.callsTo("create")[0]!.input).toMatchObject({
+      path: "travel/florida/packing.md",
+      title: "Packing list",
+      description: "What to bring",
+      content: "- [ ] Sunscreen",
+    });
+    await expect.element(page.getByText("9 artifacts")).toBeVisible();
   });
 
-  it("keeps the whole close button inside the dialog when a long thread title fills the bar", async () => {
-    using _library = await freshLibrary();
-    await using _screen = await render(<ArtifactsWorkspaceModal />);
-    const thread = { key: "env:t-long", title: "Florida trip planning with Patrick" };
-    for (const width of [360, 640, 720]) {
-      for (const artifactId of ["hotels", "packing-checklist"]) {
-        await page.viewport(width, 800);
-        openArtifacts({ project: family, thread, projectThreads: [], artifactId });
-        const close = page.getByRole("button", { name: `Back to ${thread.title}` });
-        await expect.element(close).toBeVisible();
-        const box = close.element().getBoundingClientRect();
-        const bounds = dialog().element().getBoundingClientRect();
-        expect(box.right, `${width}px, ${artifactId}`).toBeLessThanOrEqual(bounds.right);
-        closeArtifacts();
-        await expect.element(dialog()).not.toBeInTheDocument();
-      }
+  it("uploads files and a zipped site", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary();
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await page.getByRole("button", { name: "New or upload" }).click();
+    await page.getByRole("button", { name: "Upload files" }).click();
+    await userEvent.fill(page.getByLabelText("Folder"), "receipts");
+    await page
+      .getByLabelText("Files")
+      .upload([new File(["%PDF"], "hotel.pdf", { type: "application/pdf" })]);
+    await page.getByRole("button", { name: "Upload", exact: true }).click();
+    await expect.element(heading("hotel.pdf")).toBeVisible();
+    expect(env.fake.callsTo("upload")[0]!.input).toMatchObject({ path: "receipts/hotel.pdf" });
+
+    await page.getByRole("button", { name: "New or upload" }).click();
+    await page.getByRole("button", { name: "Upload site (.zip)" }).click();
+    await userEvent.fill(page.getByLabelText("Folder"), "sites");
+    await page
+      .getByLabelText("Site .zip")
+      .upload([new File(["PK"], "menu.zip", { type: "application/zip" })]);
+    await page.getByRole("button", { name: "Upload", exact: true }).click();
+    await expect.element(heading("menu")).toBeVisible();
+    expect(env.fake.callsTo("upload")[1]!.input).toMatchObject({
+      path: "sites/menu",
+      extractZip: true,
+    });
+  });
+
+  it("renames, moves, and describes an artifact", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_cabin_notes_txt");
+    await expect.element(heading("Cabin notes")).toBeVisible();
+    await moreActions().click();
+    await page.getByRole("menuitem", { name: "Rename, move, or details" }).click();
+    await userEvent.fill(page.getByLabelText("Path"), "travel/archive/cabin.txt");
+    await userEvent.fill(page.getByLabelText("Title"), "Old cabin notes");
+    await userEvent.fill(page.getByLabelText("Short description (optional)"), "From last summer");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect.element(heading("Old cabin notes")).toBeVisible();
+    await expect.element(page.getByText("From last summer")).toBeVisible();
+    expect(env.fake.callsTo("move")[0]!.input).toMatchObject({
+      key: "art_travel_cabin_notes_txt",
+      toPath: "travel/archive/cabin.txt",
+    });
+    expect(env.fake.callsTo("update")[0]!.input).toMatchObject({
+      title: "Old cabin notes",
+      description: "From last summer",
+    });
+  });
+
+  it("deletes from the project after a plain confirmation", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_cabin_notes_txt");
+    await expect.element(heading("Cabin notes")).toBeVisible();
+    await moreActions().click();
+    await page.getByRole("menuitem", { name: "Delete from project…" }).click();
+    const confirm = page.getByRole("dialog", { name: /Delete “Cabin notes”/ });
+    await expect.element(confirm).toBeVisible();
+    expect(confirm.element().textContent).not.toMatch(/Detach/);
+    await page.getByRole("button", { name: "Delete from project" }).click();
+    await expect.element(confirm).not.toBeInTheDocument();
+    await expect.element(page.getByText("7 artifacts")).toBeVisible();
+    expect(env.fake.callsTo("delete")[0]!.input).toMatchObject({
+      key: "art_travel_cabin_notes_txt",
+    });
+    expect(rows()).not.toContain("Cabin notes");
+  });
+
+  it("backs up to GitHub only when asked, and syncs or disconnects", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary();
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await moreActions().click();
+    await page.getByRole("menuitem", { name: "GitHub backup" }).click();
+    await expect.element(page.getByText("Not backed up. Everything stays local.")).toBeVisible();
+    await userEvent.fill(page.getByLabelText("GitHub owner or org"), "moore-family");
+    await page.getByRole("button", { name: "Save as default" }).click();
+    await expect.poll(() => env.fake.callsTo("setDefaultGithubOrg")).toHaveLength(1);
+    await userEvent.fill(
+      page.getByLabelText("New private repo name (optional)"),
+      "family-artifacts",
+    );
+    await page.getByRole("button", { name: "Create private repo and back up" }).click();
+    await expect.element(page.getByText("moore-family/family-artifacts")).toBeVisible();
+    expect(env.fake.callsTo("createRemote")[0]!.input).toMatchObject({
+      org: "moore-family",
+      repoName: "family-artifacts",
+    });
+    await page.getByRole("button", { name: "Push" }).click();
+    await expect.poll(() => env.fake.callsTo("syncRemote")).toHaveLength(1);
+    expect(env.fake.callsTo("syncRemote")[0]!.input).toMatchObject({ direction: "push" });
+    await page.getByRole("button", { name: "Disconnect" }).click();
+    await expect.element(page.getByText("Not backed up. Everything stays local.")).toBeVisible();
+  });
+});
+
+describe("layout", () => {
+  it.each([360, 720])("keeps Close on screen at %ipx with a long thread title", async (width) => {
+    using env = await setup(LIBRARY, width, 800);
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary(
+      "art_groceries_md",
+      "A very long thread title about planning the whole family's Florida road trip",
+    );
+    const close = page.getByRole("button", { name: /^Back to A very long thread title/ });
+    await expect.element(close).toBeVisible();
+    const box = close.element().getBoundingClientRect();
+    const frame = dialog().element().getBoundingClientRect();
+    expect(box.right).toBeLessThanOrEqual(frame.right + 0.5);
+    expect(box.left).toBeGreaterThanOrEqual(frame.left);
+    expect(box.width).toBeGreaterThan(16);
+  });
+
+  it("follows T3's light and dark themes", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_groceries_md");
+    const stage = page.getByRole("main", { name: "Grocery list" });
+    await expect.element(stage).toBeVisible();
+    const root = document.documentElement;
+    const wasDark = root.classList.contains("dark");
+    try {
+      root.classList.remove("dark");
+      const light = getComputedStyle(stage.element()).backgroundColor;
+      root.classList.add("dark");
+      await expect.poll(() => getComputedStyle(stage.element()).backgroundColor).not.toBe(light);
+    } finally {
+      root.classList.toggle("dark", wasDark);
     }
   });
 });
 
-describe("detach and delete", () => {
-  it("detaches from the thread only, and deletes from the project only when chosen", async () => {
-    using _library = await freshLibrary();
-    await using _screen = await render(<ChatWithLibrary />);
-    openFromPatrick();
+describe("artifact_show", () => {
+  const event = {
+    type: "present" as const,
+    projectId: TEST_PROJECT_ID,
+    threadId: PATRICK,
+    artifactKey: "art_travel_florida_drive_md",
+    path: "travel/florida/drive.md",
+    title: "Drive itinerary",
+    kind: "markdown" as const,
+    presentedBy: { kind: "agent" as const, label: "Patrick" },
+    requestedAt: "2026-12-24T12:00:00.000Z",
+  };
+
+  it("opens the artifact over the thread on screen with who showed it", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    setForegroundThread({ environmentId: TEST_ENVIRONMENT_ID, threadId: PATRICK });
+    expect(presentArtifact(TEST_ENVIRONMENT_ID, event)).toBe(true);
     await expect.element(heading("The drive to Florida")).toBeVisible();
-    const patrickRow = page.getByTestId("thread-details-artifacts-row").nth(0);
+    await expect.element(page.getByText("Shown by Patrick")).toBeVisible();
+    await page.getByRole("button", { name: "Grocery list" }).click();
+    await expect.element(heading("Grocery list")).toBeVisible();
+    expect(page.getByText("Shown by Patrick").elements()).toHaveLength(0);
+  });
 
-    await page.getByRole("button", { name: "Detach", exact: true }).click();
-    await expect.element(page.getByRole("button", { name: "Thread · 2" })).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Project · 30" })).toBeVisible();
-    await expect.element(patrickRow).toHaveTextContent("Artifacts2 attached");
-    await page.getByRole("button", { name: "Attach to Patrick" }).click();
-    await expect.element(page.getByRole("button", { name: "Thread · 3" })).toBeVisible();
-
-    await page.getByRole("button", { name: "More actions" }).click();
-    await page.getByRole("menuitem", { name: "Delete from project…" }).click();
-    const confirm = page.getByRole("dialog", { name: "Delete “Drive itinerary”?" });
-    await expect.element(confirm.getByText("Delete from Family")).toBeVisible();
-    await confirm.getByRole("button", { name: /Detach from Patrick instead/ }).click();
-    await expect.element(confirm).not.toBeInTheDocument();
-    await expect.element(page.getByRole("button", { name: "Thread · 2" })).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Project · 30" })).toBeVisible();
-
-    await page.getByRole("button", { name: "More actions" }).click();
-    await page.getByRole("menuitem", { name: "Delete from project…" }).click();
-    await expect.element(confirm.getByText("Detach from Patrick instead")).not.toBeInTheDocument();
-    await confirm.getByRole("button", { name: /Delete from Family/ }).click();
-    await expect.element(page.getByRole("button", { name: "Project · 29" })).toBeVisible();
-    await expect.element(heading("The drive to Florida")).not.toBeInTheDocument();
+  it("does nothing while the page is hidden, and nothing later", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    setForegroundThread({ environmentId: TEST_ENVIRONMENT_ID, threadId: PATRICK });
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    try {
+      expect(presentArtifact(TEST_ENVIRONMENT_ID, event)).toBe(false);
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
+    }
+    expect(document.visibilityState).toBe("visible");
+    expect(useArtifactsStore.getState().open).toBe(false);
+    expect(dialog().elements()).toHaveLength(0);
   });
 });
