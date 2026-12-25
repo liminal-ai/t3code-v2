@@ -296,6 +296,11 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
   const order = tree ? treeOrder(tree) : byRecent(filtered);
   const chosen = selectedKey === null ? null : findArtifactByKey(items, selectedKey);
   const selected = chosen ?? byRecent(items)[0] ?? null;
+  const linkedMissing =
+    listed !== null &&
+    target.artifactKey !== null &&
+    selectedKey === target.artifactKey &&
+    chosen === null;
   const position = selected ? order.findIndex((artifact) => artifact.key === selected.key) : -1;
   const folders = Array.from(new Set(items.map((artifact) => artifact.folder).filter(Boolean)));
   const autoOpen = new Set(selected ? ancestorPaths(selected.folder) : []);
@@ -690,6 +695,15 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
                 aria-label={selected?.title ?? "Artifacts"}
                 className="h-full overflow-y-auto bg-background outline-none scrollbar-gutter-both"
               >
+                {linkedMissing ? (
+                  <p
+                    role="status"
+                    className="mx-5 mt-5 rounded-lg border px-3 py-2 text-sm text-muted-foreground sm:mx-8"
+                  >
+                    That artifact is no longer in {target.projectName}.
+                    {selected ? " Showing the most recent one." : ""}
+                  </p>
+                ) : null}
                 {selected ? (
                   <SelectedArtifact
                     key={`${selected.key}:${viewing?.sha ?? ""}`}

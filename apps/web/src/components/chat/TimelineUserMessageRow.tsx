@@ -253,11 +253,6 @@ function UserFileCard({
                 <T>
                   Download <Var>{label}</Var>
                 </T>
-                <PromoteToArtifactsButton
-                  threadRef={ctx.threadRef}
-                  attachmentId={file.id}
-                  title={file.name}
-                />
               </>
             }
           >

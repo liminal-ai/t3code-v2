@@ -73,6 +73,14 @@ describe("a compound site", () => {
     expect(env.fake.callsTo("deliveryUrl")[0]!.input).toMatchObject({
       key: "art_travel_companion",
     });
+
+    await page.viewport(1300, 640);
+    await expect.poll(() => element.getBoundingClientRect().height).toBeLessThan(frameBox.height);
+    const smaller = element.getBoundingClientRect();
+    expect(smaller.height).toBeGreaterThanOrEqual(480);
+    expect(stage.getBoundingClientRect().bottom - smaller.bottom).toBeLessThan(64);
+    await page.viewport(1300, 900);
+    await expect.poll(() => element.getBoundingClientRect().height).toBe(frameBox.height);
   });
 
   it("lists its files read only and downloads the whole site as a zip", async () => {

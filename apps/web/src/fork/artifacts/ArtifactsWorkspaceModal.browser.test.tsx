@@ -265,6 +265,22 @@ describe("navigating the library", () => {
   });
 });
 
+describe("a link to an artifact that is gone", () => {
+  it("says so calmly and shows the most recent artifact instead", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_deleted_long_ago");
+    await expect
+      .element(page.getByText("That artifact is no longer in Family. Showing the most recent one."))
+      .toBeVisible();
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await page.getByRole("button", { name: "Recent" }).click();
+    await page.getByRole("button", { name: /^Drive itinerary/ }).click();
+    await expect.element(heading("The drive to Florida")).toBeVisible();
+    expect(page.getByText(/no longer in Family/).elements()).toHaveLength(0);
+  });
+});
+
 describe("editing", () => {
   it("saves a ticked checklist item against the revision it read", async () => {
     using env = await setup();
@@ -281,6 +297,21 @@ describe("editing", () => {
       expectedRevision: revision,
     });
     await expect.element(milk).toBeChecked();
+  });
+
+  it("saves an artifact edited on disk against its dirty revision", async () => {
+    using env = await setup([
+      { path: "notes/todo.md", content: "- [ ] Call\n", revision: "dirty:9a1c" },
+    ]);
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_notes_todo_md");
+    await expect.element(page.getByText("Edited on disk")).toBeVisible();
+    await task("Call").click();
+    await expect.poll(() => env.fake.callsTo("update")).toHaveLength(1);
+    expect(env.fake.callsTo("update")[0]!.input).toMatchObject({
+      content: "- [x] Call\n",
+      expectedRevision: "dirty:9a1c",
+    });
   });
 
   it("shows a calm conflict when the artifact moved on, and reloads or retries", async () => {
