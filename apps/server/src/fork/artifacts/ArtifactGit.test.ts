@@ -1,5 +1,6 @@
 import { assert, expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -11,6 +12,8 @@ import * as ArtifactGit from "./ArtifactGit.ts";
 import { LEE, PATRICK, makeGhMock } from "./Artifacts.testkit.ts";
 
 const decoder = new TextDecoder();
+const pathLog = (history: ReadonlyArray<ArtifactGit.ArtifactCommit>, path: string) =>
+  ArtifactGit.artifactCommits(history, { artifactId: null, path });
 const gh = makeGhMock();
 
 const gitLayer = ArtifactGit.layer({ allowLocalRemotes: true }).pipe(
@@ -84,18 +87,115 @@ it.layer(layer)("ArtifactGit", (it) => {
       });
       expect(yield* gitText(dir, ["status", "--porcelain"])).toBe("?? notes/b.md");
 
-      const history = yield* git.logForArtifact(dir, "notes/a.md", 10);
+      const history = pathLog(yield* git.readHistory(dir), "notes/a.md");
       expect(history.map((entry) => [entry.sha, entry.authorName, entry.message])).toEqual([
         [second, "Lee", "Update notes/a.md"],
         [first, "Patrick", "Create notes/a.md"],
       ]);
       expect(history[0]?.shortSha).toBe(second?.slice(0, history[0]?.shortSha.length));
       expect(yield* gitText(dir, ["log", "-1", "--format=%B"])).toContain("T3-Actor: user:Lee");
-      expect(yield* git.latestRevision(dir, "notes/a.md")).toBe(second);
-      expect(yield* git.latestRevision(dir, "notes/b.md")).toBeNull();
-      const latest = yield* git.latestCommitByPath(dir);
-      expect(latest.get("notes/a.md")?.sha).toBe(second);
-      expect(latest.has("notes/b.md")).toBe(false);
+      expect(pathLog(yield* git.readHistory(dir), "notes/b.md")).toEqual([]);
+      expect(yield* git.uncommittedPaths(dir)).toEqual(["notes/b.md"]);
+      expect(yield* git.uncommittedPaths(dir, ["notes/a.md"])).toEqual([]);
+    }),
+  );
+
+  it.effect("names each artifact in a trailer and reads every commit's ids and files", () =>
+    Effect.gen(function* () {
+      const { git, write, gitText, project } = yield* setup;
+      const dir = yield* project("trailers");
+      yield* write(dir, "a.md", "a");
+      yield* write(dir, "site/index.html", "s");
+      const both = yield* git.commit({
+        projectDir: dir,
+        paths: ["a.md", "site"],
+        message: "Create both",
+        actor: { ...PATRICK, threadId: ThreadId.make("thread-a") },
+        artifactIds: ["art_b", "art_a", "art_b"],
+      });
+      expect(yield* gitText(dir, ["log", "-1", "--format=%(trailers)"])).toBe(
+        [
+          "T3-Actor: agent:Patrick",
+          "T3-Thread: thread-a",
+          "T3-Artifact-Id: art_a",
+          "T3-Artifact-Id: art_b",
+        ].join("\n"),
+      );
+      yield* write(dir, "a.md", "by hand");
+      yield* gitText(dir, ["add", "a.md"]);
+      yield* gitText(dir, [
+        "-c",
+        "user.name=Hand",
+        "-c",
+        "user.email=h@x",
+        "commit",
+        "-qm",
+        "hand",
+      ]);
+      const history = yield* git.readHistory(dir);
+      expect(history.map((commit) => [commit.message, commit.artifactIds, commit.files])).toEqual([
+        ["hand", [], ["a.md"]],
+        ["Create both", ["art_a", "art_b"], ["a.md", "site/index.html"]],
+      ]);
+      expect(history[1]?.sha).toBe(both);
+
+      yield* write(dir, "site/new.js", "n");
+      yield* write(dir, "site/index.html", "changed");
+      expect((yield* git.uncommittedPaths(dir, ["site"])).toSorted()).toEqual([
+        "site/index.html",
+        "site/new.js",
+      ]);
+      expect(yield* git.uncommittedPaths(dir, ["a.md"])).toEqual([]);
+    }),
+  );
+
+  it.effect("gives a tracked artifact only its own commits and later hand edits at its path", () =>
+    Effect.gen(function* () {
+      const { git, write, gitText, project } = yield* setup;
+      const dir = yield* project("ownership");
+      const step = (paths: ReadonlyArray<string>, message: string, artifactIds: Array<string>) =>
+        git.commit({ projectDir: dir, paths, message, actor: PATRICK, artifactIds });
+      yield* write(dir, "x.md", "old occupant");
+      yield* step(["x.md"], "old occupant", ["art_old"]);
+      yield* gitText(dir, ["rm", "-q", "x.md"]);
+      yield* step(["x.md"], "delete old", ["art_old"]);
+      yield* write(dir, "x.md", "a");
+      yield* step(["x.md"], "create a", ["art_a"]);
+      yield* write(dir, "x.md", "hand edit");
+      yield* gitText(dir, ["add", "x.md"]);
+      yield* gitText(dir, [
+        "-c",
+        "user.name=Hand",
+        "-c",
+        "user.email=h@x",
+        "commit",
+        "-qm",
+        "hand",
+      ]);
+      yield* gitText(dir, ["mv", "x.md", "y.md"]);
+      yield* step(["x.md", "y.md"], "move a", ["art_a"]);
+      yield* write(dir, "x.md", "b");
+      yield* step(["x.md"], "create b", ["art_b"]);
+      yield* gitText(dir, ["mv", "x.md", "z.md"]);
+      yield* step(["x.md", "z.md"], "move b", ["art_b"]);
+      yield* gitText(dir, ["mv", "y.md", "x.md"]);
+      yield* step(["x.md", "y.md"], "move a back", ["art_a"]);
+
+      const history = yield* git.readHistory(dir);
+      const messages = (artifactId: string | null, path: string) =>
+        ArtifactGit.artifactCommits(history, { artifactId, path }).map((commit) => commit.message);
+      expect(messages("art_a", "x.md")).toEqual(["move a back", "move a", "hand", "create a"]);
+      expect(messages("art_b", "z.md")).toEqual(["move b", "create b"]);
+      expect(messages(null, "x.md")).toEqual([
+        "move a back",
+        "move b",
+        "create b",
+        "move a",
+        "hand",
+        "create a",
+        "delete old",
+        "old occupant",
+      ]);
     }),
   );
 
@@ -157,17 +257,34 @@ it.layer(layer)("ArtifactGit", (it) => {
 
       const restored = yield* git.restoreFromRevision({
         projectDir: dir,
-        relativePath: "a.md",
+        sourcePath: "a.md",
+        targetPath: "a.md",
         isSite: false,
         rev: v1,
         actor: LEE,
       });
       expect(yield* read(dir, "a.md")).toBe("first");
-      const history = yield* git.logForArtifact(dir, "a.md", 10);
+      const history = pathLog(yield* git.readHistory(dir), "a.md");
       expect(history.map((entry) => entry.sha)).toEqual([restored, v2, v1]);
       expect(history[0]?.message).toBe(`Restore a.md from ${v1.slice(0, 7)}`);
       expect(history[0]?.authorName).toBe("Lee");
       expect(decoder.decode(yield* git.readFileAtRevision(dir, "a.md", v2))).toBe("second");
+
+      yield* git.restoreFromRevision({
+        projectDir: dir,
+        sourcePath: "a.md",
+        targetPath: "moved/b.md",
+        isSite: false,
+        rev: v2,
+        actor: LEE,
+        artifactIds: ["art_a"],
+      });
+      expect(yield* read(dir, "moved/b.md")).toBe("second");
+      expect((yield* git.readHistory(dir))[0]).toMatchObject({
+        message: `Restore moved/b.md from ${v2.slice(0, 7)}`,
+        artifactIds: ["art_a"],
+        files: ["moved/b.md"],
+      });
     }),
   );
 
@@ -192,7 +309,8 @@ it.layer(layer)("ArtifactGit", (it) => {
 
       yield* git.restoreFromRevision({
         projectDir: dir,
-        relativePath: "trip",
+        sourcePath: "trip",
+        targetPath: "trip",
         isSite: true,
         rev: v1,
         actor: LEE,
@@ -202,12 +320,13 @@ it.layer(layer)("ArtifactGit", (it) => {
         "index.html",
       ]);
       expect(yield* read(dir, "trip/index.html")).toBe("v1");
-      expect((yield* git.logForArtifact(dir, "trip", 10)).length).toBe(3);
+      expect(pathLog(yield* git.readHistory(dir), "trip").length).toBe(3);
       expect(
         yield* codeOf(
           git.restoreFromRevision({
             projectDir: dir,
-            relativePath: "nope",
+            sourcePath: "nope",
+            targetPath: "nope",
             isSite: true,
             rev: v1,
             actor: LEE,
@@ -248,7 +367,8 @@ it.layer(layer)("ArtifactGit", (it) => {
       yield* git.commit({ projectDir: dir, paths: ["link.md"], message: "v2", actor: PATRICK });
       const restoreFile = git.restoreFromRevision({
         projectDir: dir,
-        relativePath: "link.md",
+        sourcePath: "link.md",
+        targetPath: "link.md",
         isSite: false,
         rev: v1,
         actor: LEE,
@@ -258,7 +378,8 @@ it.layer(layer)("ArtifactGit", (it) => {
 
       yield* git.restoreFromRevision({
         projectDir: dir,
-        relativePath: "site",
+        sourcePath: "site",
+        targetPath: "site",
         isSite: true,
         rev: v1,
         actor: LEE,
@@ -384,7 +505,7 @@ it.layer(layer)("ArtifactGit", (it) => {
         yield* git.disconnectRemote({ projectDir: laptop });
         expect(yield* gitText(laptop, ["remote"])).toBe("");
         expect(yield* read(laptop, "a.md")).toBe("laptop edit");
-        expect((yield* git.logForArtifact(laptop, "a.md", 10)).length).toBe(3);
+        expect(pathLog(yield* git.readHistory(laptop), "a.md").length).toBe(3);
         expect(
           yield* codeOf(git.syncRemote({ projectDir: laptop, branch: "main", direction: "push" })),
         ).toBe("remote_error");

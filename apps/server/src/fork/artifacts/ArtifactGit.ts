@@ -13,7 +13,7 @@ import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ProcessRunner from "../../processRunner.ts";
-import { describeCause, toStorageError } from "./ArtifactPaths.ts";
+import { describeCause, isSameOrInside, toStorageError } from "./ArtifactPaths.ts";
 
 export interface ArtifactCommandInput {
   readonly command: "git" | "gh";
@@ -142,6 +142,50 @@ export const parseRemoteOwnerRepo = (url: string) => {
 
 const sanitizeIdentity = (label: string) => label.replace(/[<>\n\r\u0000]/g, "").trim() || "T3";
 
+const ARTIFACT_ID_TRAILER = "T3-Artifact-Id";
+const HISTORY_FORMAT = `%x01%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%(trailers:key=${ARTIFACT_ID_TRAILER},valueonly,separator=%x2C)`;
+
+export interface ArtifactCommit extends ArtifactHistoryEntry {
+  readonly artifactIds: ReadonlyArray<string>;
+  readonly files: ReadonlyArray<string>;
+}
+
+export interface ArtifactHistoryRef {
+  readonly artifactId: string | null;
+  readonly path: string;
+}
+
+const touches = (commit: ArtifactCommit, relativePath: string) =>
+  commit.files.some((file) => isSameOrInside(file, relativePath));
+
+/**
+ * A tracked artifact's commits are the ones naming its id, plus commits made outside T3 that touch
+ * its current path after it was created. An untracked path's are every commit touching it.
+ */
+export const artifactCommits = (
+  history: ReadonlyArray<ArtifactCommit>,
+  ref: ArtifactHistoryRef,
+): ReadonlyArray<ArtifactCommit> => {
+  const { artifactId } = ref;
+  if (artifactId === null) return history.filter((commit) => touches(commit, ref.path));
+  const created = history.findLastIndex((commit) => commit.artifactIds.includes(artifactId));
+  return history.filter(
+    (commit, index) =>
+      commit.artifactIds.includes(artifactId) ||
+      (commit.artifactIds.length === 0 &&
+        (created === -1 || index < created) &&
+        touches(commit, ref.path)),
+  );
+};
+
+export const toHistoryEntry = (commit: ArtifactCommit): ArtifactHistoryEntry => ({
+  sha: commit.sha,
+  shortSha: commit.shortSha,
+  message: commit.message,
+  authorName: commit.authorName,
+  authoredAt: commit.authoredAt,
+});
+
 export interface ArtifactGitOptions {
   readonly allowLocalRemotes?: boolean;
 }
@@ -162,29 +206,23 @@ export class ArtifactGit extends Context.Service<
       projectDir: string,
       paths: ReadonlyArray<string>,
     ) => Effect.Effect<ReadonlyArray<string>, ArtifactError>;
-    /** Stages `paths` and commits them; returns null when nothing changed. */
+    /** Stages `paths` and commits them, naming each artifact id in a trailer; null when nothing changed. */
     readonly commit: (input: {
       readonly projectDir: string;
       readonly paths: ReadonlyArray<string>;
       readonly message: string;
       readonly actor: ArtifactActor;
+      readonly artifactIds?: ReadonlyArray<string>;
     }) => Effect.Effect<string | null, ArtifactError>;
-    /** The newest commit touching each committed path, as an index into history order. */
-    readonly latestCommitByPath: (
+    /** Every commit, newest first. */
+    readonly readHistory: (
       projectDir: string,
-    ) => Effect.Effect<
-      ReadonlyMap<string, { readonly sha: string; readonly order: number }>,
-      ArtifactError
-    >;
-    readonly latestRevision: (
+    ) => Effect.Effect<ReadonlyArray<ArtifactCommit>, ArtifactError>;
+    /** Paths at or under `paths` whose files differ from the last commit, untracked ones included. */
+    readonly uncommittedPaths: (
       projectDir: string,
-      relativePath: string,
-    ) => Effect.Effect<string | null, ArtifactError>;
-    readonly logForArtifact: (
-      projectDir: string,
-      relativePath: string,
-      limit: number,
-    ) => Effect.Effect<ReadonlyArray<ArtifactHistoryEntry>, ArtifactError>;
+      paths?: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyArray<string>, ArtifactError>;
     readonly resolveRevision: (
       projectDir: string,
       rev: string,
@@ -209,13 +247,18 @@ export class ArtifactGit extends Context.Service<
       ReadonlyArray<{ readonly relativePath: string; readonly sizeBytes: number }>,
       ArtifactError
     >;
-    /** Puts the file or site back as it was at `rev`, in a new commit; history is never rewritten. */
+    /**
+     * Writes the file or site found at `sourcePath` in `rev` over `targetPath`, in a new commit;
+     * history is never rewritten.
+     */
     readonly restoreFromRevision: (input: {
       readonly projectDir: string;
-      readonly relativePath: string;
+      readonly sourcePath: string;
+      readonly targetPath: string;
       readonly isSite: boolean;
       readonly rev: string;
       readonly actor: ArtifactActor;
+      readonly artifactIds?: ReadonlyArray<string>;
     }) => Effect.Effect<string, ArtifactError>;
     readonly createPrivateGithubRepo: (input: {
       readonly projectDir: string;
@@ -307,6 +350,7 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
     readonly paths: ReadonlyArray<string>;
     readonly message: string;
     readonly actor: ArtifactActor;
+    readonly artifactIds?: ReadonlyArray<string>;
   }) {
     const tracked = yield* trackedFiles(input.projectDir, input.paths);
     const present: Array<string> = [];
@@ -328,6 +372,7 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
     const trailers = [
       `T3-Actor: ${input.actor.kind}:${name}`,
       ...(input.actor.threadId === undefined ? [] : [`T3-Thread: ${input.actor.threadId}`]),
+      ...[...new Set(input.artifactIds)].toSorted().map((id) => `${ARTIFACT_ID_TRAILER}: ${id}`),
     ].join("\n");
     yield* git(input.projectDir, [
       "-c",
@@ -345,63 +390,61 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
     return text(yield* git(input.projectDir, ["rev-parse", "HEAD"])).trim();
   });
 
-  const latestCommitByPath = Effect.fn("ArtifactGit.latestCommitByPath")(function* (
-    projectDir: string,
-  ) {
-    const latest = new Map<string, { readonly sha: string; readonly order: number }>();
-    if (!(yield* hasCommits(projectDir))) return latest;
-    const output = text(
-      yield* git(projectDir, ["log", "--no-renames", "--format=%x01%H", "--name-only", "-z"]),
-    );
-    let order = 0;
-    for (const block of output.split("\u0001")) {
-      if (block.length === 0) continue;
-      const [sha = "", ...files] = block.split("\u0000");
-      for (const file of files) {
-        const name = file.replace(/^\n/, "");
-        if (name.length > 0 && !latest.has(name)) latest.set(name, { sha, order });
-      }
-      order += 1;
-    }
-    return latest;
-  });
-
-  const latestRevision = Effect.fn("ArtifactGit.latestRevision")(function* (
-    projectDir: string,
-    relativePath: string,
-  ) {
-    if (!(yield* hasCommits(projectDir))) return null;
-    const sha = text(
-      yield* git(projectDir, ["log", "-n", "1", "--format=%H", "--", relativePath]),
-    ).trim();
-    return sha.length === 0 ? null : sha;
-  });
-
-  const logForArtifact = Effect.fn("ArtifactGit.logForArtifact")(function* (
-    projectDir: string,
-    relativePath: string,
-    limit: number,
-  ) {
+  const readHistory = Effect.fn("ArtifactGit.readHistory")(function* (projectDir: string) {
     if (!(yield* hasCommits(projectDir))) return [];
     const output = text(
       yield* git(projectDir, [
         "log",
-        "-n",
-        String(limit),
-        "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1e",
-        "--",
-        relativePath,
+        "--no-renames",
+        "-z",
+        "--name-only",
+        `--format=${HISTORY_FORMAT}`,
       ]),
     );
     return output
-      .split("\u001e")
-      .map((record) => record.replace(/^\n/, ""))
-      .filter((record) => record.length > 0)
-      .map((record) => {
-        const [sha = "", shortSha = "", authorName = "", authoredAt = "", message = ""] =
-          record.split("\u001f");
-        return { sha, shortSha, authorName, authoredAt, message } satisfies ArtifactHistoryEntry;
+      .split("\u0001")
+      .filter((block) => block.length > 0)
+      .map((block) => {
+        const [header = "", ...files] = block.split("\u0000");
+        const [sha = "", shortSha = "", authorName = "", authoredAt = "", message = "", ids = ""] =
+          header.split("\u001f");
+        return {
+          sha,
+          shortSha,
+          authorName,
+          authoredAt,
+          message,
+          artifactIds: ids
+            .split(",")
+            .map((id) => id.trim())
+            .filter((id) => id.length > 0),
+          files: files.map((file) => file.replace(/^\n/, "")).filter((file) => file.length > 0),
+        } satisfies ArtifactCommit;
       });
+  });
+
+  const uncommittedPaths = Effect.fn("ArtifactGit.uncommittedPaths")(function* (
+    projectDir: string,
+    paths: ReadonlyArray<string> = [],
+  ) {
+    if (!(yield* isRepo(projectDir))) return [];
+    // Reads run beside locked mutations, so status must not take the index lock to refresh it.
+    const output = text(
+      yield* git(projectDir, [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+        "--",
+        ...paths,
+      ]),
+    );
+    return output
+      .split("\u0000")
+      .filter((record) => record.length > 3)
+      .map((record) => record.slice(3));
   });
 
   const resolveRevision = Effect.fn("ArtifactGit.resolveRevision")(function* (
@@ -458,6 +501,18 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
     yield* fileBlobAt(projectDir, repoRelativePath, yield* resolveRevision(projectDir, rev), rev);
   });
 
+  const readBlob = Effect.fn("ArtifactGit.readBlob")(function* (
+    projectDir: string,
+    blob: string,
+    missing: string,
+  ) {
+    const result = yield* run(projectDir, ["cat-file", "blob", blob]);
+    if (result.exitCode !== 0) {
+      return yield* new ArtifactError({ code: "not_found", message: missing });
+    }
+    return result.stdout;
+  });
+
   const readFileAtRevision = Effect.fn("ArtifactGit.readFileAtRevision")(function* (
     projectDir: string,
     repoRelativePath: string,
@@ -465,22 +520,14 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
   ) {
     const sha = yield* resolveRevision(projectDir, rev);
     const blob = yield* fileBlobAt(projectDir, repoRelativePath, sha, rev);
-    const result = yield* run(projectDir, ["cat-file", "blob", blob]);
-    if (result.exitCode !== 0) {
-      return yield* new ArtifactError({
-        code: "not_found",
-        message: `${repoRelativePath} did not exist at ${rev}.`,
-      });
-    }
-    return result.stdout;
+    return yield* readBlob(projectDir, blob, `${repoRelativePath} did not exist at ${rev}.`);
   });
 
-  const listFilesAtRevision = Effect.fn("ArtifactGit.listFilesAtRevision")(function* (
+  const folderBlobsAt = Effect.fn("ArtifactGit.folderBlobsAt")(function* (
     projectDir: string,
     dirRelativePath: string,
-    rev: string,
+    sha: string,
   ) {
-    const sha = yield* resolveRevision(projectDir, rev);
     const output = text(
       yield* git(projectDir, ["ls-tree", "-r", "-l", "-z", sha, "--", dirRelativePath]),
     );
@@ -490,52 +537,77 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
       .filter((record) => record.length > 0)
       .flatMap((record) => {
         const tab = record.indexOf("\t");
-        const [mode = "", type = "", , size = "0"] = record.slice(0, tab).split(/\s+/);
+        const [mode = "", type = "", blob = "", size = "0"] = record.slice(0, tab).split(/\s+/);
         const file = record.slice(tab + 1);
         return type === "blob" && mode !== SYMLINK_MODE && file.startsWith(prefix)
-          ? [{ relativePath: file.slice(prefix.length), sizeBytes: Number(size) }]
+          ? [{ relativePath: file.slice(prefix.length), sizeBytes: Number(size), blob }]
           : [];
       });
   });
 
+  const listFilesAtRevision = Effect.fn("ArtifactGit.listFilesAtRevision")(function* (
+    projectDir: string,
+    dirRelativePath: string,
+    rev: string,
+  ) {
+    const sha = yield* resolveRevision(projectDir, rev);
+    return (yield* folderBlobsAt(projectDir, dirRelativePath, sha)).map((file) => ({
+      relativePath: file.relativePath,
+      sizeBytes: file.sizeBytes,
+    }));
+  });
+
   const restoreFromRevision = Effect.fn("ArtifactGit.restoreFromRevision")(function* (input: {
     readonly projectDir: string;
-    readonly relativePath: string;
+    readonly sourcePath: string;
+    readonly targetPath: string;
     readonly isSite: boolean;
     readonly rev: string;
     readonly actor: ArtifactActor;
+    readonly artifactIds?: ReadonlyArray<string>;
   }) {
     const sha = yield* resolveRevision(input.projectDir, input.rev);
+    const missing = `${input.sourcePath} did not exist at ${input.rev}.`;
     // Symlinks in history are never put back on disk.
-    const files = input.isSite
-      ? (yield* listFilesAtRevision(input.projectDir, input.relativePath, sha)).map(
-          (file) => `${input.relativePath}/${file.relativePath}`,
-        )
-      : [input.relativePath];
-    if (input.isSite && files.length === 0) {
-      return yield* new ArtifactError({
-        code: "not_found",
-        message: `${input.relativePath} did not exist at ${input.rev}.`,
-      });
+    const blobs = input.isSite
+      ? (yield* folderBlobsAt(input.projectDir, input.sourcePath, sha)).map((file) => ({
+          targetPath: `${input.targetPath}/${file.relativePath}`,
+          blob: file.blob,
+        }))
+      : [
+          {
+            targetPath: input.targetPath,
+            blob: yield* fileBlobAt(input.projectDir, input.sourcePath, sha, input.rev),
+          },
+        ];
+    if (blobs.length === 0) {
+      return yield* new ArtifactError({ code: "not_found", message: missing });
     }
-    if (!input.isSite) yield* fileBlobAt(input.projectDir, input.relativePath, sha, input.rev);
-    const absolute = path.join(input.projectDir, ...input.relativePath.split("/"));
+    const files = yield* Effect.forEach(blobs, (file) =>
+      Effect.map(readBlob(input.projectDir, file.blob, missing), (bytes) => ({ ...file, bytes })),
+    );
+    const absoluteOf = (relativePath: string) =>
+      path.join(input.projectDir, ...relativePath.split("/"));
     yield* fs
-      .remove(absolute, { recursive: true, force: true })
+      .remove(absoluteOf(input.targetPath), { recursive: true, force: true })
       .pipe(Effect.mapError(toStorageError("Could not clear the current version")));
-    yield* git(input.projectDir, [
-      "restore",
-      `--source=${sha}`,
-      "--staged",
-      "--worktree",
-      "--",
-      ...files,
-    ]);
+    for (const file of files) {
+      const absolute = absoluteOf(file.targetPath);
+      yield* fs
+        .makeDirectory(path.dirname(absolute), { recursive: true })
+        .pipe(
+          Effect.mapError(toStorageError(`Could not create the folder for ${file.targetPath}`)),
+        );
+      yield* fs
+        .writeFile(absolute, file.bytes)
+        .pipe(Effect.mapError(toStorageError(`Could not restore ${file.targetPath}`)));
+    }
     const committed = yield* commit({
       projectDir: input.projectDir,
-      paths: [input.relativePath],
-      message: `Restore ${input.relativePath} from ${sha.slice(0, 7)}`,
+      paths: [input.targetPath],
+      message: `Restore ${input.targetPath} from ${sha.slice(0, 7)}`,
       actor: input.actor,
+      ...(input.artifactIds === undefined ? {} : { artifactIds: input.artifactIds }),
     });
     return committed ?? sha;
   });
@@ -703,9 +775,8 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
     hasCommits,
     trackedFiles,
     commit,
-    latestCommitByPath,
-    latestRevision,
-    logForArtifact,
+    readHistory,
+    uncommittedPaths,
     resolveRevision,
     checkFileAtRevision,
     readFileAtRevision,

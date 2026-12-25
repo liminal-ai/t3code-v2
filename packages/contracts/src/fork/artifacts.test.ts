@@ -53,15 +53,28 @@ describe("artifact links", () => {
     );
     expect(artifactViewerPath("a/b", "x.md")).toBe("/artifacts/a%2Fb/x.md");
   });
+
+  it("pins the link to an artifact id when there is one", () => {
+    const id = "art_0f8fad5b-d9cb-469f-a165-70867728950e";
+    expect(artifactDirectPath("family", "notes/a b.md", id)).toBe(
+      `/api/artifacts/direct/family/notes/a%20b.md?id=${id}`,
+    );
+    expect(artifactViewerPath("family", "trips/site", id)).toBe(
+      `/artifacts/family/trips/site?id=${id}`,
+    );
+    expect(artifactDirectPath("family", "x.md", "a&b=c")).toBe(
+      "/api/artifacts/direct/family/x.md?id=a%26b%3Dc",
+    );
+    expect(artifactDirectPath("family", "x.md", null)).toBe("/api/artifacts/direct/family/x.md");
+  });
 });
 
 describe("artifact schemas", () => {
   it("bounds the list limit to 1 through 500", () => {
-    const base = { projectId: "family", scope: "project" };
+    const base = { projectId: "family" };
     expect(decodeListInput({ ...base, limit: 500 })._tag).toBe("Success");
     expect(decodeListInput({ ...base, limit: 501 })._tag).toBe("Failure");
     expect(decodeListInput({ ...base, limit: 0 })._tag).toBe("Failure");
-    expect(decodeListInput({ ...base, scope: "everything" })._tag).toBe("Failure");
   });
 
   it("accepts a site summary with its file count and entry path", () => {
@@ -79,14 +92,14 @@ describe("artifact schemas", () => {
       fileCount: 4,
       entryPath: "trips/florida/trip-companion/index.html",
       updatedAt: "2026-12-24T00:00:00.000Z",
-      revision: null,
-      attachedToThread: false,
-      attachedThreadIds: [],
-      viewerPath: artifactViewerPath("family", "trips/florida/trip-companion"),
-      directPath: artifactDirectPath("family", "trips/florida/trip-companion"),
+      revision: "dirty:0123456789abcdef",
+      createdByThreadId: "thread-1",
+      viewerPath: artifactViewerPath("family", "trips/florida/trip-companion", "art_1"),
+      directPath: artifactDirectPath("family", "trips/florida/trip-companion", "art_1"),
     };
     expect(decodeSummary(summary)._tag).toBe("Success");
     expect(decodeSummary({ ...summary, kind: "folder" })._tag).toBe("Failure");
+    expect(decodeSummary({ ...summary, revision: null })._tag).toBe("Failure");
   });
 
   it("decodes both changed and present events", () => {

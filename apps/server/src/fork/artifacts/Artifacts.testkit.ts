@@ -23,9 +23,9 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../../processRunner.ts";
+import * as ArtifactConfigStore from "./ArtifactConfigStore.ts";
 import * as ArtifactDelivery from "./ArtifactDelivery.ts";
 import * as ArtifactGit from "./ArtifactGit.ts";
-import * as ArtifactLinkStore from "./ArtifactLinkStore.ts";
 import * as ArtifactService from "./ArtifactService.ts";
 import * as ArtifactSigner from "./ArtifactSigner.ts";
 
@@ -101,7 +101,7 @@ export const makeArtifactStackLayer = (options: { readonly devUrl?: URL | undefi
   ArtifactDelivery.layer.pipe(
     Layer.provideMerge(ArtifactService.layer),
     Layer.provideMerge(
-      Layer.mergeAll(ArtifactSigner.layer, ArtifactLinkStore.layer, ArtifactGit.layer()),
+      Layer.mergeAll(ArtifactSigner.layer, ArtifactConfigStore.layer, ArtifactGit.layer()),
     ),
     Layer.provideMerge(makeGhMock().layer),
     Layer.provideMerge(

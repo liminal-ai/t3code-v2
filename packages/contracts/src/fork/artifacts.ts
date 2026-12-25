@@ -33,7 +33,7 @@ export const ArtifactActor = Schema.Struct({
 export type ArtifactActor = typeof ArtifactActor.Type;
 
 export const ArtifactSummary = Schema.Struct({
-  /** The artifact id once tracked, else `path:<path>` until a mutation or attach tracks it. */
+  /** The artifact id once tracked, else `path:<path>` until a mutation tracks it. */
   key: Schema.String,
   artifactId: Schema.NullOr(Schema.String),
   projectId: ProjectId,
@@ -47,10 +47,10 @@ export const ArtifactSummary = Schema.Struct({
   fileCount: Schema.optionalKey(NonNegativeInt),
   entryPath: Schema.optionalKey(Schema.String),
   updatedAt: Schema.String,
-  /** Null while the artifact only exists out of band, never committed. */
-  revision: Schema.NullOr(Schema.String),
-  attachedToThread: Schema.Boolean,
-  attachedThreadIds: Schema.Array(ThreadId),
+  /** The last commit holding the artifact, or `dirty:<digest>` while files on disk differ from it. */
+  revision: Schema.String,
+  /** The thread whose agent or user added the artifact to the library. */
+  createdByThreadId: Schema.optionalKey(ThreadId),
   viewerPath: Schema.String,
   directPath: Schema.String,
 });
@@ -63,24 +63,11 @@ export const ArtifactSiteFileEntry = Schema.Struct({
 });
 export type ArtifactSiteFileEntry = typeof ArtifactSiteFileEntry.Type;
 
-export const MissingThreadAttachment = Schema.Struct({
-  artifactId: Schema.String,
-  threadId: ThreadId,
-  projectId: ProjectId,
-  lastKnownPath: Schema.String,
-  attachedAt: Schema.String,
-  reason: Schema.Literal("missing_on_disk"),
-});
-export type MissingThreadAttachment = typeof MissingThreadAttachment.Type;
-
 export const ARTIFACT_LIST_DEFAULT_LIMIT = 100;
 const ARTIFACT_LIST_MAX_LIMIT = 500;
 
 export const ArtifactListInput = Schema.Struct({
   projectId: ProjectId,
-  scope: Schema.Literals(["project", "thread"]),
-  /** Required for the thread scope; in the project scope it sets `attachedToThread`. */
-  threadId: Schema.optionalKey(ThreadId),
   folder: Schema.optionalKey(Schema.String),
   /** Case-insensitive substring of the title, path, or description. */
   query: Schema.optionalKey(Schema.String),
@@ -98,7 +85,6 @@ export const ArtifactListResult = Schema.Struct({
   items: Schema.Array(ArtifactSummary),
   nextCursor: Schema.NullOr(Schema.String),
   totalCount: NonNegativeInt,
-  missingAttachments: Schema.Array(MissingThreadAttachment),
 });
 export type ArtifactListResult = typeof ArtifactListResult.Type;
 
@@ -118,7 +104,7 @@ export const ArtifactReadResult = Schema.Struct({
   encoding: Schema.optionalKey(ArtifactEncoding),
   truncated: Schema.optionalKey(Schema.Boolean),
   siteFiles: Schema.optionalKey(Schema.Array(ArtifactSiteFileEntry)),
-  revision: Schema.NullOr(Schema.String),
+  revision: Schema.String,
 });
 export type ArtifactReadResult = typeof ArtifactReadResult.Type;
 
@@ -145,7 +131,6 @@ export const ArtifactCreateInput = Schema.Struct({
   title: Schema.optionalKey(Schema.String),
   description: Schema.optionalKey(Schema.String),
   ...ArtifactContentFields,
-  attachToThreadId: Schema.optionalKey(ThreadId),
   actor: ArtifactActor,
 });
 export type ArtifactCreateInput = typeof ArtifactCreateInput.Type;
@@ -157,8 +142,8 @@ export const ArtifactUpdateInput = Schema.Struct({
   title: Schema.optionalKey(Schema.NullOr(Schema.String)),
   description: Schema.optionalKey(Schema.NullOr(Schema.String)),
   ...ArtifactContentFields,
-  /** The revision the caller last read; a newer one fails with `revision_conflict`. */
-  expectedRevision: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  /** The revision the caller last read; any other current revision fails with `revision_conflict`. */
+  expectedRevision: Schema.optionalKey(Schema.String),
   actor: ArtifactActor,
 });
 export type ArtifactUpdateInput = typeof ArtifactUpdateInput.Type;
@@ -195,7 +180,6 @@ export type ArtifactDeleteInput = typeof ArtifactDeleteInput.Type;
 export const ArtifactDeleteResult = Schema.Struct({
   deletedPath: Schema.String,
   artifactId: Schema.NullOr(Schema.String),
-  detachedThreadIds: Schema.Array(ThreadId),
 });
 export type ArtifactDeleteResult = typeof ArtifactDeleteResult.Type;
 
@@ -225,31 +209,6 @@ export const ArtifactRestoreInput = Schema.Struct({
 });
 export type ArtifactRestoreInput = typeof ArtifactRestoreInput.Type;
 
-export const ArtifactAttachInput = Schema.Struct({
-  projectId: ProjectId,
-  threadId: ThreadId,
-  key: Schema.String,
-  actor: ArtifactActor,
-});
-export type ArtifactAttachInput = typeof ArtifactAttachInput.Type;
-
-export const ArtifactDetachInput = Schema.Struct({
-  projectId: ProjectId,
-  threadId: ThreadId,
-  /** The artifact id, which also detaches an attachment whose artifact is missing. */
-  key: Schema.String,
-});
-export type ArtifactDetachInput = typeof ArtifactDetachInput.Type;
-
-export const ArtifactRelinkInput = Schema.Struct({
-  projectId: ProjectId,
-  threadId: ThreadId,
-  fromArtifactId: Schema.String,
-  toKey: Schema.String,
-  actor: ArtifactActor,
-});
-export type ArtifactRelinkInput = typeof ArtifactRelinkInput.Type;
-
 export const ArtifactPromoteInput = Schema.Struct({
   projectId: ProjectId,
   threadId: ThreadId,
@@ -257,7 +216,6 @@ export const ArtifactPromoteInput = Schema.Struct({
   targetPath: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(Schema.String),
   description: Schema.optionalKey(Schema.String),
-  attachToThread: Schema.optionalKey(Schema.Boolean),
   actor: ArtifactActor,
 });
 export type ArtifactPromoteInput = typeof ArtifactPromoteInput.Type;
@@ -341,9 +299,6 @@ export const ArtifactChangeReason = Schema.Literals([
   "moved",
   "deleted",
   "restored",
-  "attached",
-  "detached",
-  "relinked",
   "promoted",
   "synced",
 ]);
@@ -391,7 +346,7 @@ export type ArtifactErrorCode = typeof ArtifactErrorCode.Type;
 export class ArtifactError extends Schema.TaggedError<ArtifactError>()("ArtifactError", {
   code: ArtifactErrorCode,
   message: Schema.String,
-  currentRevision: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  currentRevision: Schema.optionalKey(Schema.String),
   currentContent: Schema.optionalKey(Schema.String),
   cause: Schema.optionalKey(Schema.Defect()),
 }) {}
@@ -410,11 +365,23 @@ export const decodeArtifactPathSegments = (encoded: string): string =>
     .map(decodeURIComponent)
     .join("/");
 
-export const artifactViewerPath = (projectId: string, relativePath: string): string =>
-  `/artifacts/${encodeURIComponent(projectId)}/${encodeArtifactPathSegments(relativePath)}`;
+const identityQuery = (artifactId: string | null | undefined) =>
+  artifactId === null || artifactId === undefined ? "" : `?id=${encodeURIComponent(artifactId)}`;
 
-export const artifactDirectPath = (projectId: string, relativePath: string): string =>
-  `/api/artifacts/direct/${encodeURIComponent(projectId)}/${encodeArtifactPathSegments(relativePath)}`;
+/** With an artifact id, the link follows that artifact through moves and never reaches another. */
+export const artifactViewerPath = (
+  projectId: string,
+  relativePath: string,
+  artifactId?: string | null,
+): string =>
+  `/artifacts/${encodeURIComponent(projectId)}/${encodeArtifactPathSegments(relativePath)}${identityQuery(artifactId)}`;
+
+export const artifactDirectPath = (
+  projectId: string,
+  relativePath: string,
+  artifactId?: string | null,
+): string =>
+  `/api/artifacts/direct/${encodeURIComponent(projectId)}/${encodeArtifactPathSegments(relativePath)}${identityQuery(artifactId)}`;
 
 export const FORK_ARTIFACTS_WS_METHODS = {
   list: "forkArtifacts.list",
@@ -427,9 +394,6 @@ export const FORK_ARTIFACTS_WS_METHODS = {
   move: "forkArtifacts.move",
   delete: "forkArtifacts.delete",
   restore: "forkArtifacts.restore",
-  attach: "forkArtifacts.attach",
-  detach: "forkArtifacts.detach",
-  relink: "forkArtifacts.relink",
   promote: "forkArtifacts.promote",
   present: "forkArtifacts.present",
   createRemote: "forkArtifacts.createRemote",
@@ -451,9 +415,6 @@ export const FORK_ARTIFACTS_RPC_SCOPES = {
   [FORK_ARTIFACTS_WS_METHODS.move]: AuthOrchestrationOperateScope,
   [FORK_ARTIFACTS_WS_METHODS.delete]: AuthOrchestrationOperateScope,
   [FORK_ARTIFACTS_WS_METHODS.restore]: AuthOrchestrationOperateScope,
-  [FORK_ARTIFACTS_WS_METHODS.attach]: AuthOrchestrationOperateScope,
-  [FORK_ARTIFACTS_WS_METHODS.detach]: AuthOrchestrationOperateScope,
-  [FORK_ARTIFACTS_WS_METHODS.relink]: AuthOrchestrationOperateScope,
   [FORK_ARTIFACTS_WS_METHODS.promote]: AuthOrchestrationOperateScope,
   [FORK_ARTIFACTS_WS_METHODS.present]: AuthOrchestrationOperateScope,
   [FORK_ARTIFACTS_WS_METHODS.createRemote]: AuthOrchestrationOperateScope,
@@ -514,21 +475,6 @@ export const FORK_ARTIFACTS_RPCS = [
   }),
   Rpc.make(FORK_ARTIFACTS_WS_METHODS.restore, {
     payload: ArtifactRestoreInput,
-    success: ArtifactSummary,
-    error: rpcError,
-  }),
-  Rpc.make(FORK_ARTIFACTS_WS_METHODS.attach, {
-    payload: ArtifactAttachInput,
-    success: ArtifactSummary,
-    error: rpcError,
-  }),
-  Rpc.make(FORK_ARTIFACTS_WS_METHODS.detach, {
-    payload: ArtifactDetachInput,
-    success: Schema.Struct({ detached: Schema.Boolean }),
-    error: rpcError,
-  }),
-  Rpc.make(FORK_ARTIFACTS_WS_METHODS.relink, {
-    payload: ArtifactRelinkInput,
     success: ArtifactSummary,
     error: rpcError,
   }),

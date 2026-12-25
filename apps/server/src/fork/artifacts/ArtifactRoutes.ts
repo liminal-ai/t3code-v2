@@ -213,18 +213,23 @@ const directRoute = HttpRouter.add(
     }
     const service = yield* ArtifactService;
     const delivery = yield* ArtifactDelivery;
-    const target = yield* service.resolveArtifactTarget(parsed.projectId, parsed.path);
+    const target = yield* service.resolveArtifactTarget({
+      projectId: parsed.projectId,
+      path: parsed.path,
+      artifactId: params.get("id") ?? undefined,
+      revision,
+    });
 
     if (params.get("download") === "1" || params.get("format") === "zip") {
-      if (target.isSite && target.artifactPath === parsed.path) {
-        const zip = yield* delivery.readSiteZip(target, revision);
+      if (target.isSiteRoot) {
+        const zip = yield* delivery.readSiteZip(target);
         return bytesResponse(
           request.method,
           zip.bytes,
           downloadHeaders(zip.fileName, "application/zip"),
         );
       }
-      const file = yield* delivery.readTarget(target, { revision, download: true });
+      const file = yield* delivery.readTarget(target, { download: true });
       return bytesResponse(
         request.method,
         file.bytes,
@@ -232,13 +237,13 @@ const directRoute = HttpRouter.add(
       );
     }
     if (deliveryMimeType(target.filePath).startsWith("text/html")) {
-      const grant = yield* delivery.issueTargetGrant(target, { revision });
+      const grant = yield* delivery.issueTargetGrant(target);
       return HttpServerResponse.redirect(grant.relativeUrl, {
         status: 302,
         headers: { "cache-control": "private, no-store", "referrer-policy": "no-referrer" },
       });
     }
-    const file = yield* delivery.readTarget(target, { revision });
+    const file = yield* delivery.readTarget(target);
     return bytesResponse(request.method, file.bytes, directInlineHeaders(file));
   }).pipe(Effect.catch(failureResponse)),
 );
@@ -305,9 +310,10 @@ const uploadRoute = HttpRouter.add(
     if (rawThreadId !== null && Option.isNone(threadId)) {
       return jsonError(400, "threadId is not a thread id.");
     }
-    const attach = isOn(params.get("attachToThread"));
-    const attachTo = attach ? Option.getOrUndefined(threadId) : undefined;
-    if (attach && attachTo === undefined) return jsonError(400, "attachToThread needs a threadId.");
+    const actor: ArtifactActor = Option.match(threadId, {
+      onNone: () => UPLOAD_ACTOR,
+      onSome: (value) => ({ ...UPLOAD_ACTOR, threadId: value }),
+    });
     const title = params.get("title") ?? undefined;
     const description = params.get("description") ?? undefined;
 
@@ -330,8 +336,7 @@ const uploadRoute = HttpRouter.add(
         ...(title === undefined ? {} : { title }),
         ...(description === undefined ? {} : { description }),
         ...content,
-        ...(attachTo === undefined ? {} : { attachToThreadId: attachTo }),
-        actor: UPLOAD_ACTOR,
+        actor,
       })
       .pipe(
         Effect.asSome,
@@ -352,18 +357,9 @@ const uploadRoute = HttpRouter.add(
       ...(title === undefined ? {} : { title }),
       ...(description === undefined ? {} : { description }),
       ...content,
-      actor: UPLOAD_ACTOR,
+      actor,
     });
-    const summary =
-      attachTo === undefined
-        ? updated
-        : yield* service.attach({
-            projectId: projectId.value,
-            threadId: attachTo,
-            key: updated.key,
-            actor: UPLOAD_ACTOR,
-          });
-    return HttpServerResponse.jsonUnsafe(summary, { headers: { "cache-control": "no-store" } });
+    return HttpServerResponse.jsonUnsafe(updated, { headers: { "cache-control": "no-store" } });
   }).pipe(Effect.catch(failureResponse)),
 );
 

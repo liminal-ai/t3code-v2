@@ -1,18 +1,19 @@
-import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the working-tree digest hashes files as they stream in.
+import * as NodeCrypto from "node:crypto";
+
+import { ThreadId, type ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   ARTIFACT_LIST_DEFAULT_LIMIT,
   ArtifactError,
   artifactDirectPath,
   artifactViewerPath,
   type ArtifactActor,
-  type ArtifactAttachInput,
   type ArtifactChangeReason,
   type ArtifactConnectRemoteInput,
   type ArtifactCreateInput,
   type ArtifactCreateRemoteInput,
   type ArtifactDeleteInput,
   type ArtifactDeleteResult,
-  type ArtifactDetachInput,
   type ArtifactEvent,
   type ArtifactGetInput,
   type ArtifactHistoryEntry,
@@ -25,7 +26,6 @@ import {
   type ArtifactPresentInput,
   type ArtifactPromoteInput,
   type ArtifactReadResult,
-  type ArtifactRelinkInput,
   type ArtifactRemoteView,
   type ArtifactRestoreInput,
   type ArtifactSiteFileEntry,
@@ -33,7 +33,6 @@ import {
   type ArtifactSummary,
   type ArtifactSyncRemoteInput,
   type ArtifactUpdateInput,
-  type MissingThreadAttachment,
 } from "@t3tools/contracts/fork/artifacts";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import * as Context from "effect/Context";
@@ -53,8 +52,8 @@ import {
   toSafeThreadAttachmentSegment,
 } from "../../attachmentStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as ArtifactConfigStore from "./ArtifactConfigStore.ts";
 import * as ArtifactGit from "./ArtifactGit.ts";
-import * as ArtifactLinkStore from "./ArtifactLinkStore.ts";
 import {
   META_FILE,
   SITE_ENTRY,
@@ -82,6 +81,7 @@ const MetaEntry = Schema.Struct({
   title: Schema.optionalKey(Schema.String),
   description: Schema.optionalKey(Schema.String),
   createdAt: Schema.String,
+  createdByThreadId: Schema.optionalKey(ThreadId),
 });
 type MetaEntry = typeof MetaEntry.Type;
 
@@ -95,6 +95,8 @@ const MetaJson = Schema.fromJsonString(ArtifactMeta, { space: 2 });
 const decodeMeta = Schema.decodeEffect(MetaJson);
 const encodeMeta = Schema.encodeEffect(MetaJson);
 
+const EMPTY_META: ArtifactMeta = { version: 1, artifacts: {} };
+const DIRTY_PREFIX = "dirty:";
 const ARTIFACT_ID_PATTERN = /^art_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const PATH_KEY_PREFIX = "path:";
 const HEAD_BYTES = 64 * 1024;
@@ -104,15 +106,44 @@ const SYSTEM_ACTOR: ArtifactActor = { kind: "system", label: "T3" };
 
 const isArtifactId = (key: string) => ARTIFACT_ID_PATTERN.test(key);
 
+/** Birth time tells a new file from an old one that left its inode number free for reuse. */
+const FileIdentity = Schema.Struct({
+  device: Schema.String,
+  inode: Schema.String,
+  birthtimeMs: Schema.optionalKey(Schema.Finite),
+});
+type FileIdentity = typeof FileIdentity.Type;
+
+/** What must still sit at a path for a working-tree link to keep answering for it. */
+export const ArtifactIdentity = Schema.Union([
+  Schema.Struct({ artifactId: Schema.String }),
+  Schema.Struct({
+    untracked: Schema.Literal(true),
+    fileIdentity: Schema.optionalKey(FileIdentity),
+  }),
+]);
+export type ArtifactIdentity = typeof ArtifactIdentity.Type;
+
 export interface ArtifactTarget {
   readonly projectId: ProjectId;
-  /** The artifact the file belongs to: the file itself, or its site folder. */
+  /** Where the file is read from: the file itself, or its site folder. */
   readonly artifactPath: string;
   readonly isSite: boolean;
+  readonly isSiteRoot: boolean;
   readonly filePath: string;
-  readonly absolutePath: string;
   readonly mimeType: string;
-  readonly sizeBytes: number;
+  readonly identity: ArtifactIdentity;
+  readonly source:
+    | { readonly type: "working"; readonly absolutePath: string; readonly sizeBytes: number }
+    | { readonly type: "revision"; readonly revision: string };
+}
+
+export interface ArtifactTargetInput {
+  readonly projectId: ProjectId;
+  /** A path in the library, or with `artifactId`, the path the artifact had when the link was made. */
+  readonly path: string;
+  readonly artifactId?: string | undefined;
+  readonly revision?: string | undefined;
 }
 
 type Result<A> = Effect.Effect<A, ArtifactError>;
@@ -128,9 +159,6 @@ export class ArtifactService extends Context.Service<
     readonly move: (input: ArtifactMoveInput) => Result<ArtifactMoveResult>;
     readonly delete: (input: ArtifactDeleteInput) => Result<ArtifactDeleteResult>;
     readonly restore: (input: ArtifactRestoreInput) => Result<ArtifactSummary>;
-    readonly attach: (input: ArtifactAttachInput) => Result<ArtifactSummary>;
-    readonly detach: (input: ArtifactDetachInput) => Result<{ readonly detached: boolean }>;
-    readonly relink: (input: ArtifactRelinkInput) => Result<ArtifactSummary>;
     readonly promoteAttachment: (input: ArtifactPromoteInput) => Result<ArtifactSummary>;
     readonly presentArtifact: (input: ArtifactPresentInput) => Result<ArtifactPresentEvent>;
     readonly subscribe: (projectId?: ProjectId) => Stream.Stream<ArtifactEvent>;
@@ -142,10 +170,14 @@ export class ArtifactService extends Context.Service<
     readonly setDefaultGithubOrg: (
       org: string | null,
     ) => Result<{ readonly defaultGithubOrg: string | null }>;
-    readonly resolveArtifactTarget: (
+    /** The file a link reaches; with an artifact id it follows that artifact and nothing else. */
+    readonly resolveArtifactTarget: (input: ArtifactTargetInput) => Result<ArtifactTarget>;
+    /** Whether `identity` still sits at `artifactPath` in the working tree. */
+    readonly holdsIdentity: (
       projectId: ProjectId,
-      relativePath: string,
-    ) => Result<ArtifactTarget>;
+      artifactPath: string,
+      identity: ArtifactIdentity,
+    ) => Result<boolean>;
     readonly readArtifactFileBytes: (
       projectId: ProjectId,
       relativePath: string,
@@ -172,6 +204,18 @@ interface Resolved {
   readonly entry: MetaEntry | undefined;
 }
 
+interface Located {
+  readonly artifactId: string | null;
+  readonly root: string;
+  readonly isSite: boolean;
+  readonly subpath: string | undefined;
+}
+
+interface RevisionSources {
+  readonly history: ReadonlyArray<ArtifactGit.ArtifactCommit>;
+  readonly uncommitted: ReadonlyArray<string>;
+}
+
 type ContentInput =
   | { readonly type: "none" }
   | { readonly type: "file"; readonly bytes: Uint8Array }
@@ -190,8 +234,6 @@ const decodeContent = (content: string, encoding: "utf8" | "base64" | undefined,
     ? Effect.succeed(new Uint8Array(Buffer.from(compact, "base64")))
     : Effect.fail(invalidInput(`${label} is not valid base64.`));
 };
-
-const actorLabel = (actor: ArtifactActor) => `${actor.kind}:${actor.label}`;
 
 const slugify = (title: string) =>
   title
@@ -252,7 +294,7 @@ const validateSiteFiles = (files: ReadonlyArray<ZipEntry>) => {
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const git = yield* ArtifactGit.ArtifactGit;
-  const links = yield* ArtifactLinkStore.ArtifactLinkStore;
+  const store = yield* ArtifactConfigStore.ArtifactConfigStore;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const events = yield* PubSub.unbounded<ArtifactEvent>();
@@ -287,7 +329,7 @@ const make = Effect.gen(function* () {
   const readMeta = Effect.fn("ArtifactService.readMeta")(function* (ctx: ProjectContext) {
     const file = metaPath(ctx);
     if (!(yield* fs.exists(file).pipe(Effect.orElseSucceed(() => false)))) {
-      return { version: 1, artifacts: {} } satisfies ArtifactMeta;
+      return EMPTY_META;
     }
     const raw = yield* fs
       .readFileString(file)
@@ -295,6 +337,35 @@ const make = Effect.gen(function* () {
     return yield* decodeMeta(raw).pipe(
       Effect.mapError(toStorageError("The artifact manifest is not valid")),
     );
+  });
+
+  const metaAtRevision = Effect.fn("ArtifactService.metaAtRevision")(function* (
+    ctx: ProjectContext,
+    revision: string,
+  ) {
+    const raw = yield* git.readFileAtRevision(ctx.dir, META_FILE, revision).pipe(
+      Effect.asSome,
+      Effect.catchIf(
+        (error) => error.code === "not_found",
+        () => Effect.succeedNone,
+      ),
+    );
+    if (Option.isNone(raw)) return EMPTY_META;
+    return yield* decodeMeta(new TextDecoder().decode(raw.value)).pipe(
+      Effect.mapError(toStorageError(`The artifact manifest at ${revision} is not valid`)),
+    );
+  });
+
+  const pathAtRevision = Effect.fn("ArtifactService.pathAtRevision")(function* (
+    ctx: ProjectContext,
+    artifactId: string,
+    revision: string,
+  ) {
+    const entry = (yield* metaAtRevision(ctx, revision)).artifacts[artifactId];
+    if (entry === undefined) {
+      return yield* notFound(`Artifact ${artifactId} did not exist at ${revision.slice(0, 7)}.`);
+    }
+    return entry.path;
   });
 
   const writeMeta = Effect.fn("ArtifactService.writeMeta")(function* (
@@ -343,28 +414,51 @@ const make = Effect.gen(function* () {
     return deriveTitle({ explicit: undefined, kind: scanned.kind, path: scanned.path, head });
   });
 
-  const revisionFrom = (
-    commits: ReadonlyMap<string, { readonly sha: string; readonly order: number }>,
+  const workingDigest = Effect.fn("ArtifactService.workingDigest")(function* (
+    ctx: ProjectContext,
     scanned: ScannedArtifact,
-  ) => {
-    if (scanned.kind !== "site") return commits.get(scanned.path)?.sha ?? null;
-    const prefix = `${scanned.path}/`;
-    let newest: { readonly sha: string; readonly order: number } | undefined;
-    for (const [file, commit] of commits) {
-      if (file.startsWith(prefix) && (newest === undefined || commit.order < newest.order)) {
-        newest = commit;
+  ) {
+    const hash = NodeCrypto.createHash("sha256");
+    const feed = (relativePath: string) =>
+      fs.stream(absoluteOf(ctx, relativePath)).pipe(
+        Stream.runForEach((chunk) => Effect.sync(() => hash.update(chunk))),
+        Effect.mapError(toStorageError(`Could not read ${relativePath}`)),
+      );
+    if (scanned.kind !== "site") {
+      yield* feed(scanned.path);
+    } else {
+      for (const file of scanned.siteFiles ?? []) {
+        hash.update(`${file.relativePath}\u0000`);
+        yield* feed(`${scanned.path}/${file.relativePath}`);
+        hash.update("\u0000");
       }
     }
-    return newest?.sha ?? null;
+    return `${DIRTY_PREFIX}${hash.digest("hex").slice(0, 16)}`;
+  });
+
+  const revisionSources = (ctx: ProjectContext, paths?: ReadonlyArray<string>) =>
+    Effect.all({
+      history: git.readHistory(ctx.dir),
+      uncommitted: git.uncommittedPaths(ctx.dir, paths),
+    });
+
+  const revisionOf = (ctx: ProjectContext, sources: RevisionSources, resolved: Resolved) => {
+    const { path: artifactPath } = resolved.scanned;
+    const committed = ArtifactGit.artifactCommits(sources.history, {
+      artifactId: resolved.artifactId,
+      path: artifactPath,
+    })[0];
+    return committed === undefined ||
+      sources.uncommitted.some((changedPath) => isSameOrInside(changedPath, artifactPath))
+      ? workingDigest(ctx, resolved.scanned)
+      : Effect.succeed(committed.sha);
   };
 
   const buildSummary = Effect.fn("ArtifactService.buildSummary")(function* (
     ctx: ProjectContext,
     input: {
       readonly resolved: Resolved;
-      readonly revision: string | null;
-      readonly attachedThreadIds: ReadonlyArray<ThreadId>;
-      readonly threadId: ThreadId | undefined;
+      readonly revision: string;
       readonly title?: string;
     },
   ) {
@@ -389,32 +483,23 @@ const make = Effect.gen(function* () {
         : {}),
       updatedAt: DateTime.formatIso(DateTime.makeUnsafe(scanned.mtimeMs)),
       revision: input.revision,
-      attachedToThread:
-        input.threadId !== undefined && input.attachedThreadIds.includes(input.threadId),
-      attachedThreadIds: input.attachedThreadIds,
-      viewerPath: artifactViewerPath(ctx.projectId, scanned.path),
-      directPath: artifactDirectPath(ctx.projectId, scanned.path),
+      ...(entry?.createdByThreadId === undefined
+        ? {}
+        : { createdByThreadId: entry.createdByThreadId }),
+      viewerPath: artifactViewerPath(ctx.projectId, scanned.path, artifactId),
+      directPath: artifactDirectPath(ctx.projectId, scanned.path, artifactId),
     } satisfies ArtifactSummary;
   });
 
-  const summarize = Effect.fn("ArtifactService.summarize")(function* (
-    ctx: ProjectContext,
-    resolved: Resolved,
-    threadId?: ThreadId,
-  ) {
-    const attachedThreadIds =
-      resolved.artifactId === null
-        ? []
-        : (yield* links.listForProject(ctx.projectId))
-            .filter((attachment) => attachment.artifactId === resolved.artifactId)
-            .map((attachment) => attachment.threadId);
-    return yield* buildSummary(ctx, {
-      resolved,
-      revision: yield* git.latestRevision(ctx.dir, resolved.scanned.path),
-      attachedThreadIds,
-      threadId,
-    });
-  });
+  const currentRevision = (ctx: ProjectContext, resolved: Resolved) =>
+    revisionSources(ctx, [resolved.scanned.path]).pipe(
+      Effect.flatMap((sources) => revisionOf(ctx, sources, resolved)),
+    );
+
+  const summarize = (ctx: ProjectContext, resolved: Resolved) =>
+    currentRevision(ctx, resolved).pipe(
+      Effect.flatMap((revision) => buildSummary(ctx, { resolved, revision })),
+    );
 
   const statOrFail = Effect.fn("ArtifactService.statOrFail")(function* (
     ctx: ProjectContext,
@@ -461,6 +546,19 @@ const make = Effect.gen(function* () {
     return { ctx, meta, resolved: yield* resolveKey(ctx, meta, key) };
   });
 
+  const sourceAtRevision = Effect.fn("ArtifactService.sourceAtRevision")(function* (
+    ctx: ProjectContext,
+    located: { readonly artifactId: string | null; readonly path: string },
+    rawRevision: string,
+  ) {
+    const revision = yield* git.resolveRevision(ctx.dir, rawRevision);
+    const sourcePath =
+      located.artifactId === null
+        ? located.path
+        : yield* pathAtRevision(ctx, located.artifactId, revision);
+    return { revision, path: sourcePath };
+  });
+
   const mutate = <A, R>(
     projectId: ProjectId,
     body: (ctx: ProjectContext) => Effect.Effect<A, ArtifactError, R>,
@@ -472,11 +570,14 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const lstatType = (absolute: string) =>
+  const lstatInfo = (absolute: string) =>
     fs.lstat(absolute).pipe(
-      Effect.map((info) => Option.some(info.type)),
-      Effect.orElseSucceed(() => Option.none<FileSystem.File.Type>()),
+      Effect.asSome,
+      Effect.orElseSucceed(() => Option.none<FileSystem.File.Info>()),
     );
+
+  const lstatType = (absolute: string) =>
+    lstatInfo(absolute).pipe(Effect.map(Option.map((info) => info.type)));
 
   const writeBytes = Effect.fn("ArtifactService.writeBytes")(function* (
     ctx: ProjectContext,
@@ -558,10 +659,20 @@ const make = Effect.gen(function* () {
 
   const commitChange = (
     ctx: ProjectContext,
-    paths: ReadonlyArray<string>,
-    message: string,
-    actor: ArtifactActor,
-  ) => git.commit({ projectDir: ctx.dir, paths: [...paths, META_FILE], message, actor });
+    change: {
+      readonly paths: ReadonlyArray<string>;
+      readonly message: string;
+      readonly actor: ArtifactActor;
+      readonly artifactIds: ReadonlyArray<string>;
+    },
+  ) =>
+    git.commit({
+      projectDir: ctx.dir,
+      paths: [...change.paths, META_FILE],
+      message: change.message,
+      actor: change.actor,
+      artifactIds: change.artifactIds,
+    });
 
   /** Entries that still claim a path under `target`, which is free on disk, were lost out of band. */
   const dropStaleClaims = (artifacts: Record<string, MetaEntry>, target: string) => {
@@ -569,6 +680,17 @@ const make = Effect.gen(function* () {
       if (isSameOrInside(entry.path, target)) delete artifacts[id];
     }
   };
+
+  const newEntry = Effect.fn("ArtifactService.newEntry")(function* (
+    entryPath: string,
+    createdByThreadId: ThreadId | undefined,
+  ) {
+    return {
+      path: entryPath,
+      createdAt: yield* nowIso,
+      ...(createdByThreadId === undefined ? {} : { createdByThreadId }),
+    } satisfies MetaEntry;
+  });
 
   const checkWritableTarget = Effect.fn("ArtifactService.checkWritableTarget")(function* (
     ctx: ProjectContext,
@@ -597,6 +719,7 @@ const make = Effect.gen(function* () {
       readonly title?: string | undefined;
       readonly description?: string | undefined;
       readonly actor: ArtifactActor;
+      readonly createdByThreadId: ThreadId | undefined;
       readonly message: string;
     },
   ) {
@@ -611,90 +734,30 @@ const make = Effect.gen(function* () {
     const title = input.title?.trim();
     const description = input.description?.trim();
     artifacts[artifactId] = {
-      path: input.path,
+      ...(yield* newEntry(input.path, input.createdByThreadId)),
       ...(title === undefined || title.length === 0 ? {} : { title }),
       ...(description === undefined || description.length === 0 ? {} : { description }),
-      createdAt: yield* nowIso,
     };
     yield* writeMeta(ctx, artifacts);
-    yield* commitChange(ctx, [input.path], input.message, input.actor);
+    yield* commitChange(ctx, {
+      paths: [input.path],
+      message: input.message,
+      actor: input.actor,
+      artifactIds: [artifactId],
+    });
     return artifactId;
   });
 
-  const resolveTracked = Effect.fn("ArtifactService.resolveTracked")(function* (
-    ctx: ProjectContext,
-    key: string,
-    actor: ArtifactActor,
-  ) {
-    const meta = yield* readMeta(ctx);
-    const resolved = yield* resolveKey(ctx, meta, key);
-    if (resolved.artifactId !== null) return { ...resolved, artifactId: resolved.artifactId };
-    const artifactId = `art_${yield* randomUuidV4}`;
-    const entry: MetaEntry = { path: resolved.scanned.path, createdAt: yield* nowIso };
-    yield* writeMeta(ctx, { ...meta.artifacts, [artifactId]: entry });
-    yield* commitChange(ctx, [resolved.scanned.path], `Track ${resolved.scanned.path}`, actor);
-    return { ...resolved, artifactId, entry };
-  });
-
-  const attachLocked = (
-    ctx: ProjectContext,
-    threadId: ThreadId,
-    artifactId: string,
-    pinnedPath: string,
-    actor: ArtifactActor,
-  ) =>
-    links.attach({
-      threadId,
-      projectId: ctx.projectId,
-      artifactId,
-      pinnedPath,
-      attachedBy: actorLabel(actor),
-    });
-
-  const reresolve = (ctx: ProjectContext, artifactId: string, threadId?: ThreadId) =>
+  const reresolve = (ctx: ProjectContext, artifactId: string) =>
     readMeta(ctx).pipe(
       Effect.flatMap((meta) => resolveKey(ctx, meta, artifactId)),
-      Effect.flatMap((resolved) => summarize(ctx, resolved, threadId)),
+      Effect.flatMap((resolved) => summarize(ctx, resolved)),
     );
 
   const list = Effect.fn("ArtifactService.list")(function* (input: ArtifactListInput) {
-    if (input.scope === "thread" && input.threadId === undefined) {
-      return yield* invalidInput("The thread scope needs a threadId.");
-    }
     const ctx = yield* projectContext(input.projectId);
     const meta = yield* readMeta(ctx);
     const scanned = yield* scanProjectArtifacts(ctx.dir);
-    const attachments = yield* links.listForProject(ctx.projectId);
-    const commits = yield* git.latestCommitByPath(ctx.dir);
-    const onDisk = new Set(scanned.map((item) => item.path));
-    const threadsByArtifact = new Map<string, Array<ThreadId>>();
-    for (const attachment of attachments) {
-      const threads = threadsByArtifact.get(attachment.artifactId) ?? [];
-      threads.push(attachment.threadId);
-      threadsByArtifact.set(attachment.artifactId, threads);
-    }
-    const threadAttachments = attachments.filter(
-      (attachment) => attachment.threadId === input.threadId,
-    );
-    const attachedIds = new Set(threadAttachments.map((attachment) => attachment.artifactId));
-
-    const missingAttachments: Array<MissingThreadAttachment> =
-      input.scope === "thread"
-        ? threadAttachments
-            .filter((attachment) => {
-              const entry = meta.artifacts[attachment.artifactId];
-              return entry === undefined || !onDisk.has(entry.path);
-            })
-            .map((attachment) => ({
-              artifactId: attachment.artifactId,
-              threadId: attachment.threadId,
-              projectId: ctx.projectId,
-              lastKnownPath: attachment.pinnedPath,
-              attachedAt: attachment.attachedAt,
-              reason: "missing_on_disk",
-            }))
-        : [];
-
     const folder =
       input.folder === undefined || input.folder.trim() === "" || input.folder.trim() === "/"
         ? ""
@@ -711,8 +774,6 @@ const make = Effect.gen(function* () {
       })
       .filter(
         (item) =>
-          (input.scope === "project" ||
-            (item.artifactId !== null && attachedIds.has(item.artifactId))) &&
           (folder === "" || item.scanned.path.startsWith(`${folder}/`)) &&
           (input.kind === undefined || item.scanned.kind === input.kind),
       );
@@ -738,17 +799,17 @@ const make = Effect.gen(function* () {
         : titled.filter((item) => compareArtifactPaths(item.resolved.scanned.path, after) > 0);
     const limit = input.limit ?? ARTIFACT_LIST_DEFAULT_LIMIT;
     const page = remaining.slice(0, limit);
+    const sources = yield* revisionSources(ctx);
     const items = yield* Effect.forEach(page, (item) =>
-      buildSummary(ctx, {
-        resolved: item.resolved,
-        revision: revisionFrom(commits, item.resolved.scanned),
-        attachedThreadIds:
-          item.resolved.artifactId === null
-            ? []
-            : (threadsByArtifact.get(item.resolved.artifactId) ?? []),
-        threadId: input.threadId,
-        ...(item.title === undefined ? {} : { title: item.title }),
-      }),
+      revisionOf(ctx, sources, item.resolved).pipe(
+        Effect.flatMap((revision) =>
+          buildSummary(ctx, {
+            resolved: item.resolved,
+            revision,
+            ...(item.title === undefined ? {} : { title: item.title }),
+          }),
+        ),
+      ),
     );
     const last = page.at(-1);
     return {
@@ -758,7 +819,6 @@ const make = Effect.gen(function* () {
           ? encodeCursor(last.resolved.scanned.path)
           : null,
       totalCount: titled.length,
-      missingAttachments,
     } satisfies ArtifactListResult;
   });
 
@@ -769,31 +829,39 @@ const make = Effect.gen(function* () {
 
   const get = Effect.fn("ArtifactService.get")(function* (input: ArtifactGetInput) {
     const { ctx, resolved } = yield* resolveForRead(input.projectId, input.key);
-    const artifact = yield* summarize(ctx, resolved);
     const { scanned } = resolved;
-    const revision =
+    const at =
       input.revision === undefined
-        ? artifact.revision
-        : yield* git.resolveRevision(ctx.dir, input.revision);
+        ? undefined
+        : yield* sourceAtRevision(
+            ctx,
+            { artifactId: resolved.artifactId, path: scanned.path },
+            input.revision,
+          );
+    const artifact = yield* summarize(ctx, resolved);
+    const revision = at?.revision ?? artifact.revision;
     const includeContent = input.includeContent !== false;
     const maxBytes = input.maxBytes ?? DEFAULT_READ_MAX_BYTES;
-    const readAt = (relativePath: string) =>
-      input.revision === undefined || revision === null
-        ? readBytes(ctx, relativePath)
-        : git.readFileAtRevision(ctx.dir, relativePath, revision);
+    const readFile = (relativePath: string | undefined) => {
+      const inside = (root: string) =>
+        relativePath === undefined ? root : `${root}/${relativePath}`;
+      return at === undefined
+        ? readBytes(ctx, inside(scanned.path))
+        : git.readFileAtRevision(ctx.dir, inside(at.path), at.revision);
+    };
 
     if (scanned.kind === "site") {
       const files =
-        input.revision === undefined || revision === null
+        at === undefined
           ? (scanned.siteFiles ?? [])
-          : yield* git.listFilesAtRevision(ctx.dir, scanned.path, revision);
+          : yield* git.listFilesAtRevision(ctx.dir, at.path, at.revision);
       const siteFiles = files.map((file) => ({
         relativePath: file.relativePath,
         sizeBytes: file.sizeBytes,
         mimeType: inferMimeType(file.relativePath),
       }));
       if (!includeContent) return { artifact, siteFiles, revision } satisfies ArtifactReadResult;
-      const entry = yield* readAt(`${scanned.path}/${SITE_ENTRY}`);
+      const entry = yield* readFile(SITE_ENTRY);
       return {
         artifact,
         siteFiles,
@@ -804,7 +872,7 @@ const make = Effect.gen(function* () {
       } satisfies ArtifactReadResult;
     }
     if (!includeContent) return { artifact, revision } satisfies ArtifactReadResult;
-    const bytes = yield* readAt(scanned.path);
+    const bytes = yield* readFile(undefined);
     if (TEXT_KINDS.has(scanned.kind)) {
       return {
         artifact,
@@ -829,14 +897,17 @@ const make = Effect.gen(function* () {
     const ctx = yield* projectContext(input.projectId);
     const meta = yield* readMeta(ctx);
     const limit = input.limit ?? DEFAULT_HISTORY_LIMIT;
-    const relativePath = yield* resolveKey(ctx, meta, input.key).pipe(
-      Effect.map((resolved) => resolved.scanned.path),
+    const ref = yield* resolveKey(ctx, meta, input.key).pipe(
+      Effect.map((resolved) => ({ artifactId: resolved.artifactId, path: resolved.scanned.path })),
       Effect.catchIf(
         (error) => error.code === "not_found" && !isArtifactId(input.key),
-        () => parseKeyPath(input.key),
+        () =>
+          Effect.map(parseKeyPath(input.key), (keyPath) => ({ artifactId: null, path: keyPath })),
       ),
     );
-    return yield* git.logForArtifact(ctx.dir, relativePath, limit);
+    return ArtifactGit.artifactCommits(yield* git.readHistory(ctx.dir), ref)
+      .slice(0, limit)
+      .map(ArtifactGit.toHistoryEntry);
   });
 
   const create = (input: ArtifactCreateInput) =>
@@ -853,18 +924,11 @@ const make = Effect.gen(function* () {
           title: input.title,
           description: input.description,
           actor: input.actor,
+          createdByThreadId: input.actor.threadId,
           message: `Create ${relativePath}`,
         });
         yield* changed(ctx, "created", { artifactKey: artifactId, path: relativePath });
-        if (input.attachToThreadId !== undefined) {
-          yield* attachLocked(ctx, input.attachToThreadId, artifactId, relativePath, input.actor);
-          yield* changed(ctx, "attached", {
-            artifactKey: artifactId,
-            path: relativePath,
-            threadId: input.attachToThreadId,
-          });
-        }
-        return yield* reresolve(ctx, artifactId, input.attachToThreadId);
+        return yield* reresolve(ctx, artifactId);
       }),
     );
 
@@ -889,12 +953,12 @@ const make = Effect.gen(function* () {
         const resolved = yield* resolveKey(ctx, meta, input.key);
         const { scanned } = resolved;
         if (input.expectedRevision !== undefined) {
-          const current = yield* git.latestRevision(ctx.dir, scanned.path);
+          const current = yield* currentRevision(ctx, resolved);
           if (current !== input.expectedRevision) {
             const currentContent = yield* contentForConflict(ctx, scanned);
             return yield* new ArtifactError({
               code: "revision_conflict",
-              message: `${scanned.path} changed since revision ${input.expectedRevision ?? "(none)"}.`,
+              message: `${scanned.path} changed since revision ${input.expectedRevision}.`,
               currentRevision: current,
               ...(currentContent === undefined ? {} : { currentContent }),
             });
@@ -913,10 +977,8 @@ const make = Effect.gen(function* () {
           yield* writeSite(ctx, scanned.path, content.files);
         }
         const artifactId = resolved.artifactId ?? `art_${yield* randomUuidV4}`;
-        const base: MetaEntry = resolved.entry ?? {
-          path: scanned.path,
-          createdAt: yield* nowIso,
-        };
+        const base: MetaEntry =
+          resolved.entry ?? (yield* newEntry(scanned.path, input.actor.threadId));
         const next: { -readonly [K in keyof MetaEntry]: MetaEntry[K] } = { ...base };
         for (const field of ["title", "description"] as const) {
           const value = input[field];
@@ -926,7 +988,12 @@ const make = Effect.gen(function* () {
           else next[field] = trimmed;
         }
         yield* writeMeta(ctx, { ...meta.artifacts, [artifactId]: next });
-        yield* commitChange(ctx, [scanned.path], `Update ${scanned.path}`, input.actor);
+        yield* commitChange(ctx, {
+          paths: [scanned.path],
+          message: `Update ${scanned.path}`,
+          actor: input.actor,
+          artifactIds: [artifactId],
+        });
         yield* changed(ctx, "updated", { artifactKey: artifactId, path: scanned.path });
         return yield* reresolve(ctx, artifactId);
       }),
@@ -982,7 +1049,7 @@ const make = Effect.gen(function* () {
         const artifacts = { ...meta.artifacts };
         dropStaleClaims(artifacts, toPath);
         if (source.resolved !== undefined && source.resolved.artifactId === null) {
-          artifacts[`art_${yield* randomUuidV4}`] = { path: fromPath, createdAt: yield* nowIso };
+          artifacts[`art_${yield* randomUuidV4}`] = yield* newEntry(fromPath, input.actor.threadId);
         }
         const moved: Array<{ artifactId: string; fromPath: string; toPath: string }> = [];
         for (const [artifactId, entry] of Object.entries(artifacts)) {
@@ -992,10 +1059,12 @@ const make = Effect.gen(function* () {
           moved.push({ artifactId, fromPath: entry.path, toPath: nextPath });
         }
         yield* writeMeta(ctx, artifacts);
-        yield* commitChange(ctx, staged, `Move ${fromPath} to ${toPath}`, input.actor);
-        for (const item of moved) {
-          yield* links.updatePinnedPath(ctx.projectId, item.artifactId, item.toPath);
-        }
+        yield* commitChange(ctx, {
+          paths: staged,
+          message: `Move ${fromPath} to ${toPath}`,
+          actor: input.actor,
+          artifactIds: moved.map((item) => item.artifactId),
+        });
         yield* changed(ctx, "moved", {
           path: toPath,
           ...(source.resolved === undefined || moved[0] === undefined
@@ -1023,20 +1092,17 @@ const make = Effect.gen(function* () {
         const artifacts = { ...meta.artifacts };
         if (resolved.artifactId !== null) delete artifacts[resolved.artifactId];
         yield* writeMeta(ctx, artifacts);
-        yield* commitChange(ctx, [deletedPath], `Delete ${deletedPath}`, input.actor);
-        const detachedThreadIds =
-          resolved.artifactId === null
-            ? []
-            : yield* links.deleteForArtifact(ctx.projectId, resolved.artifactId);
+        yield* commitChange(ctx, {
+          paths: [deletedPath],
+          message: `Delete ${deletedPath}`,
+          actor: input.actor,
+          artifactIds: resolved.artifactId === null ? [] : [resolved.artifactId],
+        });
         yield* changed(ctx, "deleted", {
           path: deletedPath,
           ...(resolved.artifactId === null ? {} : { artifactKey: resolved.artifactId }),
         });
-        return {
-          deletedPath,
-          artifactId: resolved.artifactId,
-          detachedThreadIds,
-        } satisfies ArtifactDeleteResult;
+        return { deletedPath, artifactId: resolved.artifactId } satisfies ArtifactDeleteResult;
       }),
     );
 
@@ -1045,8 +1111,9 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const meta = yield* readMeta(ctx);
         const sha = yield* git.resolveRevision(ctx.dir, input.revision);
-        const target = yield* resolveKey(ctx, meta, input.key).pipe(
+        const located = yield* resolveKey(ctx, meta, input.key).pipe(
           Effect.map((resolved) => ({
+            artifactId: resolved.artifactId,
             path: resolved.scanned.path,
             isSite: resolved.scanned.kind === "site",
           })),
@@ -1057,92 +1124,36 @@ const make = Effect.gen(function* () {
                 const relativePath = yield* parseKeyPath(input.key);
                 const files = yield* git.listFilesAtRevision(ctx.dir, relativePath, sha);
                 return {
+                  artifactId: null,
                   path: relativePath,
                   isSite: files.some((file) => file.relativePath === SITE_ENTRY),
                 };
               }),
           ),
         );
-        yield* assertContainedNoSymlinkEscape(ctx.dir, absoluteOf(ctx, target.path), {
+        const source = yield* sourceAtRevision(ctx, located, sha);
+        yield* assertContainedNoSymlinkEscape(ctx.dir, absoluteOf(ctx, located.path), {
           forWrite: true,
         });
         yield* git.restoreFromRevision({
           projectDir: ctx.dir,
-          relativePath: target.path,
-          isSite: target.isSite,
+          sourcePath: source.path,
+          targetPath: located.path,
+          isSite: located.isSite,
           rev: sha,
           actor: input.actor,
+          artifactIds: located.artifactId === null ? [] : [located.artifactId],
         });
         const restored = yield* resolveKey(
           ctx,
           yield* readMeta(ctx),
-          `${PATH_KEY_PREFIX}${target.path}`,
+          located.artifactId ?? `${PATH_KEY_PREFIX}${located.path}`,
         );
         yield* changed(ctx, "restored", {
-          path: target.path,
-          artifactKey: restored.artifactId ?? `${PATH_KEY_PREFIX}${target.path}`,
+          path: located.path,
+          artifactKey: restored.artifactId ?? `${PATH_KEY_PREFIX}${located.path}`,
         });
         return yield* summarize(ctx, restored);
-      }),
-    );
-
-  const attach = (input: ArtifactAttachInput) =>
-    mutate(input.projectId, (ctx) =>
-      Effect.gen(function* () {
-        const resolved = yield* resolveTracked(ctx, input.key, input.actor);
-        const { artifactId } = resolved;
-        yield* attachLocked(ctx, input.threadId, artifactId, resolved.scanned.path, input.actor);
-        yield* changed(ctx, "attached", {
-          artifactKey: artifactId,
-          path: resolved.scanned.path,
-          threadId: input.threadId,
-        });
-        return yield* summarize(ctx, resolved, input.threadId);
-      }),
-    );
-
-  const detach = (input: ArtifactDetachInput) =>
-    mutate(input.projectId, (ctx) =>
-      Effect.gen(function* () {
-        const artifactId = isArtifactId(input.key)
-          ? input.key
-          : yield* readMeta(ctx).pipe(
-              Effect.flatMap((meta) => resolveKey(ctx, meta, input.key)),
-              Effect.map((resolved) => resolved.artifactId),
-            );
-        if (artifactId === null) return { detached: false };
-        const detached = yield* links.detach(input.threadId, artifactId);
-        if (detached) {
-          yield* changed(ctx, "detached", { artifactKey: artifactId, threadId: input.threadId });
-        }
-        return { detached };
-      }),
-    );
-
-  const relink = (input: ArtifactRelinkInput) =>
-    mutate(input.projectId, (ctx) =>
-      Effect.gen(function* () {
-        const existing = (yield* links.listForThread(input.threadId, ctx.projectId)).find(
-          (attachment) => attachment.artifactId === input.fromArtifactId,
-        );
-        if (existing === undefined) {
-          return yield* notFound(`The thread has no attachment ${input.fromArtifactId}.`);
-        }
-        const target = yield* resolveTracked(ctx, input.toKey, input.actor);
-        const { artifactId } = target;
-        yield* links.relink({
-          threadId: input.threadId,
-          projectId: ctx.projectId,
-          fromArtifactId: input.fromArtifactId,
-          toArtifactId: artifactId,
-          pinnedPath: target.scanned.path,
-        });
-        yield* changed(ctx, "relinked", {
-          artifactKey: artifactId,
-          path: target.scanned.path,
-          threadId: input.threadId,
-        });
-        return yield* summarize(ctx, target, input.threadId);
       }),
     );
 
@@ -1202,6 +1213,7 @@ const make = Effect.gen(function* () {
           title: input.title,
           description: input.description,
           actor: input.actor,
+          createdByThreadId: input.actor.threadId ?? input.threadId,
           message: `Promote attachment ${input.attachmentId} to ${targetPath}`,
         });
         yield* changed(ctx, "promoted", {
@@ -1209,15 +1221,7 @@ const make = Effect.gen(function* () {
           path: targetPath,
           threadId: input.threadId,
         });
-        if (input.attachToThread !== false) {
-          yield* attachLocked(ctx, input.threadId, artifactId, targetPath, input.actor);
-          yield* changed(ctx, "attached", {
-            artifactKey: artifactId,
-            path: targetPath,
-            threadId: input.threadId,
-          });
-        }
-        return yield* reresolve(ctx, artifactId, input.threadId);
+        return yield* reresolve(ctx, artifactId);
       }),
     );
 
@@ -1225,7 +1229,7 @@ const make = Effect.gen(function* () {
     input: ArtifactPresentInput,
   ) {
     const { ctx, resolved } = yield* resolveForRead(input.projectId, input.key);
-    const summary = yield* summarize(ctx, resolved, input.threadId);
+    const summary = yield* summarize(ctx, resolved);
     const event = {
       type: "present",
       projectId: ctx.projectId,
@@ -1247,9 +1251,9 @@ const make = Effect.gen(function* () {
     );
 
   const getRemote = Effect.fn("ArtifactService.getRemote")(function* (projectId: ProjectId) {
-    const remote = yield* links.getProjectRemote(projectId);
+    const remote = yield* store.getProjectRemote(projectId);
     return {
-      defaultGithubOrg: yield* links.getDefaultGithubOrg,
+      defaultGithubOrg: yield* store.getDefaultGithubOrg,
       remoteUrl: remote?.remoteUrl ?? null,
       remoteOwner: remote?.remoteOwner ?? null,
       remoteRepo: remote?.remoteRepo ?? null,
@@ -1265,13 +1269,18 @@ const make = Effect.gen(function* () {
   ) {
     if (yield* git.hasCommits(ctx.dir)) return;
     yield* writeMeta(ctx, { ...(yield* readMeta(ctx)).artifacts });
-    yield* commitChange(ctx, [], "Start the artifact library", SYSTEM_ACTOR);
+    yield* commitChange(ctx, {
+      paths: [],
+      message: "Start the artifact library",
+      actor: SYSTEM_ACTOR,
+      artifactIds: [],
+    });
   });
 
   const createRemote = (input: ArtifactCreateRemoteInput) =>
     mutate(input.projectId, (ctx) =>
       Effect.gen(function* () {
-        const org = input.org?.trim() || (yield* links.getDefaultGithubOrg);
+        const org = input.org?.trim() || (yield* store.getDefaultGithubOrg);
         if (org === null) {
           return yield* invalidInput("Name a GitHub org, or set a default org first.");
         }
@@ -1283,7 +1292,7 @@ const make = Effect.gen(function* () {
           repoName,
           description: input.description,
         });
-        yield* links.saveProjectRemote({
+        yield* store.saveProjectRemote({
           projectId: ctx.projectId,
           remoteUrl: created.remoteUrl,
           remoteOwner: org,
@@ -1304,7 +1313,7 @@ const make = Effect.gen(function* () {
         const branch = input.branch?.trim() || "main";
         yield* git.connectRemote({ projectDir: ctx.dir, remoteUrl: input.remoteUrl, branch });
         const { owner, repo } = ArtifactGit.parseRemoteOwnerRepo(input.remoteUrl);
-        yield* links.saveProjectRemote({
+        yield* store.saveProjectRemote({
           projectId: ctx.projectId,
           remoteUrl: input.remoteUrl,
           remoteOwner: owner,
@@ -1321,7 +1330,7 @@ const make = Effect.gen(function* () {
   const syncRemote = (input: ArtifactSyncRemoteInput) =>
     mutate(input.projectId, (ctx) =>
       Effect.gen(function* () {
-        const remote = yield* links.getProjectRemote(ctx.projectId);
+        const remote = yield* store.getProjectRemote(ctx.projectId);
         if (remote === null || remote.remoteUrl === null) {
           return yield* new ArtifactError({
             code: "remote_error",
@@ -1336,10 +1345,10 @@ const make = Effect.gen(function* () {
           })
           .pipe(
             Effect.tapError((error) =>
-              links.saveProjectRemote({ ...remote, lastSyncError: error.message }),
+              store.saveProjectRemote({ ...remote, lastSyncError: error.message }),
             ),
           );
-        yield* links.saveProjectRemote({
+        yield* store.saveProjectRemote({
           ...remote,
           lastSyncedAt: yield* nowIso,
           lastSyncError: null,
@@ -1353,7 +1362,7 @@ const make = Effect.gen(function* () {
     mutate(projectId, (ctx) =>
       Effect.gen(function* () {
         yield* git.disconnectRemote({ projectDir: ctx.dir });
-        yield* links.clearProjectRemote(ctx.projectId);
+        yield* store.clearProjectRemote(ctx.projectId);
         return yield* getRemote(ctx.projectId);
       }),
     );
@@ -1366,50 +1375,192 @@ const make = Effect.gen(function* () {
       return yield* invalidInput(`"${trimmed}" is not a GitHub owner name.`);
     }
     const value = trimmed.length === 0 ? null : trimmed;
-    yield* links.setDefaultGithubOrg(value);
+    yield* store.setDefaultGithubOrg(value);
     return { defaultGithubOrg: value };
   });
 
+  const locateOccupant = Effect.fn("ArtifactService.locateOccupant")(function* (
+    ctx: ProjectContext,
+    meta: ArtifactMeta,
+    linkPath: string,
+  ) {
+    yield* assertContainedNoSymlinkEscape(ctx.dir, absoluteOf(ctx, linkPath));
+    const site = yield* findSiteAncestor(ctx.dir, linkPath);
+    if (Option.isSome(site)) {
+      return {
+        artifactId: idForPath(meta.artifacts, site.value),
+        root: site.value,
+        isSite: true,
+        subpath: linkPath.slice(site.value.length + 1),
+      } satisfies Located;
+    }
+    const scanned = yield* statArtifact(ctx.dir, linkPath);
+    if (Option.isNone(scanned)) return yield* notFound(`No artifact at ${linkPath}.`);
+    return {
+      artifactId: idForPath(meta.artifacts, linkPath),
+      root: linkPath,
+      isSite: scanned.value.kind === "site",
+      subpath: undefined,
+    } satisfies Located;
+  });
+
+  const earlierRootOf = Effect.fn("ArtifactService.earlierRootOf")(function* (
+    ctx: ProjectContext,
+    artifactId: string,
+    linkPath: string,
+  ) {
+    const seen = new Set<string>();
+    const own = (yield* git.readHistory(ctx.dir)).filter((commit) =>
+      commit.artifactIds.includes(artifactId),
+    );
+    for (const commit of own) {
+      const earlier = (yield* metaAtRevision(ctx, commit.sha)).artifacts[artifactId]?.path;
+      if (earlier === undefined || seen.has(earlier)) continue;
+      seen.add(earlier);
+      if (isSameOrInside(linkPath, earlier)) return Option.some(earlier);
+    }
+    return Option.none<string>();
+  });
+
+  const locateIdentity = Effect.fn("ArtifactService.locateIdentity")(function* (
+    ctx: ProjectContext,
+    meta: ArtifactMeta,
+    artifactId: string,
+    linkPath: string,
+  ) {
+    if (!isArtifactId(artifactId))
+      return yield* invalidInput(`${artifactId} is not an artifact id.`);
+    const entry = meta.artifacts[artifactId];
+    if (entry === undefined) return yield* notFound(`No artifact ${artifactId}.`);
+    const scanned = yield* statOrFail(
+      ctx,
+      entry.path,
+      `Artifact ${artifactId} is missing on disk.`,
+    );
+    const linkRoot = isSameOrInside(linkPath, entry.path)
+      ? entry.path
+      : Option.getOrUndefined(yield* earlierRootOf(ctx, artifactId, linkPath));
+    if (linkRoot === undefined) {
+      return yield* notFound(`Artifact ${artifactId} was never at ${linkPath}.`);
+    }
+    const subpath = linkPath === linkRoot ? undefined : linkPath.slice(linkRoot.length + 1);
+    if (subpath !== undefined && scanned.kind !== "site") {
+      return yield* notFound(`Artifact ${artifactId} is a file, not a site.`);
+    }
+    return {
+      artifactId,
+      root: entry.path,
+      isSite: scanned.kind === "site",
+      subpath,
+    } satisfies Located;
+  });
+
+  const fileIdentityOf = (info: FileSystem.File.Info): FileIdentity | undefined =>
+    Option.match(info.ino, {
+      onNone: () => undefined,
+      onSome: (inode) => ({
+        device: String(info.dev),
+        inode: String(inode),
+        ...Option.match(info.birthtime, {
+          onNone: () => ({}),
+          onSome: (birth) => ({ birthtimeMs: birth.getTime() }),
+        }),
+      }),
+    });
+
   const resolveArtifactTarget = Effect.fn("ArtifactService.resolveArtifactTarget")(function* (
+    input: ArtifactTargetInput,
+  ) {
+    const ctx = yield* projectContext(input.projectId);
+    const linkPath = yield* requireArtifactPath(input.path);
+    const meta = yield* readMeta(ctx);
+    const located =
+      input.artifactId === undefined
+        ? yield* locateOccupant(ctx, meta, linkPath)
+        : yield* locateIdentity(ctx, meta, input.artifactId, linkPath);
+    const fileIn = (root: string) =>
+      located.subpath !== undefined
+        ? `${root}/${located.subpath}`
+        : located.isSite
+          ? `${root}/${SITE_ENTRY}`
+          : root;
+    const shared = {
+      projectId: ctx.projectId,
+      isSite: located.isSite,
+      isSiteRoot: located.isSite && located.subpath === undefined,
+    };
+
+    if (input.revision !== undefined) {
+      const at = yield* sourceAtRevision(
+        ctx,
+        { artifactId: located.artifactId, path: located.root },
+        input.revision,
+      );
+      const filePath = fileIn(at.path);
+      yield* git.checkFileAtRevision(ctx.dir, filePath, at.revision);
+      return {
+        ...shared,
+        artifactPath: at.path,
+        filePath,
+        mimeType: inferMimeType(filePath),
+        identity:
+          located.artifactId === null ? { untracked: true } : { artifactId: located.artifactId },
+        source: { type: "revision", revision: at.revision },
+      } satisfies ArtifactTarget;
+    }
+
+    const filePath = fileIn(located.root);
+    const absolutePath = absoluteOf(ctx, filePath);
+    yield* assertContainedNoSymlinkEscape(ctx.dir, absolutePath);
+    const info = yield* lstatInfo(absolutePath);
+    if (Option.isNone(info) || info.value.type !== "File") {
+      return yield* notFound(`No file at ${filePath}.`);
+    }
+    const rootInfo = located.isSite
+      ? Option.getOrUndefined(yield* lstatInfo(absoluteOf(ctx, located.root)))
+      : info.value;
+    const fileIdentity = rootInfo === undefined ? undefined : fileIdentityOf(rootInfo);
+    return {
+      ...shared,
+      artifactPath: located.root,
+      filePath,
+      mimeType: inferMimeType(filePath),
+      identity:
+        located.artifactId === null
+          ? { untracked: true, ...(fileIdentity === undefined ? {} : { fileIdentity }) }
+          : { artifactId: located.artifactId },
+      source: { type: "working", absolutePath, sizeBytes: Number(info.value.size) },
+    } satisfies ArtifactTarget;
+  });
+
+  const holdsIdentity = Effect.fn("ArtifactService.holdsIdentity")(function* (
     projectId: ProjectId,
-    rawPath: string,
+    artifactPath: string,
+    identity: ArtifactIdentity,
   ) {
     const ctx = yield* projectContext(projectId);
-    const relativePath = yield* requireArtifactPath(rawPath);
-    yield* assertContainedNoSymlinkEscape(ctx.dir, absoluteOf(ctx, relativePath));
-    const site = yield* findSiteAncestor(ctx.dir, relativePath);
-    const scanned = Option.isSome(site)
-      ? Option.none<ScannedArtifact>()
-      : yield* statArtifact(ctx.dir, relativePath);
-    const artifactPath = Option.isSome(site) ? site.value : relativePath;
-    const isSite = Option.isSome(site) || Option.getOrUndefined(scanned)?.kind === "site";
-    if (Option.isNone(site) && Option.isNone(scanned)) {
-      return yield* notFound(`No artifact at ${relativePath}.`);
-    }
-    const filePath = Option.isNone(site) && isSite ? `${relativePath}/${SITE_ENTRY}` : relativePath;
-    const absolutePath = absoluteOf(ctx, filePath);
-    const info = yield* fs
-      .lstat(absolutePath)
-      .pipe(Effect.mapError(() => notFound(`No file at ${filePath}.`)));
-    if (info.type !== "File") return yield* notFound(`No file at ${filePath}.`);
-    return {
-      projectId: ctx.projectId,
-      artifactPath,
-      isSite,
-      filePath,
-      absolutePath,
-      mimeType: inferMimeType(filePath),
-      sizeBytes: Number(info.size),
-    } satisfies ArtifactTarget;
+    const meta = yield* readMeta(ctx);
+    if ("artifactId" in identity) return meta.artifacts[identity.artifactId]?.path === artifactPath;
+    if (idForPath(meta.artifacts, artifactPath) !== null) return false;
+    if (identity.fileIdentity === undefined) return true;
+    const info = yield* lstatInfo(absoluteOf(ctx, artifactPath));
+    const current = Option.isNone(info) ? undefined : fileIdentityOf(info.value);
+    return (
+      current !== undefined &&
+      current.device === identity.fileIdentity.device &&
+      current.inode === identity.fileIdentity.inode &&
+      current.birthtimeMs === identity.fileIdentity.birthtimeMs
+    );
   });
 
   const readArtifactFileBytes = Effect.fn("ArtifactService.readArtifactFileBytes")(function* (
     projectId: ProjectId,
     relativePath: string,
   ) {
-    const target = yield* resolveArtifactTarget(projectId, relativePath);
+    const target = yield* resolveArtifactTarget({ projectId, path: relativePath });
+    if (target.source.type !== "working") return yield* notFound(`No file at ${relativePath}.`);
     return yield* fs
-      .readFile(target.absolutePath)
+      .readFile(target.source.absolutePath)
       .pipe(Effect.mapError(toStorageError(`Could not read ${target.filePath}`)));
   });
 
@@ -1461,9 +1612,6 @@ const make = Effect.gen(function* () {
     move: provided(move),
     delete: provided(deleteArtifact),
     restore: provided(restore),
-    attach: provided(attach),
-    detach: provided(detach),
-    relink: provided(relink),
     promoteAttachment: provided(promoteAttachment),
     presentArtifact: provided(presentArtifact),
     subscribe,
@@ -1474,6 +1622,7 @@ const make = Effect.gen(function* () {
     disconnectRemote: provided(disconnectRemote),
     setDefaultGithubOrg,
     resolveArtifactTarget: provided(resolveArtifactTarget),
+    holdsIdentity: provided(holdsIdentity),
     readArtifactFileBytes: provided(readArtifactFileBytes),
     listSiteFiles: provided(listSiteFiles),
     exportSiteZip: provided(exportSiteZip),

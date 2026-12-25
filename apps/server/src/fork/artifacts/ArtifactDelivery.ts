@@ -26,7 +26,7 @@ import {
   normalizeArtifactRelativePath,
   toStorageError,
 } from "./ArtifactPaths.ts";
-import { ArtifactService, type ArtifactTarget } from "./ArtifactService.ts";
+import { ArtifactIdentity, ArtifactService, type ArtifactTarget } from "./ArtifactService.ts";
 import { ArtifactSigner } from "./ArtifactSigner.ts";
 import { createZipBuffer, type ZipEntry } from "./ArtifactZip.ts";
 
@@ -40,6 +40,7 @@ const MAX_GRANT_TTL_MS = 60 * 60 * 1000;
 const GrantFields = {
   projectId: ProjectId,
   entryFileName: Schema.String,
+  identity: ArtifactIdentity,
   revision: Schema.optionalKey(Schema.String),
   download: Schema.optionalKey(Schema.Boolean),
   expiresAt: Schema.Finite,
@@ -74,7 +75,6 @@ export interface ArtifactDeliveryFile {
 }
 
 export interface ArtifactGrantOptions {
-  readonly revision?: string | undefined;
   readonly download?: boolean | undefined;
   readonly ttlMs?: number | undefined;
 }
@@ -82,6 +82,7 @@ export interface ArtifactGrantOptions {
 export interface ArtifactIssueGrantInput extends ArtifactGrantOptions {
   readonly projectId: ProjectId;
   readonly key: string;
+  readonly revision?: string | undefined;
 }
 
 const XML_DOCUMENT_MIME_TYPE_PATTERN = /(?:\/xml(?:$|-)|\+xml$)/i;
@@ -151,11 +152,10 @@ export class ArtifactDelivery extends Context.Service<
     ) => Effect.Effect<ArtifactDeliveryFile | null, ArtifactError>;
     readonly readTarget: (
       target: ArtifactTarget,
-      options?: { readonly revision?: string | undefined; readonly download?: boolean },
+      options?: { readonly download?: boolean },
     ) => Effect.Effect<ArtifactDeliveryFile, ArtifactError>;
     readonly readSiteZip: (
       target: ArtifactTarget,
-      revision?: string,
     ) => Effect.Effect<{ readonly fileName: string; readonly bytes: Uint8Array }, ArtifactError>;
   }
 >()("t3/fork/artifacts/ArtifactDelivery") {}
@@ -239,17 +239,11 @@ const make = Effect.gen(function* () {
     target: ArtifactTarget,
     options: ArtifactGrantOptions = {},
   ) {
-    const dir = yield* projectDir(target.projectId);
-    const revision =
-      options.revision === undefined
-        ? undefined
-        : yield* git.resolveRevision(dir, options.revision);
-    // A grant to a file the revision never had would only ever answer 404.
-    if (revision !== undefined) yield* git.checkFileAtRevision(dir, target.filePath, revision);
     const expiresAtMs = (yield* Clock.currentTimeMillis) + clampTtl(options.ttlMs);
     const shared = {
       projectId: target.projectId,
-      ...(revision === undefined ? {} : { revision }),
+      identity: target.identity,
+      ...(target.source.type === "revision" ? { revision: target.source.revision } : {}),
       ...(options.download === true ? { download: true } : {}),
       expiresAt: expiresAtMs,
     };
@@ -282,7 +276,12 @@ const make = Effect.gen(function* () {
       key: input.key,
       includeContent: false,
     });
-    const target = yield* service.resolveArtifactTarget(input.projectId, artifact.path);
+    const target = yield* service.resolveArtifactTarget({
+      projectId: input.projectId,
+      path: artifact.path,
+      artifactId: artifact.artifactId ?? undefined,
+      revision: input.revision,
+    });
     return yield* issueTargetGrant(target, input);
   });
 
@@ -320,6 +319,14 @@ const make = Effect.gen(function* () {
     const dir = yield* projectDir(grant.projectId).pipe(Effect.option);
     if (Option.isNone(dir)) return null;
     const download = grant.download === true;
+    const artifactPath =
+      grant.grantKind === "artifact-file" ? grant.relativePath : grant.siteRootRelativePath;
+    if (
+      grant.revision === undefined &&
+      !(yield* service.holdsIdentity(grant.projectId, artifactPath, grant.identity))
+    ) {
+      return null;
+    }
 
     if (grant.grantKind === "artifact-file") {
       if (subpath !== grant.entryFileName) return null;
@@ -340,27 +347,26 @@ const make = Effect.gen(function* () {
 
   const readTarget = Effect.fn("ArtifactDelivery.readTarget")(function* (
     target: ArtifactTarget,
-    options: { readonly revision?: string | undefined; readonly download?: boolean } = {},
+    options: { readonly download?: boolean } = {},
   ) {
     const bytes =
-      options.revision === undefined
+      target.source.type === "working"
         ? yield* fs
-            .readFile(target.absolutePath)
+            .readFile(target.source.absolutePath)
             .pipe(Effect.mapError(toStorageError(`Could not read ${target.filePath}`)))
         : yield* git.readFileAtRevision(
             yield* projectDir(target.projectId),
             target.filePath,
-            options.revision,
+            target.source.revision,
           );
     return deliveryFile(target.filePath, bytes, options.download === true);
   });
 
-  const readSiteZip = Effect.fn("ArtifactDelivery.readSiteZip")(function* (
-    target: ArtifactTarget,
-    revision?: string,
-  ) {
-    if (revision === undefined)
+  const readSiteZip = Effect.fn("ArtifactDelivery.readSiteZip")(function* (target: ArtifactTarget) {
+    if (target.source.type === "working") {
       return yield* service.exportSiteZip(target.projectId, target.artifactPath);
+    }
+    const { revision } = target.source;
     const dir = yield* projectDir(target.projectId);
     const root = baseNameOf(target.artifactPath);
     const files = yield* git.listFilesAtRevision(dir, target.artifactPath, revision);

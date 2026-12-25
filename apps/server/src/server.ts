@@ -9,9 +9,9 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
+import * as ArtifactConfigStore from "./fork/artifacts/ArtifactConfigStore.ts";
 import * as ArtifactDelivery from "./fork/artifacts/ArtifactDelivery.ts";
 import * as ArtifactGit from "./fork/artifacts/ArtifactGit.ts";
-import * as ArtifactLinkStore from "./fork/artifacts/ArtifactLinkStore.ts";
 import * as ArtifactRoutes from "./fork/artifacts/ArtifactRoutes.ts";
 import * as ArtifactService from "./fork/artifacts/ArtifactService.ts";
 import * as ArtifactSigner from "./fork/artifacts/ArtifactSigner.ts";
@@ -938,7 +938,7 @@ const layerArtifacts = ArtifactDelivery.layer.pipe(
   Layer.provideMerge(
     Layer.mergeAll(
       ArtifactSigner.layer,
-      ArtifactLinkStore.layer.pipe(Layer.provide(SqlitePersistence.layerConfig)),
+      ArtifactConfigStore.layer.pipe(Layer.provide(SqlitePersistence.layerConfig)),
       ArtifactGit.layer().pipe(
         Layer.provide(ArtifactGit.commandRunnerLayer.pipe(Layer.provide(ProcessRunner.layer))),
       ),

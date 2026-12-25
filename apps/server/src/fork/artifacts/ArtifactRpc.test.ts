@@ -13,15 +13,12 @@ import {
 import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as RpcTest from "effect/rpc/RpcTest";
 
 import { RPC_REQUIRED_SCOPES } from "../../auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "../../auth/RpcAuthorization.ts";
-import * as ServerConfig from "../../config.ts";
 import { RPC_METHOD_NAMES } from "../../observability/RpcInstrumentation.ts";
 import * as ArtifactRpc from "./ArtifactRpc.ts";
 import { LEE, PATRICK, makeArtifactStackLayer } from "./Artifacts.testkit.ts";
@@ -75,17 +72,14 @@ describe("artifact RPC wiring", () => {
   it.effect("runs the artifact lifecycle over RPC and streams changed and present events", () =>
     Effect.gen(function* () {
       const client = yield* clientWith([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]);
-      const config = yield* ServerConfig.ServerConfig;
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
 
       const events = yield* client[M.subscribe]({ projectId: FAMILY }).pipe(
-        Stream.take(9),
+        Stream.take(6),
         Stream.runCollect,
         Effect.forkChild({ startImmediately: true }),
       );
       // A full round trip through the server, so the subscription above is listening first.
-      expect((yield* client[M.list]({ projectId: FAMILY, scope: "project" })).items).toEqual([]);
+      expect((yield* client[M.list]({ projectId: FAMILY })).items).toEqual([]);
 
       const note = yield* client[M.create]({
         projectId: FAMILY,
@@ -121,20 +115,12 @@ describe("artifact RPC wiring", () => {
           toPath: "trips/florida/packing.md",
         },
       ]);
+      expect(yield* client[M.history]({ projectId: FAMILY, key: note.key })).toHaveLength(3);
 
-      const attached = yield* client[M.attach]({
-        projectId: FAMILY,
-        threadId: THREAD,
-        key: note.key,
-        actor: LEE,
-      });
-      expect(attached.attachedThreadIds).toEqual([THREAD]);
-      const threadList = yield* client[M.list]({
-        projectId: FAMILY,
-        scope: "thread",
-        threadId: THREAD,
-      });
-      expect(threadList.items.map((item) => item.path)).toEqual(["trips/florida/packing.md"]);
+      const listed = yield* client[M.list]({ projectId: FAMILY });
+      expect(listed.items.map((item) => [item.key, item.path])).toEqual([
+        [note.key, "trips/florida/packing.md"],
+      ]);
 
       const grant = yield* client[M.deliveryGrant]({ projectId: FAMILY, key: note.key });
       expect(grant.entryFileName).toBe("packing.md");
@@ -154,24 +140,6 @@ describe("artifact RPC wiring", () => {
         content: "# Packing v2\n",
         actor: PATRICK,
       });
-      yield* fs.remove(
-        path.join(config.artifactsDir, "projects", FAMILY, "trips", "florida", "packing.md"),
-      );
-      const relinked = yield* client[M.relink]({
-        projectId: FAMILY,
-        threadId: THREAD,
-        fromArtifactId: note.artifactId,
-        toKey: replacement.key,
-        actor: LEE,
-      });
-      expect(relinked).toMatchObject({
-        path: "trips/florida/packing-v2.md",
-        attachedThreadIds: [THREAD],
-      });
-
-      expect(
-        yield* client[M.detach]({ projectId: FAMILY, threadId: THREAD, key: replacement.key }),
-      ).toEqual({ detached: true });
       const deleted = yield* client[M.delete]({
         projectId: FAMILY,
         key: replacement.key,
@@ -193,11 +161,8 @@ describe("artifact RPC wiring", () => {
         "changed:created",
         "changed:updated",
         "changed:moved",
-        "changed:attached",
         "present",
         "changed:created",
-        "changed:relinked",
-        "changed:detached",
         "changed:deleted",
       ]);
     }).pipe(Effect.provide(makeArtifactStackLayer())),
@@ -206,7 +171,7 @@ describe("artifact RPC wiring", () => {
   it.effect("refuses mutations and settings writes to sessions without their scope", () =>
     Effect.gen(function* () {
       const reader = yield* clientWith([AuthOrchestrationReadScope]);
-      expect((yield* reader[M.list]({ projectId: FAMILY, scope: "project" })).items).toEqual([]);
+      expect((yield* reader[M.list]({ projectId: FAMILY })).items).toEqual([]);
       expect(
         yield* reader[M.create]({
           projectId: FAMILY,
@@ -238,9 +203,7 @@ describe("artifact RPC wiring", () => {
   it.effect("answers with an error when the server has no artifact library", () =>
     Effect.gen(function* () {
       const client = yield* clientWith([AuthOrchestrationReadScope]);
-      expect(
-        yield* client[M.list]({ projectId: FAMILY, scope: "project" }).pipe(Effect.flip),
-      ).toMatchObject({
+      expect(yield* client[M.list]({ projectId: FAMILY }).pipe(Effect.flip)).toMatchObject({
         _tag: "ArtifactError",
         message: "Artifacts are not available on this server.",
       });

@@ -30,7 +30,9 @@ import { createZipBuffer, extractZipEntries } from "./ArtifactZip.ts";
 
 const FAMILY = ProjectId.make("family");
 const DOCUMENT_CSP = "sandbox allow-scripts allow-forms allow-popups allow-downloads";
+const WORKSHOP = ProjectId.make("workshop");
 const THREAD = ThreadId.make("thread-one");
+const OTHER_THREAD = ThreadId.make("thread-two");
 const decodeSummary = Schema.decodeUnknownEffect(ArtifactSummary);
 
 const harness = Effect.gen(function* () {
@@ -62,7 +64,13 @@ const harness = Effect.gen(function* () {
     return location;
   });
   const grantBase = (location: string) => location.slice(0, location.lastIndexOf("/"));
-  return { client, library, reader, operator, request, direct, upload, grantFor, grantBase };
+  const read = (url: string, token: string | null = null) =>
+    request("GET", url, token).pipe(
+      Effect.flatMap((response) =>
+        Effect.map(response.text, (text) => [response.status, text] as const),
+      ),
+    );
+  return { client, library, reader, operator, request, direct, upload, grantFor, grantBase, read };
 });
 
 const run = <A, E, R>(body: Effect.Effect<A, E, R>) =>
@@ -404,7 +412,7 @@ describe("artifact HTTP routes", () => {
           response.json.pipe(Effect.flatMap(decodeSummary));
 
         const created = yield* h.upload(
-          `projectId=family&path=uploads/photo.png&title=Photo&threadId=${THREAD}&attachToThread=1`,
+          `projectId=family&path=uploads/photo.png&title=Photo&threadId=${THREAD}`,
           PNG_BYTES,
         );
         expect(created.status).toBe(201);
@@ -414,7 +422,7 @@ describe("artifact HTTP routes", () => {
           path: "uploads/photo.png",
           kind: "image",
           title: "Photo",
-          attachedThreadIds: [THREAD],
+          createdByThreadId: THREAD,
         });
         expect(new Uint8Array(yield* (yield* h.direct("uploads/photo.png")).arrayBuffer)).toEqual(
           PNG_BYTES,
@@ -430,20 +438,8 @@ describe("artifact HTTP routes", () => {
         );
         expect(overwritten.status).toBe(200);
         expect((yield* json(overwritten)).artifactId).toBe(photo.artifactId);
-        const reattach = h
-          .upload(
-            `projectId=family&path=uploads/photo.png&overwrite=1&threadId=${THREAD}&attachToThread=1`,
-            replacement,
-          )
-          .pipe(
-            Effect.flatMap((response) =>
-              json(response).pipe(
-                Effect.map((summary) => [response.status, summary.attachedThreadIds]),
-              ),
-            ),
-          );
-        expect(yield* reattach).toEqual([200, [THREAD]]);
-        expect(yield* reattach).toEqual([200, [THREAD]]);
+        const plain = yield* h.upload("projectId=family&path=uploads/plain.png", PNG_BYTES);
+        expect((yield* json(plain)).createdByThreadId).toBeUndefined();
         const oversized = yield* h.upload(
           "projectId=family&path=uploads/huge.bin",
           new Uint8Array(PROVIDER_SEND_TURN_MAX_FILE_BYTES + 1),
@@ -479,8 +475,7 @@ describe("artifact HTTP routes", () => {
 
         expect((yield* h.upload("path=uploads/none.png", PNG_BYTES)).status).toBe(400);
         expect(
-          (yield* h.upload("projectId=family&path=uploads/a.png&attachToThread=1", PNG_BYTES))
-            .status,
+          (yield* h.upload("projectId=family&path=uploads/a.png&threadId=", PNG_BYTES)).status,
         ).toBe(400);
       }),
     ),
@@ -540,12 +535,7 @@ describe("artifact HTTP routes", () => {
 
         for (const name of ["link.md", "link.html"]) {
           yield* fs.remove(path.join(dir, "notes", name));
-          yield* service.create({
-            projectId: FAMILY,
-            path: `notes/${name}`,
-            content: "regular now",
-            actor: PATRICK,
-          });
+          yield* fs.writeFileString(path.join(dir, "notes", name), "regular now");
           const response = yield* h.direct(`notes/${name}`, `?rev=${rev}`);
           expect({ name, status: response.status }).toEqual({ name, status: 400 });
           expect(yield* response.text).not.toContain("sibling-secret");
@@ -648,6 +638,387 @@ describe("artifact HTTP routes", () => {
         const base = h.grantBase(yield* h.grantFor("trips/florida/trip-companion"));
         const granted = yield* h.request("GET", `${base}/app.js`);
         expect(granted.headers["content-security-policy"]).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect("an old file grant and id link never serve whatever later takes the old path", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const service = yield* ArtifactService;
+        const delivery = yield* ArtifactDelivery;
+        const create = (path: string, content: string) =>
+          service.create({ projectId: FAMILY, path, content, actor: PATRICK });
+        const original = yield* create("notes/source.md", "# Original\n");
+        assert(original.artifactId !== null);
+        expect(original.directPath).toBe(
+          `/api/artifacts/direct/family/notes/source.md?id=${original.artifactId}`,
+        );
+        const grant = (yield* delivery.issueGrant({ projectId: FAMILY, key: original.key }))
+          .relativeUrl;
+        expect(yield* h.read(grant)).toEqual([200, "# Original\n"]);
+
+        yield* service.update({
+          projectId: FAMILY,
+          key: original.key,
+          content: "# Edited\n",
+          actor: PATRICK,
+        });
+        expect(yield* h.read(grant)).toEqual([200, "# Edited\n"]);
+        yield* service.move({
+          projectId: FAMILY,
+          key: original.key,
+          toPath: "archive/renamed.md",
+          actor: PATRICK,
+        });
+        yield* create("notes/source.md", "# Replacement\n");
+        expect(yield* h.read(grant)).toEqual([404, "Not Found"]);
+        expect(yield* h.read(original.directPath, h.reader.token)).toEqual([200, "# Edited\n"]);
+        expect(
+          yield* h.read("/api/artifacts/direct/family/notes/source.md", h.reader.token),
+        ).toEqual([200, "# Replacement\n"]);
+
+        yield* service.delete({ projectId: FAMILY, key: "path:notes/source.md", actor: PATRICK });
+        yield* create("notes/source.md", "# Third occupant\n");
+        expect(yield* h.read(grant)).toEqual([404, "Not Found"]);
+
+        yield* service.delete({ projectId: FAMILY, key: original.key, actor: PATRICK });
+        yield* create("archive/renamed.md", "# Fourth occupant\n");
+        for (const link of [
+          original.directPath,
+          `/api/artifacts/direct/family/archive/renamed.md?id=${original.artifactId}`,
+        ]) {
+          expect({ link, status: (yield* h.read(link, h.reader.token))[0] }).toEqual({
+            link,
+            status: 404,
+          });
+        }
+        expect(yield* h.read(grant)).toEqual([404, "Not Found"]);
+      }),
+    ),
+  );
+
+  it.effect(
+    "an old site grant never serves a replacement site, and an id link follows the move",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const h = yield* harness;
+          const service = yield* ArtifactService;
+          const site = (path: string, files: Readonly<Record<string, string>>) =>
+            service.create({
+              projectId: FAMILY,
+              path,
+              siteFiles: Object.entries(files).map(([relativePath, content]) => ({
+                relativePath,
+                content,
+              })),
+              actor: PATRICK,
+            });
+          const original = yield* site("sites/original", {
+            "index.html": "<title>Original Site</title>",
+            "app.js": "original()",
+          });
+          assert(original.artifactId !== null);
+          const base = h.grantBase(yield* h.grantFor("sites/original"));
+          expect(yield* h.read(`${base}/index.html`)).toEqual([
+            200,
+            "<title>Original Site</title>",
+          ]);
+          yield* service.update({
+            projectId: FAMILY,
+            key: original.key,
+            siteFiles: [
+              { relativePath: "index.html", content: "<title>Original Site v2</title>" },
+              { relativePath: "app.js", content: "original()" },
+            ],
+            actor: PATRICK,
+          });
+          expect(yield* h.read(`${base}/index.html`)).toEqual([
+            200,
+            "<title>Original Site v2</title>",
+          ]);
+
+          yield* service.move({
+            projectId: FAMILY,
+            key: original.key,
+            toPath: "sites/archive",
+            actor: PATRICK,
+          });
+          yield* site("sites/original", {
+            "index.html": "<title>Replacement Site</title>",
+            "private.json": '{"secret":"NEW-PRIVATE-CONTENT"}',
+          });
+          for (const name of ["index.html", "private.json", "app.js", ""]) {
+            const [status, text] = yield* h.read(`${base}/${name}`);
+            expect({ name, status, leaked: text.includes("NEW-PRIVATE") }).toEqual({
+              name,
+              status: 404,
+              leaked: false,
+            });
+          }
+
+          const followed = yield* h.direct("sites/original", `?id=${original.artifactId}`);
+          expect(followed.status).toBe(302);
+          const movedBase = h.grantBase(followed.headers.location!);
+          expect(yield* h.read(`${movedBase}/index.html`)).toEqual([
+            200,
+            "<title>Original Site v2</title>",
+          ]);
+          expect(yield* h.read(`${movedBase}/private.json`)).toEqual([404, "Not Found"]);
+          expect(
+            yield* h.read(
+              `/api/artifacts/direct/family/sites/original/app.js?id=${original.artifactId}`,
+              h.reader.token,
+            ),
+          ).toEqual([200, "original()"]);
+          expect(
+            (yield* h.direct("sites/original/private.json", `?id=${original.artifactId}`)).status,
+          ).toBe(404);
+          expect((yield* h.direct("sites/original/private.json")).status).toBe(200);
+        }),
+      ),
+  );
+
+  it.effect("an old grant to an untracked file or site never serves a replacement", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const service = yield* ArtifactService;
+        const delivery = yield* ArtifactDelivery;
+        const onDisk = (relativePath: string) =>
+          path.join(h.library.projectDir, ...relativePath.split("/"));
+        const write = (relativePath: string, text: string) =>
+          Effect.gen(function* () {
+            yield* fs.makeDirectory(path.dirname(onDisk(relativePath)), { recursive: true });
+            yield* fs.writeFileString(onDisk(relativePath), text);
+          });
+
+        yield* write("inbox/drop.html", "<p>first</p>");
+        const page = yield* h.grantFor("inbox/drop.html");
+        expect(yield* h.read(page)).toEqual([200, "<p>first</p>"]);
+        yield* write("inbox/drop.html", "<p>edited in place</p>");
+        expect(yield* h.read(page)).toEqual([200, "<p>edited in place</p>"]);
+        yield* fs.remove(onDisk("inbox/drop.html"));
+        yield* write("inbox/drop.html", "<p>replacement</p>");
+        expect(yield* h.read(page)).toEqual([404, "Not Found"]);
+
+        const second = yield* h.grantFor("inbox/drop.html");
+        expect(yield* h.read(second)).toEqual([200, "<p>replacement</p>"]);
+        yield* fs.rename(onDisk("inbox/drop.html"), onDisk("inbox/kept.html"));
+        yield* write("inbox/drop.html", "<p>another</p>");
+        expect(yield* h.read(second)).toEqual([404, "Not Found"]);
+
+        const third = yield* h.grantFor("inbox/drop.html");
+        yield* service.update({
+          projectId: FAMILY,
+          key: "path:inbox/drop.html",
+          title: "Now tracked",
+          actor: PATRICK,
+        });
+        expect(yield* h.read(third)).toEqual([404, "Not Found"]);
+
+        yield* write("inbox/note.md", "# Note\n");
+        const note = (yield* delivery.issueGrant({ projectId: FAMILY, key: "path:inbox/note.md" }))
+          .relativeUrl;
+        expect(yield* h.read(note)).toEqual([200, "# Note\n"]);
+        yield* fs.remove(onDisk("inbox/note.md"));
+        yield* write("inbox/note.md", "# Different note\n");
+        expect(yield* h.read(note)).toEqual([404, "Not Found"]);
+
+        yield* write("inbox/site/index.html", "<p>site one</p>");
+        const siteBase = h.grantBase(yield* h.grantFor("inbox/site"));
+        yield* write("inbox/site/extra.js", "added()");
+        expect(yield* h.read(`${siteBase}/extra.js`)).toEqual([200, "added()"]);
+        yield* fs.remove(onDisk("inbox/site"), { recursive: true });
+        yield* write("inbox/site/index.html", "<p>site two</p>");
+        yield* write("inbox/site/secret.json", "{}");
+        expect(yield* h.read(`${siteBase}/index.html`)).toEqual([404, "Not Found"]);
+        expect(yield* h.read(`${siteBase}/secret.json`)).toEqual([404, "Not Found"]);
+      }),
+    ),
+  );
+
+  it.effect(
+    "an id link with rev, and a grant at a revision, read the artifact before its move",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const h = yield* harness;
+          const service = yield* ArtifactService;
+          const delivery = yield* ArtifactDelivery;
+          const plan = yield* service.create({
+            projectId: FAMILY,
+            path: "notes/source.md",
+            content: "# Original\n",
+            actor: PATRICK,
+          });
+          yield* service.update({
+            projectId: FAMILY,
+            key: plan.key,
+            content: "# Edited\n",
+            actor: PATRICK,
+          });
+          yield* service.move({
+            projectId: FAMILY,
+            key: plan.key,
+            toPath: "archive/renamed.md",
+            actor: PATRICK,
+          });
+          expect(yield* h.read(`${plan.directPath}&rev=${plan.revision}`, h.reader.token)).toEqual([
+            200,
+            "# Original\n",
+          ]);
+          expect(
+            yield* h.read(
+              `/api/artifacts/direct/family/archive/renamed.md?rev=${plan.revision}`,
+              h.reader.token,
+            ),
+          ).toEqual([200, "# Original\n"]);
+          expect((yield* h.direct("notes/source.md", `?rev=${plan.revision}`)).status).toBe(404);
+          const before = h.library.tripSite.revision;
+          expect(
+            (yield* h.direct("archive/renamed.md", `?id=${plan.artifactId}&rev=${before}`)).status,
+          ).toBe(404);
+          for (const bad of ["dirty:0123456789abcdef", "HEAD"]) {
+            expect((yield* h.direct("archive/renamed.md", `?rev=${bad}`)).status).toBe(400);
+          }
+
+          const site = yield* service.create({
+            projectId: FAMILY,
+            path: "sites/original",
+            siteFiles: [
+              { relativePath: "index.html", content: "<title>One</title>" },
+              { relativePath: "app.js", content: "one()" },
+            ],
+            actor: PATRICK,
+          });
+          yield* service.update({
+            projectId: FAMILY,
+            key: site.key,
+            siteFiles: [{ relativePath: "index.html", content: "<title>Two</title>" }],
+            actor: PATRICK,
+          });
+          yield* service.move({
+            projectId: FAMILY,
+            key: site.key,
+            toPath: "sites/archive",
+            actor: PATRICK,
+          });
+          const old = yield* h.request(
+            "GET",
+            `${site.directPath}&rev=${site.revision}`,
+            h.reader.token,
+          );
+          expect(old.status).toBe(302);
+          const oldBase = h.grantBase(old.headers.location!);
+          expect(yield* h.read(`${oldBase}/index.html`)).toEqual([200, "<title>One</title>"]);
+          expect(yield* h.read(`${oldBase}/app.js`)).toEqual([200, "one()"]);
+
+          const granted = yield* delivery.issueGrant({
+            projectId: FAMILY,
+            key: site.key,
+            revision: site.revision,
+          });
+          expect(yield* h.read(granted.relativeUrl)).toEqual([200, "<title>One</title>"]);
+          expect(yield* h.read(`${h.grantBase(granted.relativeUrl)}/app.js`)).toEqual([
+            200,
+            "one()",
+          ]);
+          const zip = yield* h.request(
+            "GET",
+            `${site.directPath}&rev=${site.revision}&format=zip`,
+            h.reader.token,
+          );
+          expect(zip.headers["content-disposition"]).toBe('attachment; filename="original.zip"');
+          expect(
+            (yield* extractZipEntries(new Uint8Array(yield* zip.arrayBuffer))).map(
+              (entry) => entry.relativePath,
+            ),
+          ).toEqual(["original/app.js", "original/index.html"]);
+        }),
+      ),
+  );
+
+  it.effect("threads share a project's links, and another project's links reach none of them", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const service = yield* ArtifactService;
+        const delivery = yield* ArtifactDelivery;
+        const family = yield* service.create({
+          projectId: FAMILY,
+          path: "plans/shared.html",
+          content: "<p>family plan</p>",
+          actor: { ...PATRICK, threadId: THREAD },
+        });
+        assert(family.artifactId !== null);
+        const workshop = yield* service.create({
+          projectId: WORKSHOP,
+          path: "plans/shared.html",
+          content: "<p>workshop plan</p>",
+          actor: PATRICK,
+        });
+
+        const overwritten = yield* h.upload(
+          `projectId=family&path=plans/shared.html&overwrite=1&threadId=${OTHER_THREAD}`,
+          new TextEncoder().encode("<p>family plan, by another thread</p>"),
+        );
+        expect(overwritten.status).toBe(200);
+        expect(yield* overwritten.json).toMatchObject({
+          artifactId: family.artifactId,
+          createdByThreadId: THREAD,
+        });
+        expect(yield* h.read(yield* h.grantFor("plans/shared.html"))).toEqual([
+          200,
+          "<p>family plan, by another thread</p>",
+        ]);
+
+        const workshopDirect = (rest: string) =>
+          h.request("GET", `/api/artifacts/direct/workshop/${rest}`, h.reader.token);
+        for (const rest of [
+          `plans/shared.html?id=${family.artifactId}`,
+          `trips/florida/trip-companion?id=${h.library.tripSite.artifactId}`,
+          "trips/florida/trip-companion",
+          "media/readme.md",
+          `plans/shared.html?id=${family.artifactId}&rev=${family.revision}`,
+        ]) {
+          expect({ rest, status: (yield* workshopDirect(rest)).status }).toEqual({
+            rest,
+            status: 404,
+          });
+        }
+        const workshopPage = yield* workshopDirect("plans/shared.html");
+        expect(workshopPage.status).toBe(302);
+        expect(yield* h.read(workshopPage.headers.location!)).toEqual([
+          200,
+          "<p>workshop plan</p>",
+        ]);
+        expect(
+          (yield* delivery.issueGrant({ projectId: WORKSHOP, key: family.key }).pipe(Effect.flip))
+            .code,
+        ).toBe("not_found");
+        const workshopGrant = yield* delivery.issueGrant({
+          projectId: WORKSHOP,
+          key: workshop.key,
+        });
+        const workshopToken = h.grantBase(workshopGrant.relativeUrl);
+        for (const [subpath, status] of [
+          ["shared.html", 200],
+          ["../../family/plans/shared.html", 404],
+          ["..%2F..%2Ffamily%2Fplans%2Fshared.html", 404],
+          ["media/readme.md", 404],
+        ] as const) {
+          const [answered, text] = yield* h.read(`${workshopToken}/${subpath}`);
+          expect({ subpath, answered, leaked: text.includes("family plan") }).toEqual({
+            subpath,
+            answered: status,
+            leaked: false,
+          });
+        }
       }),
     ),
   );
