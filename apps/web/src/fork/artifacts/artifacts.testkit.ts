@@ -346,6 +346,12 @@ export function createFakeArtifactsClient(
     callsTo: (method: string) => calls.filter((call) => call.method === method),
     /** Changes an artifact as another writer would, behind the viewer's back. */
     editElsewhere: (key: string, content: string) => commit(find(key), "Edited elsewhere", content),
+    /** Changes an artifact's file on disk outside T3: uncommitted, and with no change event. */
+    editOnDisk: (key: string, content: string, revision: `dirty:${string}`) => {
+      const entry = find(key);
+      entry.content = content;
+      entry.summary = { ...entry.summary, revision, sizeBytes: content.length };
+    },
     summary: (key: string) => find(key).summary,
   };
 }

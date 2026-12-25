@@ -265,6 +265,59 @@ describe("navigating the library", () => {
   });
 });
 
+describe("files edited on disk outside T3", () => {
+  const GROCERIES = "art_groceries_md";
+
+  it("shows the disk edit when the library is closed and opened again", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary(GROCERIES);
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await expect.element(task("Milk")).toBeVisible();
+    expect(page.getByText("Edited on disk").elements()).toHaveLength(0);
+    expect(env.fake.callsTo("list")).toHaveLength(1);
+
+    await userEvent.keyboard("{Escape}");
+    await expect.element(dialog()).not.toBeInTheDocument();
+    env.fake.editOnDisk(GROCERIES, "- [ ] Milk\n- [ ] Eggs\n- [ ] Bread\n", "dirty:b7ead");
+
+    openLibrary(GROCERIES);
+    await expect.element(task("Bread")).toBeVisible();
+    await expect.element(page.getByText("Edited on disk")).toBeVisible();
+    expect(env.fake.callsTo("list")).toHaveLength(2);
+  });
+
+  it("shows the disk edit on first open after the thread's artifacts row loaded the library", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ChatWithLibrary />));
+    const row = page.getByTestId("thread-details-artifacts-row");
+    await expect.element(row).toHaveTextContent("Artifacts8");
+    env.fake.editOnDisk(GROCERIES, "- [ ] Milk\n- [ ] Eggs\n- [ ] Bread\n", "dirty:b7ead");
+
+    openLibrary(GROCERIES);
+    await expect.element(task("Bread")).toBeVisible();
+    await expect.element(page.getByText("Edited on disk")).toBeVisible();
+  });
+
+  it("keeps switching between artifacts cached while the library stays open", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_florida_budget_csv");
+    await page.getByRole("button", { name: "Recent" }).click();
+    await expect.element(heading("Trip budget")).toBeVisible();
+    await page.getByRole("button", { name: "Next artifact" }).click();
+    await expect.element(heading("Cabin notes")).toBeVisible();
+    const lists = env.fake.callsTo("list").length;
+    const gets = env.fake.callsTo("get").length;
+    await page.getByRole("button", { name: "Previous artifact" }).click();
+    await expect.element(heading("Trip budget")).toBeVisible();
+    await page.getByRole("button", { name: "Next artifact" }).click();
+    await expect.element(heading("Cabin notes")).toBeVisible();
+    expect(env.fake.callsTo("list")).toHaveLength(lists);
+    expect(env.fake.callsTo("get")).toHaveLength(gets);
+  });
+});
+
 describe("a link to an artifact that is gone", () => {
   it("says so calmly and shows the most recent artifact instead", async () => {
     using env = await setup();

@@ -1,10 +1,10 @@
-import { useAtomMount } from "@effect/atom-react";
+import { RegistryContext, useAtomMount } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Effect from "effect/Effect";
 import * as Atom from "effect/reactivity/Atom";
 import * as Stream from "effect/Stream";
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useContext, useEffect } from "react";
 
 import { Dialog } from "~/components/ui/dialog";
 import { connectionAtomRuntime } from "~/connection/runtime";
@@ -13,6 +13,7 @@ import { liveArtifactEvents } from "./artifactsClient";
 import {
   closeArtifacts,
   handleArtifactEvent,
+  refreshProjectArtifacts,
   setForegroundThread,
   useArtifactsStore,
 } from "./artifactsStore";
@@ -57,6 +58,16 @@ export function ArtifactsWorkspaceModal(props: {
     );
     return () => setForegroundThread(null);
   }, [environmentId, threadId]);
+  const registry = useContext(RegistryContext);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens to the store for each open and refetches that project in the registry before the workspace reads it, since an edit made on disk outside T3 sends no change event
+  useEffect(
+    () =>
+      useArtifactsStore.subscribe((state, previous) => {
+        if (state.session === previous.session || state.target === null) return;
+        refreshProjectArtifacts(registry, state.target.environmentId, state.target.projectId);
+      }),
+    [registry],
+  );
   const open = useArtifactsStore((state) => state.open);
   const target = useArtifactsStore((state) => state.target);
   const session = useArtifactsStore((state) => state.session);
