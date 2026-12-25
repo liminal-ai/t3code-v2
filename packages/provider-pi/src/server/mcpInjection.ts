@@ -1,9 +1,9 @@
 import {
   mcpServerVariableRecord,
-  trimUnescapedCliArgEdges,
   type McpServerOAuth,
   type ResolvedMcpServer,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/agentTools";
+import { trimUnescapedCliArgEdges } from "@t3tools/contracts/baseSchemas";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -270,9 +270,13 @@ function piLiterals(record: Record<string, string>): Record<string, string> {
 
 // Pi's OAuth follows whatever endpoints discovery names, so it can't keep T3's issuer,
 // token-endpoint and origin pins; a client with a secret or a pin signs in only through T3.
-function isPiPublicOAuthClient(oauth: McpServerOAuth | undefined): oauth is McpServerOAuth {
+function isPiPublicOAuthClient(
+  oauth: McpServerOAuth | undefined,
+  gatewayOnly: boolean,
+): oauth is McpServerOAuth {
   return (
     oauth !== undefined &&
+    !gatewayOnly &&
     oauth.clientSecret === undefined &&
     oauth.issuer === undefined &&
     oauth.tokenEndpoint === undefined
@@ -289,7 +293,7 @@ function piMcpServerConfigs(
   return Object.fromEntries(
     servers
       .filter((server) => !sharesBridgeNamespace(server.name))
-      .map(({ name, transport }) => [
+      .map(({ name, transport, gatewayOnlyOAuth }) => [
         name,
         transport.type === "stdio"
           ? {
@@ -301,7 +305,7 @@ function piMcpServerConfigs(
           : {
               url: transport.url,
               headers: piLiterals(mcpServerVariableRecord(transport.headers)),
-              ...(isPiPublicOAuthClient(transport.oauth)
+              ...(isPiPublicOAuthClient(transport.oauth, gatewayOnlyOAuth === true)
                 ? { oauth: { clientId: transport.oauth.clientId } }
                 : {}),
               exposure: CODEMODE_AND_TOOL_SEARCH_EXPOSURE,

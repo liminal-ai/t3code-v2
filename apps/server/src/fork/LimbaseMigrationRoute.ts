@@ -3,18 +3,18 @@
  * needs `environment:maintain`, which no MCP client session holds. Bind and unbind dispatch under
  * the thread's lock; the route checks first, so a refusal it can see records nothing.
  */
+import { AuthEnvironmentMaintainScope } from "@t3tools/contracts/auth";
+import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2InternalCommand,
+  OrchestrationV2AppThread,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
-  AuthEnvironmentMaintainScope,
   ClaudeSettings,
   CodexSettings,
-  CommandId,
-  type OrchestrationV2InternalCommand,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ThreadId,
-  type OrchestrationV2AppThread,
   resolveProviderInstanceEnabled,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -28,12 +28,10 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import {
-  HttpRouter,
-  HttpServerRequest,
-  HttpServerRespondable,
-  HttpServerResponse,
-} from "effect/http";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerRespondable from "effect/http/HttpServerRespondable";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";

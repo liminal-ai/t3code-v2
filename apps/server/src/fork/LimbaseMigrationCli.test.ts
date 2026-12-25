@@ -6,7 +6,7 @@ import type * as NodeNet from "node:net";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { AuthSessionId } from "@t3tools/contracts";
+import { AuthSessionId } from "@t3tools/contracts/baseSchemas";
 import * as NetService from "@t3tools/shared/Net";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
@@ -17,11 +17,10 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import type * as Scope from "effect/Scope";
 import * as TestConsole from "effect/testing/TestConsole";
-import { Command } from "effect/cli";
+import * as Command from "effect/cli/Command";
 import { vi } from "vite-plus/test";
 
-import { threadCommand } from "../cli/thread.ts";
-import * as McpBridge from "../mcp/AcpMcpStdioBridge.ts";
+import { threadCommand, ThreadToolSessionConnector } from "../cli/thread.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
@@ -149,22 +148,6 @@ const show = (port: number, json: boolean) =>
         port,
       }),
     });
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool) =>
-          tool === "t3_thread_read"
-            ? Effect.succeed({
-                structuredContent: {
-                  thread,
-                  recentRuns: [],
-                  items: [],
-                  nextPosition: null,
-                  hasMore: false,
-                },
-              })
-            : Effect.die(`unexpected ${tool} call`),
-      }),
-    );
     const stdoutBefore = (yield* TestConsole.logLines).length;
     const stderrBefore = (yield* TestConsole.errorLines).length;
     const exit = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -173,7 +156,25 @@ const show = (port: number, json: boolean) =>
       "--base-dir",
       baseDir,
       ...(json ? ["--json"] : []),
-    ]).pipe(Effect.exit);
+    ]).pipe(
+      Effect.provideService(ThreadToolSessionConnector, () =>
+        Effect.succeed({
+          call: (tool) =>
+            tool === "t3_thread_read"
+              ? Effect.succeed({
+                  structuredContent: {
+                    thread,
+                    recentRuns: [],
+                    items: [],
+                    nextPosition: null,
+                    hasMore: false,
+                  },
+                })
+              : Effect.die(`unexpected ${tool} call`),
+        }),
+      ),
+      Effect.exit,
+    );
     return {
       exitCode: Exit.isSuccess(exit) ? 0 : 1,
       stdout: (yield* TestConsole.logLines).slice(stdoutBefore).map(String),

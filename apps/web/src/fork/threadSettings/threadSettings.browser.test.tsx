@@ -1,13 +1,12 @@
 // oxlint-disable t3code/no-mock-soup-in-tests -- fork suite written before upstream banned mocks in new tests (#53201), like the suites upstream allowlists.
-import {
-  EnvironmentId,
-  type ForkSettingsPatch,
-  type LimbaseCompactionThreadView,
-  ProviderInstanceId,
-  ThreadId,
-  type ThreadSettingsView,
-} from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  ForkSettingsPatch,
+  LimbaseCompactionThreadView,
+  ThreadSettingsView,
+} from "@t3tools/contracts/fork/forkSettings";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as Atom from "effect/reactivity/Atom";
 import { useSyncExternalStore } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -64,9 +63,10 @@ vi.mock(import("~/state/session"), async (importOriginal) => ({
   useEnvironmentScope: (() => true) as never,
 }));
 vi.mock(import("~/state/use-atom-command"), async () => {
-  const { AsyncResult } = await import("effect/reactivity");
+  const AsyncResult = await import("effect/reactivity/AsyncResult");
   const Cause = await import("effect/Cause");
-  const { ForkSettingsError, patchLimbaseCompaction } = await import("@t3tools/contracts");
+  const { ForkSettingsError, patchLimbaseCompaction } =
+    await import("@t3tools/contracts/fork/forkSettings");
   return {
     useAtomCommand: (() =>
       async ({

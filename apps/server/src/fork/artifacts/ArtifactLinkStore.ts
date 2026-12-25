@@ -1,4 +1,4 @@
-import type { ProjectId, ThreadId } from "@t3tools/contracts";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ArtifactError } from "@t3tools/contracts/fork/artifacts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

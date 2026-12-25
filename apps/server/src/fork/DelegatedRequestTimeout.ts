@@ -7,17 +7,21 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
   CommandId,
   MessageId,
-  ProviderRequestKind,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2Run,
-  type OrchestrationV2RuntimeRequest,
-  type OrchestrationV2Subagent,
-  type OrchestrationV2TurnItem,
-  type ProviderApprovalDecision,
   type RunId,
   type RuntimeRequestId,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2Subagent,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  ProviderRequestKind,
+  type ProviderApprovalDecision,
+} from "@t3tools/contracts/providerPolicy";
 import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";

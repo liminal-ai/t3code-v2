@@ -6,14 +6,11 @@ import {
   type SDKMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { assert, it } from "@effect/vitest";
-import {
-  ClaudeSettings,
-  ForkSettingsError,
-  type LimbaseCompaction,
-  type OrchestrationV2ProviderThread,
-  ProviderInstanceId,
-  ProviderThreadId,
-} from "@t3tools/contracts";
+import { ProviderThreadId } from "@t3tools/contracts/baseSchemas";
+import { ForkSettingsError, type LimbaseCompaction } from "@t3tools/contracts/fork/forkSettings";
+import type { OrchestrationV2ProviderThread } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -22,7 +19,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { vi } from "vite-plus/test";
 
-import { makeClaudeQueryOptions } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { makeClaudeQueryOptions } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import * as Limbase from "./Limbase.ts";
 
 const created: unknown[] = [];
@@ -471,22 +468,14 @@ it.layer(NodeServices.layer)("Limbase", (it) => {
       }),
   );
 
-  it.effect("warns only when the CLI is not the one the server's Agent SDK ships", () => {
+  it.effect("warns only when the CLI is not the one the Limbase host was tested with", () => {
     const warnings: unknown[] = [];
     const logger = Logger.make(({ message, logLevel }) => {
       if (logLevel === "Warn") warnings.push(message);
     });
     return Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const sdkEntry = yield* path.fromFileUrl(
-        new URL(import.meta.resolve("@anthropic-ai/claude-agent-sdk")),
-      );
-      const { claudeCodeVersion: shipped } = JSON.parse(
-        yield* fileSystem.readFileString(path.join(path.dirname(sdkEntry), "package.json")),
-      ) as { readonly claudeCodeVersion: string };
       const settings = decodeSettings({ limbaseHome: yield* limbaseHome });
-      for (const running of [shipped, "2.0.0"]) {
+      for (const running of [Limbase.TESTED_CLAUDE_CODE, "2.0.0"]) {
         const { sdk } = fakeSdk([init(running)]);
         const hosted = yield* Limbase.queryFor(
           settings,
@@ -498,7 +487,7 @@ it.layer(NodeServices.layer)("Limbase", (it) => {
       }
       yield* Effect.yieldNow;
       assert.deepEqual(warnings, [
-        ["limbase.claude-code-version", { running: "2.0.0", tested: shipped }],
+        ["limbase.claude-code-version", { running: "2.0.0", tested: Limbase.TESTED_CLAUDE_CODE }],
       ]);
     }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
   });

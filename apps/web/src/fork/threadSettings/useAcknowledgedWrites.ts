@@ -1,6 +1,7 @@
-import type { ForkSettingsPatch } from "@t3tools/contracts";
+import type { ForkSettingsPatch } from "@t3tools/contracts/fork/forkSettings";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
-import type { AsyncResult, Atom } from "effect/reactivity";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
+import type * as Atom from "effect/reactivity/Atom";
 import { useEffect, useRef, useState } from "react";
 
 import { useEnvironmentQuery } from "../../state/query";

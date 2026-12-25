@@ -11,7 +11,7 @@ import {
   resolveLimbaseCompaction,
   type ResolvedAmount,
   type ResolvedCompaction,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/forkSettings";
 
 export interface CompactionNotice {
   readonly tone: "error" | "warning";

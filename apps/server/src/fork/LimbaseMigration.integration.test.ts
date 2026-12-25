@@ -2,18 +2,19 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   MessageId,
-  type ModelSelection,
-  type OrchestrationV2ProviderSession,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2ThreadProjection,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2ProviderSession,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
@@ -23,21 +24,21 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import type { HttpServerResponse } from "effect/http";
+import type * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
-import { ClaudeProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
-import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { ClaudeProviderCapabilities } from "../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
-import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as LimbaseMigration from "./LimbaseMigration.ts";
@@ -61,6 +62,7 @@ const PI_SELECTION: ModelSelection = {
   model: "pi-fixture",
 };
 const MIGRATED_SESSION = "00000000-0000-4000-8000-00000000beef";
+const COMPACTING_PROMPT = "compact as you answer";
 const LIMBASE_THREAD = "th_migrated_fixture";
 
 const codexThreadIdOf = (threadId: string) => {
@@ -87,17 +89,17 @@ const fakeAdapter = (input: {
     readonly started: Deferred.Deferred<void>;
     readonly release: Deferred.Deferred<void>;
   };
-}): ProviderAdapter.ProviderAdapterV2["Service"] => ({
+}): ProviderAdapter.ProviderAdapter["Service"] => ({
   instanceId: input.instanceId,
   driver: input.driver,
   getCapabilities: () =>
     Effect.succeed(
-      input.driver === CLAUDE ? ClaudeProviderCapabilitiesV2 : CodexProviderCapabilitiesV2,
+      input.driver === CLAUDE ? ClaudeProviderCapabilities : CodexProviderCapabilities,
     ),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
   openSession: (sessionInput) =>
     Effect.gen(function* () {
-      const events = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const events = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterEvent>();
       const now = yield* DateTime.now;
       const providerSession: OrchestrationV2ProviderSession = {
         id: sessionInput.providerSessionId,
@@ -107,7 +109,7 @@ const fakeAdapter = (input: {
         cwd: sessionInput.runtimePolicy.cwd ?? process.cwd(),
         model: "fixture",
         capabilities:
-          input.driver === CLAUDE ? ClaudeProviderCapabilitiesV2 : CodexProviderCapabilitiesV2,
+          input.driver === CLAUDE ? ClaudeProviderCapabilities : CodexProviderCapabilities,
         createdAt: now,
         updatedAt: now,
         lastError: null,
@@ -116,7 +118,7 @@ const fakeAdapter = (input: {
         Effect.fail(
           new ProviderAdapter.ProviderAdapterProtocolError({ driver: input.driver, detail }),
         );
-      const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
+      const runtime: ProviderAdapter.ProviderAdapterSessionRuntime = {
         instanceId: input.instanceId,
         driver: input.driver,
         providerSessionId: sessionInput.providerSessionId,
@@ -174,7 +176,7 @@ const fakeAdapter = (input: {
             const providerTurnId = ProviderTurnId.make(
               `provider-turn:${input.instanceId}:${turnInput.threadId}:${turnInput.runOrdinal}`,
             );
-            const published: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> = [
+            const published: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> = [
               {
                 type: "provider_turn.updated",
                 driver: input.driver,
@@ -220,6 +222,34 @@ const fakeAdapter = (input: {
                   streaming: false,
                 },
               },
+              ...(turnInput.message.text === COMPACTING_PROMPT
+                ? [
+                    {
+                      type: "turn_item.updated" as const,
+                      driver: input.driver,
+                      turnItem: {
+                        id: TurnItemId.make(
+                          `turn-item:${input.instanceId}:${turnInput.runOrdinal}:compaction`,
+                        ),
+                        threadId: turnInput.threadId,
+                        runId: turnInput.runId,
+                        nodeId: turnInput.rootNodeId,
+                        providerThreadId: turnInput.providerThread.id,
+                        providerTurnId,
+                        nativeItemRef: null,
+                        parentItemId: null,
+                        ordinal: turnInput.runOrdinal * 100 + 2,
+                        status: "completed" as const,
+                        title: null,
+                        startedAt: at,
+                        completedAt: at,
+                        updatedAt: at,
+                        type: "compaction" as const,
+                        driver: input.driver,
+                      },
+                    },
+                  ]
+                : []),
               {
                 type: "turn.terminal",
                 driver: input.driver,
@@ -247,7 +277,7 @@ const fakeAdapter = (input: {
 const harness = (
   name: string,
   cwd: string,
-  adapters: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]>,
+  adapters: ReadonlyArray<ProviderAdapter.ProviderAdapter["Service"]>,
 ) =>
   ProviderReplayHarness.layerWithRegistry(
     {
@@ -282,8 +312,8 @@ const harness = (
                 enabled: true,
                 capabilities:
                   adapter.driver === CLAUDE
-                    ? ClaudeProviderCapabilitiesV2
-                    : CodexProviderCapabilitiesV2,
+                    ? ClaudeProviderCapabilities
+                    : CodexProviderCapabilities,
               });
         },
       }),
@@ -490,6 +520,33 @@ describe("Limbase migration bind", () => {
         assert.equal(fifth.instanceId, CODEX_SELECTION.instanceId);
         // Codex takes the handoff as injected history, or inline when it cannot.
         assert.isTrue((yield* Ref.get(env.injected)) > 0 || fifth.text.includes(handoffMarker));
+      }).pipe(Effect.provide(env.layer));
+    }),
+  );
+
+  it.live("keeps the migrated session after the original one compacted the runs it holds", () =>
+    Effect.gen(function* () {
+      const env = yield* setup("compacted");
+      yield* Effect.gen(function* () {
+        const thread = yield* scenario("compacted", env.cwd);
+        yield* thread.send("one");
+        yield* thread.send(COMPACTING_PROMPT);
+        yield* thread.bind(2);
+        const bound = yield* thread.projection();
+        const row = bound.providerThreads.find(
+          (candidate) => candidate.id === bound.thread.activeProviderThreadId,
+        )!;
+        assert.equal(row.nativeThreadRef?.nativeId, MIGRATED_SESSION);
+
+        yield* thread.send("three", { modelSelection: CODEX_SELECTION });
+        yield* thread.send("four", { modelSelection: bound.thread.modelSelection });
+        assert.deepEqual((yield* Ref.get(env.turns)).at(-1), {
+          instanceId: LIMBASE,
+          providerThreadId: row.id,
+          nativeThreadId: MIGRATED_SESSION,
+          text: "four",
+          ordinal: 4,
+        });
       }).pipe(Effect.provide(env.layer));
     }),
   );

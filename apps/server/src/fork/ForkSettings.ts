@@ -1,13 +1,11 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  ClaudeSettings,
   FORK_SETTINGS_WS_METHODS,
   ForkSettingsError,
   ForkSettingsGroups,
-  ProviderDriverKind,
-  type ProviderInstanceId,
-  type ServerSettings,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/forkSettings";
+import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ClaudeSettings, type ServerSettings } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

@@ -1,19 +1,17 @@
+import type { ProviderThreadId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   blockingProblems,
-  type ClaudeSettings,
   FORK_SETTINGS_WS_METHODS,
   ForkSettingsError,
   type ForkSettingsPatch,
   type InstanceSettingsView,
   type LimbaseCompactionPatch,
-  type ModelSelection,
   patchLimbaseCompaction,
-  ProviderDriverKind,
-  type ProviderInstanceId,
-  type ProviderThreadId,
-  type ThreadId,
   type ThreadSettingsView,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/forkSettings";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

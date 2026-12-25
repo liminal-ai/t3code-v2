@@ -1,12 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 
 import { cn } from "../lib/utils";
 import { ThreadArtifactsRow } from "./artifacts/ThreadArtifactsRow";
 import { ThreadAgentRow } from "./ThreadAgentRow";
 import { LimbaseCompactionRow } from "./threadSettings/LimbaseCompactionRow";
 
-const RULE_AFTER_SHOWN_BLOCKS = "[div:has([data-thread-details-block]:not(:empty))~&]:border-t";
+const RULE_AFTER_SHOWN_BLOCKS = "[div:has([data-thread-details-block]>*)~&]:border-t";
 
 /**
  * The fork's rows at the foot of the thread details card, under the context row.

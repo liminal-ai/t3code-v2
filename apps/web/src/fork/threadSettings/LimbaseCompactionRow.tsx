@@ -1,12 +1,11 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthOrchestrationOperateScope,
-  type EnvironmentId,
   formatTokens,
   type LimbaseCompactionPatch,
   type LimbaseCompactionThreadView,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/forkSettings";
 import { ArrowRightIcon, ChevronRightIcon } from "lucide-react";
 
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../../components/ui/popover";

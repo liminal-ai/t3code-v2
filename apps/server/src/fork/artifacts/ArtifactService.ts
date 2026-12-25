@@ -1,4 +1,4 @@
-import type { ProjectId, ThreadId } from "@t3tools/contracts";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   ARTIFACT_LIST_DEFAULT_LIMIT,
   ArtifactError,
