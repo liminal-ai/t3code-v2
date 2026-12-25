@@ -65,6 +65,12 @@ const LogLevelFromString = Schema.String.pipe(
   ),
 );
 
+const nonBlankString = (name: string) =>
+  Config.String(name).pipe(
+    Config.option,
+    Config.map(Option.filter((value) => value.trim().length > 0)),
+  );
+
 const EnvServerConfig = Config.all({
   logLevel: Config.schema(LogLevelFromString, "T3CODE_LOG_LEVEL").pipe(Config.withDefault("Info")),
   traceMinLevel: Config.schema(LogLevelFromString, "T3CODE_TRACE_MIN_LEVEL").pipe(
@@ -104,10 +110,13 @@ const EnvServerConfig = Config.all({
   port: Config.Port("T3CODE_PORT").pipe(Config.option, Config.map(Option.getOrUndefined)),
   host: Config.String("T3CODE_HOST").pipe(Config.option, Config.map(Option.getOrUndefined)),
   t3Home: Config.String("T3CODE_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
-  artifactsDir: Config.String("T3_ARTIFACTS_DIR").pipe(
-    Config.option,
-    Config.map(Option.filter((value) => value.trim().length > 0)),
-    Config.map(Option.getOrUndefined),
+  artifactsDir: Config.all([
+    nonBlankString("T3CODE_ARTIFACTS_DIR"),
+    nonBlankString("T3_ARTIFACTS_DIR"),
+  ]).pipe(
+    Config.map(([primary, fallback]) =>
+      Option.getOrUndefined(Option.orElse(primary, () => fallback)),
+    ),
   ),
   devUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
   devAllowedOrigins: Config.String("T3CODE_DEV_ALLOWED_ORIGINS").pipe(

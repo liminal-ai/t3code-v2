@@ -275,6 +275,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as ManagedProviders from "./policy/managedProviders.ts";
 import * as ServerSettings from "./serverSettings.ts";
+import * as ArtifactRpc from "./fork/artifacts/ArtifactRpc.ts";
 import * as ForkSettingsRpc from "./fork/ForkSettingsRpc.ts";
 import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
@@ -3738,6 +3739,7 @@ const layerWsRpc = (
         });
 
         const forkSettingsHandlers = yield* ForkSettingsRpc.wsHandlers;
+        const forkArtifactsHandlers = yield* ArtifactRpc.wsHandlers;
         const handlers = RemainingWsRpcGroup.of({
           [WS_METHODS.issuesList]: (input) => issues.list(input),
           [WS_METHODS.issuesSummaries]: (input) => issues.summaries(input),
@@ -3755,6 +3757,7 @@ const layerWsRpc = (
           [WS_METHODS.issueTrackersConnect]: (input) => issueTrackers.connect(input),
           [WS_METHODS.issueTrackersBindProject]: (input) => issueTrackers.bindProject(input),
           ...forkSettingsHandlers,
+          ...forkArtifactsHandlers,
           [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) =>
             threadManagement.stopWorkflow(input),
           [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: (input) =>

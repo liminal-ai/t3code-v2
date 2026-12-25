@@ -1,0 +1,437 @@
+import { assert, describe, expect, it } from "@effect/vitest";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import type * as HttpClientResponse from "effect/http/HttpClientResponse";
+
+import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import { ArtifactDelivery } from "./ArtifactDelivery.ts";
+import * as ArtifactRoutes from "./ArtifactRoutes.ts";
+import { ArtifactService } from "./ArtifactService.ts";
+import {
+  PATRICK,
+  PNG_BYTES,
+  SECRET_MARKER,
+  TRIP_SITE_FILES,
+  makeArtifactStackLayer,
+  seedTripLibrary,
+  serveForTest,
+} from "./Artifacts.testkit.ts";
+import { createZipBuffer, extractZipEntries } from "./ArtifactZip.ts";
+
+const FAMILY = ProjectId.make("family");
+const THREAD = ThreadId.make("thread-one");
+const decodeSummary = Schema.decodeUnknownEffect(ArtifactSummary);
+
+const harness = Effect.gen(function* () {
+  const auth = yield* EnvironmentAuth.EnvironmentAuth;
+  const { client } = yield* serveForTest(ArtifactRoutes.layer);
+  const library = yield* seedTripLibrary(FAMILY);
+  const reader = yield* auth.issueSession({ scopes: [AuthOrchestrationReadScope] });
+  const operator = yield* auth.issueSession({
+    scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+  });
+  const bearer = (token: string | null) =>
+    token === null ? {} : { authorization: `Bearer ${token}` };
+  const request = (method: "GET" | "HEAD" | "OPTIONS", url: string, token: string | null = null) =>
+    client.execute(HttpClientRequest.make(method)(url, { headers: bearer(token) }));
+  const direct = (artifactPath: string, query = "", token: string | null = reader.token) =>
+    request("GET", `/api/artifacts/direct/family/${artifactPath}${query}`, token);
+  const upload = (query: string, bytes: Uint8Array, token: string | null = operator.token) =>
+    client.execute(
+      HttpClientRequest.post(`/api/artifacts/upload?${query}`, {
+        headers: bearer(token),
+        body: HttpBody.uint8Array(bytes, "application/octet-stream"),
+      }),
+    );
+  const grantFor = Effect.fn("grantFor")(function* (artifactPath: string, query = "") {
+    const response = yield* direct(artifactPath, query);
+    expect(response.status).toBe(302);
+    const location = response.headers.location;
+    assert(location !== undefined);
+    return location;
+  });
+  const grantBase = (location: string) => location.slice(0, location.lastIndexOf("/"));
+  return { client, library, reader, operator, request, direct, upload, grantFor, grantBase };
+});
+
+const run = <A, E, R>(body: Effect.Effect<A, E, R>) =>
+  body.pipe(Effect.provide(makeArtifactStackLayer()));
+
+describe("artifact HTTP routes", () => {
+  it.effect("refuses direct links and uploads without a session, and uploads without operate", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        expect((yield* h.direct("media/readme.md", "", null)).status).toBe(401);
+        expect((yield* h.upload("projectId=family&path=x.png", PNG_BYTES, null)).status).toBe(401);
+        expect(
+          (yield* h.upload("projectId=family&path=x.png", PNG_BYTES, h.reader.token)).status,
+        ).toBe(403);
+      }),
+    ),
+  );
+
+  it.effect("redirects HTML files and sites to a short-lived grant URL, never serving them", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const site = yield* h.direct("trips/florida/trip-companion");
+        expect(site.status).toBe(302);
+        expect(site.headers["cache-control"]).toBe("private, no-store");
+        expect(site.headers["referrer-policy"]).toBe("no-referrer");
+        expect(site.headers.location).toMatch(/^\/api\/artifacts\/serve\/[^/]+\/index\.html$/);
+        expect(yield* site.text).toBe("");
+
+        const page = yield* h.grantFor("notes/standalone.html");
+        expect(page).toMatch(/^\/api\/artifacts\/serve\/[^/]+\/standalone\.html$/);
+        expect(page).not.toContain("/direct/");
+      }),
+    ),
+  );
+
+  it.effect("serves other files inline with nosniff, as downloads, and sites as zips", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const png = yield* h.direct("media/chart.png");
+        expect(png.status).toBe(200);
+        expect(png.headers["content-type"]).toBe("image/png");
+        expect(png.headers["x-content-type-options"]).toBe("nosniff");
+        expect(png.headers["cache-control"]).toBe("private, no-cache");
+        expect(new Uint8Array(yield* png.arrayBuffer)).toEqual(PNG_BYTES);
+
+        const pdf = yield* h.direct("media/report.pdf");
+        expect(pdf.headers["content-type"]).toBe("application/pdf");
+        expect(pdf.headers["x-content-type-options"]).toBe("nosniff");
+
+        const markdown = yield* h.direct("media/readme.md");
+        expect(markdown.headers["content-type"]).toBe("text/markdown; charset=utf-8");
+        expect(yield* markdown.text).toBe("# Readme\n");
+
+        const svg = yield* h.direct("media/diagram.svg");
+        expect(svg.headers["content-type"]).toBe("image/svg+xml");
+        expect(svg.headers["content-security-policy"]).toBe(
+          "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        );
+
+        const download = yield* h.direct("media/readme.md", "?download=1");
+        expect(download.headers["content-disposition"]).toBe('attachment; filename="readme.md"');
+        expect(download.headers["content-security-policy"]).toBe("default-src 'none'; sandbox");
+        expect(download.headers["cache-control"]).toBe("private, no-store");
+
+        const htmlDownload = yield* h.direct("notes/standalone.html", "?download=1");
+        expect(htmlDownload.status).toBe(200);
+        expect(htmlDownload.headers["content-type"]).toBe("application/octet-stream");
+        expect(htmlDownload.headers["content-disposition"]).toBe(
+          'attachment; filename="standalone.html"',
+        );
+
+        const zip = yield* h.direct("trips/florida/trip-companion", "?format=zip");
+        expect(zip.status).toBe(200);
+        expect(zip.headers["content-type"]).toBe("application/zip");
+        expect(zip.headers["content-disposition"]).toBe(
+          'attachment; filename="trip-companion.zip"',
+        );
+        expect(zip.headers["content-security-policy"]).toBe("default-src 'none'; sandbox");
+        const entries = yield* extractZipEntries(new Uint8Array(yield* zip.arrayBuffer));
+        expect(entries.map((entry) => entry.relativePath).toSorted()).toEqual(
+          Object.keys(TRIP_SITE_FILES)
+            .map((name) => `trip-companion/${name}`)
+            .toSorted(),
+        );
+      }),
+    ),
+  );
+
+  it.effect(
+    "a site grant serves the site's files under the sandbox, with CORS for null origins",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const h = yield* harness;
+          const base = h.grantBase(yield* h.grantFor("trips/florida/trip-companion"));
+
+          const index = yield* h.request("GET", `${base}/index.html`);
+          expect(index.status).toBe(200);
+          expect(index.headers["content-type"]).toBe("text/html; charset=utf-8");
+          expect(index.headers["content-security-policy"]).toBe(
+            "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+          );
+          expect(index.headers["x-content-type-options"]).toBe("nosniff");
+          expect(index.headers["referrer-policy"]).toBe("no-referrer");
+          expect(index.headers["cache-control"]).toBe("private, no-store");
+          expect(index.headers["access-control-allow-origin"]).toBe("*");
+          expect(index.headers["access-control-allow-credentials"]).toBeUndefined();
+          expect(yield* index.text).toBe(TRIP_SITE_FILES["index.html"]);
+
+          const types = {
+            "app.js": "text/javascript; charset=utf-8",
+            "lib/format.js": "text/javascript; charset=utf-8",
+            "lib/extra.mjs": "text/javascript; charset=utf-8",
+            "data/stops.json": "application/json; charset=utf-8",
+            "styles.css": "text/css; charset=utf-8",
+          };
+          for (const [name, type] of Object.entries(types)) {
+            const response = yield* h.request("GET", `${base}/${name}`);
+            expect({
+              name,
+              status: response.status,
+              type: response.headers["content-type"],
+            }).toEqual({
+              name,
+              status: 200,
+              type,
+            });
+            expect(response.headers["access-control-allow-origin"]).toBe("*");
+            expect(yield* response.text).toBe(TRIP_SITE_FILES[name]);
+          }
+
+          const head = yield* h.request("HEAD", `${base}/app.js`);
+          expect(head.status).toBe(200);
+          expect(head.headers["content-length"]).toBe(
+            String(new TextEncoder().encode(TRIP_SITE_FILES["app.js"]).byteLength),
+          );
+
+          const preflight = yield* h.request("OPTIONS", `${base}/data/stops.json`);
+          expect(preflight.status).toBe(204);
+          expect(preflight.headers["access-control-allow-origin"]).toBe("*");
+          expect(preflight.headers["access-control-allow-methods"]).toBe("GET, HEAD, OPTIONS");
+          expect(preflight.headers["access-control-allow-headers"]).toBe("Range, If-None-Match");
+          expect(preflight.headers["access-control-max-age"]).toBe("600");
+          expect(preflight.headers["access-control-allow-credentials"]).toBeUndefined();
+        }),
+      ),
+  );
+
+  it.effect(
+    "a site grant refuses every path out of the site, including links and reserved folders",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const h = yield* harness;
+          const delivery = yield* ArtifactDelivery;
+          const location = yield* h.grantFor("trips/florida/trip-companion");
+          const base = h.grantBase(location);
+          const token = base.slice("/api/artifacts/serve/".length);
+
+          for (const subpath of [
+            "../sibling-secret.md",
+            "%2e%2e/sibling-secret.md",
+            "..%2Fsibling-secret.md",
+            "./..%2Fsibling-secret.md",
+            "../other-site/secret.json",
+            "lib/../../sibling-secret.md",
+            ".git/HEAD",
+            ".GIT/config",
+            ".t3-artifacts/meta.json",
+            "%00index.html",
+            "lib\\format.js",
+            "/etc/passwd",
+            "",
+            "leak.md",
+            "missing.js",
+          ]) {
+            expect({ subpath, file: yield* delivery.resolveGrantRequest(token, subpath) }).toEqual({
+              subpath,
+              file: null,
+            });
+          }
+
+          for (const subpath of [
+            "..%2Fsibling-secret.md",
+            "%2e%2e%2Fsibling-secret.md",
+            "leak.md",
+            ".git/HEAD",
+            ".t3-artifacts/meta.json",
+          ]) {
+            const response = yield* h.request("GET", `${base}/${subpath}`);
+            const text = yield* response.text;
+            expect({
+              subpath,
+              status: response.status,
+              leaked: text.includes(SECRET_MARKER),
+            }).toEqual({
+              subpath,
+              status: 404,
+              leaked: false,
+            });
+          }
+          expect((yield* h.request("GET", `${base}/../other-site/secret.json`)).status).toBe(404);
+        }),
+      ),
+  );
+
+  it.effect("a single-file grant serves only its own file, not a sibling in the same folder", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const location = yield* h.grantFor("notes/standalone.html");
+        const page = yield* h.request("GET", location);
+        expect(page.status).toBe(200);
+        expect(page.headers["content-security-policy"]).toBe(
+          "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+        );
+        const sibling = yield* h.request("GET", `${h.grantBase(location)}/sibling-secret.md`);
+        expect(sibling.status).toBe(404);
+        expect(yield* sibling.text).not.toContain(SECRET_MARKER);
+      }),
+    ),
+  );
+
+  it.effect("expired and tampered grants answer 404", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const site = yield* h.grantFor("trips/florida/trip-companion");
+        const page = yield* h.grantFor("notes/standalone.html");
+        const [sitePayload, siteSignature] = h.grantBase(site).split("/").at(-1)!.split(".");
+        const [pagePayload] = h.grantBase(page).split("/").at(-1)!.split(".");
+        const flipped = `${siteSignature!.slice(0, -1)}${siteSignature!.endsWith("A") ? "B" : "A"}`;
+
+        expect((yield* h.request("GET", site)).status).toBe(200);
+        for (const forged of [
+          `${sitePayload}.${flipped}`,
+          `${pagePayload}.${siteSignature}`,
+          `${sitePayload}`,
+          `${sitePayload}.`,
+        ]) {
+          const response = yield* h.request("GET", `/api/artifacts/serve/${forged}/index.html`);
+          expect({ forged, status: response.status }).toEqual({ forged, status: 404 });
+        }
+
+        yield* TestClock.adjust("16 minutes");
+        expect((yield* h.request("GET", site)).status).toBe(404);
+        expect((yield* h.request("GET", page)).status).toBe(404);
+      }),
+    ),
+  );
+
+  it.effect("rev serves the version from Git after the file and the site change", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const service = yield* ArtifactService;
+        const plan = yield* service.create({
+          projectId: FAMILY,
+          path: "notes/plan.md",
+          content: "first plan\n",
+          actor: PATRICK,
+        });
+        assert(plan.revision !== null);
+        yield* service.update({
+          projectId: FAMILY,
+          key: plan.key,
+          content: "second plan\n",
+          actor: PATRICK,
+        });
+        expect(yield* (yield* h.direct("notes/plan.md")).text).toBe("second plan\n");
+        expect(yield* (yield* h.direct("notes/plan.md", `?rev=${plan.revision}`)).text).toBe(
+          "first plan\n",
+        );
+        expect(
+          yield* (yield* h.direct("notes/plan.md", `?rev=${plan.revision.slice(0, 7)}`)).text,
+        ).toBe("first plan\n");
+        expect((yield* h.direct("notes/plan.md", "?rev=not-a-sha")).status).toBe(400);
+
+        const before = h.library.tripSite.revision;
+        assert(before !== null);
+        yield* service.update({
+          projectId: FAMILY,
+          key: h.library.tripSite.key,
+          siteFiles: Object.entries({
+            ...TRIP_SITE_FILES,
+            "index.html": "<!doctype html><title>Rewritten</title>",
+          }).map(([relativePath, content]) => ({ relativePath, content })),
+          actor: PATRICK,
+        });
+        const current = yield* h.request("GET", yield* h.grantFor("trips/florida/trip-companion"));
+        expect(yield* current.text).toContain("Rewritten");
+        const old = yield* h.grantFor("trips/florida/trip-companion", `?rev=${before}`);
+        expect(yield* (yield* h.request("GET", old)).text).toBe(TRIP_SITE_FILES["index.html"]);
+        const oldApp = yield* h.request("GET", `${h.grantBase(old)}/app.js`);
+        expect(yield* oldApp.text).toBe(TRIP_SITE_FILES["app.js"]);
+      }),
+    ),
+  );
+
+  it.effect("uploads files and zipped sites, overwrites on request, and refuses zip slips", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const json = (response: HttpClientResponse.HttpClientResponse) =>
+          response.json.pipe(Effect.flatMap(decodeSummary));
+
+        const created = yield* h.upload(
+          `projectId=family&path=uploads/photo.png&title=Photo&threadId=${THREAD}&attachToThread=1`,
+          PNG_BYTES,
+        );
+        expect(created.status).toBe(201);
+        expect(created.headers["cache-control"]).toBe("no-store");
+        const photo = yield* json(created);
+        expect(photo).toMatchObject({
+          path: "uploads/photo.png",
+          kind: "image",
+          title: "Photo",
+          attachedThreadIds: [THREAD],
+        });
+        expect(new Uint8Array(yield* (yield* h.direct("uploads/photo.png")).arrayBuffer)).toEqual(
+          PNG_BYTES,
+        );
+
+        expect((yield* h.upload("projectId=family&path=uploads/photo.png", PNG_BYTES)).status).toBe(
+          409,
+        );
+        const replacement = new Uint8Array([...PNG_BYTES, 7, 7]);
+        const overwritten = yield* h.upload(
+          "projectId=family&path=uploads/photo.png&overwrite=1",
+          replacement,
+        );
+        expect(overwritten.status).toBe(200);
+        expect((yield* json(overwritten)).artifactId).toBe(photo.artifactId);
+        expect(new Uint8Array(yield* (yield* h.direct("uploads/photo.png")).arrayBuffer)).toEqual(
+          replacement,
+        );
+
+        const encoder = new TextEncoder();
+        const siteZip = createZipBuffer([
+          { relativePath: "mini/index.html", bytes: encoder.encode("<!doctype html><p>mini</p>") },
+          { relativePath: "mini/app.js", bytes: encoder.encode("export {};\n") },
+        ]);
+        const site = yield* h.upload("projectId=family&path=uploads/mini&extractZip=true", siteZip);
+        expect(site.status).toBe(201);
+        expect(yield* json(site)).toMatchObject({
+          path: "uploads/mini",
+          kind: "site",
+          fileCount: 2,
+        });
+        expect((yield* h.direct("uploads/mini")).status).toBe(302);
+
+        const slip = createZipBuffer([
+          { relativePath: "index.html", bytes: encoder.encode("<p>ok</p>") },
+          { relativePath: "../../escaped.txt", bytes: encoder.encode("escaped") },
+        ]);
+        expect(
+          (yield* h.upload("projectId=family&path=uploads/slip&extractZip=1", slip)).status,
+        ).toBe(400);
+        expect(yield* fs.exists(path.join(h.library.projectDir, "..", "escaped.txt"))).toBe(false);
+        expect(yield* fs.exists(path.join(h.library.projectDir, "uploads", "slip"))).toBe(false);
+
+        expect((yield* h.upload("path=uploads/none.png", PNG_BYTES)).status).toBe(400);
+        expect(
+          (yield* h.upload("projectId=family&path=uploads/a.png&attachToThread=1", PNG_BYTES))
+            .status,
+        ).toBe(400);
+      }),
+    ),
+  );
+});

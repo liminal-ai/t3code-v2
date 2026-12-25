@@ -102,4 +102,32 @@ it.layer(NodeServices.layer)("server artifact paths", (it) => {
       expect(blank.artifactsDir).toBe(path.join(baseDir, "artifacts"));
     }),
   );
+
+  it.effect("prefers T3CODE_ARTIFACTS_DIR, falling back to T3_ARTIFACTS_DIR when it is blank", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-config-env-" });
+      const canonical = path.join(baseDir, "canonical");
+      const legacy = path.join(baseDir, "legacy");
+
+      const primary = yield* resolveWithEnv(baseDir, { T3CODE_ARTIFACTS_DIR: canonical });
+      expect(primary.artifactsDir).toBe(canonical);
+
+      const both = yield* resolveWithEnv(baseDir, {
+        T3CODE_ARTIFACTS_DIR: canonical,
+        T3_ARTIFACTS_DIR: legacy,
+      });
+      expect(both.artifactsDir).toBe(canonical);
+
+      const blankPrimary = yield* resolveWithEnv(baseDir, {
+        T3CODE_ARTIFACTS_DIR: "  ",
+        T3_ARTIFACTS_DIR: legacy,
+      });
+      expect(blankPrimary.artifactsDir).toBe(legacy);
+
+      const neither = yield* resolveWithEnv(baseDir, { T3CODE_ARTIFACTS_DIR: " " });
+      expect(neither.artifactsDir).toBe(path.join(baseDir, "artifacts"));
+    }),
+  );
 });
