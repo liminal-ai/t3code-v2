@@ -176,7 +176,8 @@ const parseDirectPath = (pathname: string) => {
     return null;
   }
   const projectId = decodeProjectId(rawProjectId);
-  const path = decodeDeliverySubpath(rest.slice(slash + 1));
+  // A site is a folder, so its link may end in one slash.
+  const path = decodeDeliverySubpath(rest.slice(slash + 1).replace(/\/$/, ""));
   return Option.isNone(projectId) || path === null ? null : { projectId: projectId.value, path };
 };
 

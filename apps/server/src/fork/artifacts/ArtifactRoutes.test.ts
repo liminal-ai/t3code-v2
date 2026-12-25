@@ -1,6 +1,7 @@
 import { assert, describe, expect, it } from "@effect/vitest";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import { ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -89,6 +90,17 @@ describe("artifact HTTP routes", () => {
         expect(site.headers["referrer-policy"]).toBe("no-referrer");
         expect(site.headers.location).toMatch(/^\/api\/artifacts\/serve\/[^/]+\/index\.html$/);
         expect(yield* site.text).toBe("");
+        const slashed = yield* h.direct("trips/florida/trip-companion/");
+        expect(slashed.status).toBe(302);
+        expect(slashed.headers.location).toMatch(/^\/api\/artifacts\/serve\/[^/]+\/index\.html$/);
+        expect((yield* h.direct("trips/florida/trip-companion//")).status).toBe(404);
+        expect(
+          (yield* h.request(
+            "HEAD",
+            "/api/artifacts/direct/family/trips/florida/trip-companion",
+            h.reader.token,
+          )).status,
+        ).toBe(302);
 
         const page = yield* h.grantFor("notes/standalone.html");
         expect(page).toMatch(/^\/api\/artifacts\/serve\/[^/]+\/standalone\.html$/);
@@ -107,6 +119,22 @@ describe("artifact HTTP routes", () => {
         expect(png.headers["x-content-type-options"]).toBe("nosniff");
         expect(png.headers["cache-control"]).toBe("private, no-cache");
         expect(new Uint8Array(yield* png.arrayBuffer)).toEqual(PNG_BYTES);
+        const pngHead = yield* h.request(
+          "HEAD",
+          "/api/artifacts/direct/family/media/chart.png",
+          h.reader.token,
+        );
+        expect({
+          status: pngHead.status,
+          type: pngHead.headers["content-type"],
+          length: pngHead.headers["content-length"],
+          body: yield* pngHead.text,
+        }).toEqual({
+          status: 200,
+          type: "image/png",
+          length: String(PNG_BYTES.byteLength),
+          body: "",
+        });
 
         const pdf = yield* h.direct("media/report.pdf");
         expect(pdf.headers["content-type"]).toBe("application/pdf");
@@ -398,6 +426,25 @@ describe("artifact HTTP routes", () => {
         );
         expect(overwritten.status).toBe(200);
         expect((yield* json(overwritten)).artifactId).toBe(photo.artifactId);
+        const reattach = h
+          .upload(
+            `projectId=family&path=uploads/photo.png&overwrite=1&threadId=${THREAD}&attachToThread=1`,
+            replacement,
+          )
+          .pipe(
+            Effect.flatMap((response) =>
+              json(response).pipe(
+                Effect.map((summary) => [response.status, summary.attachedThreadIds]),
+              ),
+            ),
+          );
+        expect(yield* reattach).toEqual([200, [THREAD]]);
+        expect(yield* reattach).toEqual([200, [THREAD]]);
+        const oversized = yield* h.upload(
+          "projectId=family&path=uploads/huge.bin",
+          new Uint8Array(PROVIDER_SEND_TURN_MAX_FILE_BYTES + 1),
+        );
+        expect(oversized.status).toBe(413);
         expect(new Uint8Array(yield* (yield* h.direct("uploads/photo.png")).arrayBuffer)).toEqual(
           replacement,
         );
