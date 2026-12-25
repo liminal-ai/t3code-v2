@@ -1,6 +1,8 @@
 // oxlint-disable t3code/no-mock-soup-in-tests -- fork suite written before upstream banned mocks in new tests (#53201), like the suites upstream allowlists.
-import { EnvironmentId, ProjectId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
@@ -99,7 +101,7 @@ vi.mock(import("~/components/chat/ThreadRelationshipsControl"), async (importOri
   const { ThreadDetailsSection } = await import("~/components/chat/ThreadDetailsSection");
   return {
     ...(await importOriginal()),
-    ThreadRelationshipsPanel: () => (
+    ThreadRelationshipsPanel: (() => (
       <ThreadDetailsSection
         headingId="lineage-heading"
         title="Lineage"
@@ -108,7 +110,7 @@ vi.mock(import("~/components/chat/ThreadRelationshipsControl"), async (importOri
       >
         <div style={{ height: 32 }}>Previous agents</div>
       </ThreadDetailsSection>
-    ),
+    )) as never,
   };
 });
 // The rows' own behavior has its own tests; here they only take the room they take in the app.

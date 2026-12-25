@@ -1,4 +1,4 @@
-import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, test } from "vite-plus/test";
 
 import { AGENT_THREAD_TAG, splitAgentThreads } from "./agentThreads";

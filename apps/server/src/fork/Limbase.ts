@@ -16,15 +16,15 @@ import {
   type Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
-  type ClaudeSettings,
   type CompactionProblem,
   type ForkSettingsError,
   type LimbaseCompaction,
   type LimbaseCompactionDefaults,
   type LimbaseCompactPolicy,
-  type OrchestrationV2ProviderThread,
   resolveLimbaseCompaction,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/forkSettings";
+import type { OrchestrationV2ProviderThread } from "@t3tools/contracts/orchestrationV2";
+import type { ClaudeSettings } from "@t3tools/contracts/settings";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -549,8 +549,8 @@ export const refuse = (
  * the prompt Resume sent before upstream resumed natively.
  */
 export const resumeTurnInput = (
-  input: ProviderAdapter.ProviderAdapterV2ResumeTurnInput,
-): ProviderAdapter.ProviderAdapterV2TurnInput => {
+  input: ProviderAdapter.ProviderAdapterResumeTurnInput,
+): ProviderAdapter.ProviderAdapterTurnInput => {
   if (input.providerThread.nativeMetadata?.limbaseThreadId === undefined) {
     return ProviderAdapter.resumeTurnInput(input);
   }

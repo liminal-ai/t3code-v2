@@ -1,7 +1,7 @@
 // oxlint-disable t3code/no-mock-soup-in-tests -- fork suite written before upstream banned mocks in new tests (#53201), like the suites upstream allowlists.
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { useSyncExternalStore } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -17,6 +17,7 @@ import {
   readEnvironmentServerConfigLoaded,
   useProjects,
   useQuietThreadShells,
+  useServerConfigEnvironmentIds,
   useServerConfigs,
   useThreadShell,
 } from "../state/entities";
@@ -170,6 +171,7 @@ function mockApp(threads: EnvironmentThreadShell[]) {
       ],
     ]),
   );
+  vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([environmentId]));
   showMenu.mockReset().mockResolvedValue(null);
   vi.mocked(readLocalApi).mockReturnValue({
     contextMenu: { show: showMenu, close: vi.fn() },

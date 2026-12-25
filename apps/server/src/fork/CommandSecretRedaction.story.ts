@@ -1,7 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
 
-import { Provider, Story, Thread } from "../orchestration-v2/story/Story.ts";
+import { Provider, Story, Thread } from "../../testkit/story/Story.ts";
 
 const TOKEN = "q9Vb3Kx7LmN2pR8sT4uW6yZ1aC5eG0hJ-_kMnOpQrSt";
 const SECRET = "4f1c2b8e9d7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c";

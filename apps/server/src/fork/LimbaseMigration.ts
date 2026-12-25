@@ -7,6 +7,12 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  PositiveInt,
+  type ProviderThreadId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts/baseSchemas";
+import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2InternalCommand,
@@ -17,13 +23,8 @@ import {
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2TurnItem,
   latestProviderTurnForAttempt,
-  PositiveInt,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type ProviderThreadId,
-  ThreadId,
-  TrimmedNonEmptyString,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
