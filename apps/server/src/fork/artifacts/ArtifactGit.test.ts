@@ -320,7 +320,16 @@ it.layer(layer)("ArtifactGit", (it) => {
         "index.html",
       ]);
       expect(yield* read(dir, "trip/index.html")).toBe("v1");
-      expect(pathLog(yield* git.readHistory(dir), "trip").length).toBe(3);
+      const log = pathLog(yield* git.readHistory(dir), "trip");
+      expect(log.map((entry) => entry.message)).toEqual([
+        `Restore trip from ${v1.slice(0, 7)}`,
+        "Snapshot uncommitted edits to trip before restore",
+        "v2",
+        "v1",
+      ]);
+      expect(
+        decoder.decode(yield* git.readFileAtRevision(dir, "trip/stray.tmp", log[1]?.sha ?? "")),
+      ).toBe("untracked");
       expect(
         yield* codeOf(
           git.restoreFromRevision({

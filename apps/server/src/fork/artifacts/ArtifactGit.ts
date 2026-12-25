@@ -366,6 +366,15 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
       }
     }
     if (present.length > 0) yield* git(input.projectDir, ["add", "-A", "--", ...present]);
+    return yield* commitStaged(input);
+  });
+
+  const commitStaged = Effect.fn("ArtifactGit.commitStaged")(function* (input: {
+    readonly projectDir: string;
+    readonly message: string;
+    readonly actor: ArtifactActor;
+    readonly artifactIds?: ReadonlyArray<string>;
+  }) {
     const staged = yield* run(input.projectDir, ["diff", "--cached", "--quiet"]);
     if (staged.exitCode === 0) return null;
     const name = sanitizeIdentity(input.actor.label);
@@ -557,6 +566,30 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
     }));
   });
 
+  /** Commits edits made on disk under `targetPath`, leaving any symlink out of history. */
+  const snapshotUncommitted = Effect.fn("ArtifactGit.snapshotUncommitted")(function* (input: {
+    readonly projectDir: string;
+    readonly targetPath: string;
+    readonly actor: ArtifactActor;
+    readonly artifactIds?: ReadonlyArray<string>;
+  }) {
+    if ((yield* uncommittedPaths(input.projectDir, [input.targetPath])).length === 0) return;
+    yield* git(input.projectDir, ["add", "-A", "--", input.targetPath]);
+    const links = text(
+      yield* git(input.projectDir, ["ls-files", "-s", "-z", "--", input.targetPath]),
+    )
+      .split("\u0000")
+      .filter((record) => record.startsWith(`${SYMLINK_MODE} `))
+      .map((record) => record.slice(record.indexOf("\t") + 1));
+    if (links.length > 0) yield* git(input.projectDir, ["reset", "-q", "--", ...links]);
+    yield* commitStaged({
+      projectDir: input.projectDir,
+      message: `Snapshot uncommitted edits to ${input.targetPath} before restore`,
+      actor: input.actor,
+      ...(input.artifactIds === undefined ? {} : { artifactIds: input.artifactIds }),
+    });
+  });
+
   const restoreFromRevision = Effect.fn("ArtifactGit.restoreFromRevision")(function* (input: {
     readonly projectDir: string;
     readonly sourcePath: string;
@@ -588,6 +621,7 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
     );
     const absoluteOf = (relativePath: string) =>
       path.join(input.projectDir, ...relativePath.split("/"));
+    yield* snapshotUncommitted(input);
     yield* fs
       .remove(absoluteOf(input.targetPath), { recursive: true, force: true })
       .pipe(Effect.mapError(toStorageError("Could not clear the current version")));

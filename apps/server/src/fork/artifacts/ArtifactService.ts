@@ -752,6 +752,17 @@ const make = Effect.gen(function* () {
     ctx: ProjectContext,
     relativePath: string,
   ) {
+    const segments = relativePath.split("/");
+    for (let depth = 1; depth < segments.length; depth += 1) {
+      const ancestor = segments.slice(0, depth).join("/");
+      const type = yield* lstatType(absoluteOf(ctx, ancestor));
+      if (Option.isNone(type)) break;
+      if (type.value === "Directory" || type.value === "SymbolicLink") continue;
+      return yield* new ArtifactError({
+        code: "already_exists",
+        message: `${ancestor} is a file, so nothing can go inside it.`,
+      });
+    }
     yield* assertContainedNoSymlinkEscape(ctx.dir, absoluteOf(ctx, relativePath), {
       forWrite: true,
     });
@@ -1163,6 +1174,7 @@ const make = Effect.gen(function* () {
             () =>
               Effect.gen(function* () {
                 const relativePath = yield* parseKeyPath(input.key);
+                yield* checkWritableTarget(ctx, relativePath);
                 const files = yield* git.listFilesAtRevision(ctx.dir, relativePath, sha);
                 return {
                   artifactId: null,

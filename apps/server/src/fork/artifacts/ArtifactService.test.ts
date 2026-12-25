@@ -558,6 +558,132 @@ it.effect("restores a whole site forward, dropping files the old version did not
   ),
 );
 
+it.effect("refuses to restore a deleted artifact over whatever now holds its path", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const report = yield* h.create("report.md", "# Report");
+      yield* h.service.delete({ projectId: FAMILY, key: report.key, actor: LEE });
+      const notes = yield* h.create("report.md/notes.md", "# Notes");
+      const trip = yield* h.site("trip", { "index.html": "<title>Trip</title>" });
+      yield* h.service.delete({ projectId: FAMILY, key: trip.key, actor: LEE });
+      const day1 = yield* h.create("trip/day1.md", "# Day 1");
+      const plan = yield* h.create("plans/day2.md", "# Day 2");
+      yield* h.service.delete({ projectId: FAMILY, key: plan.key, actor: LEE });
+      yield* h.fs.remove(h.onDisk("family", "plans"), { recursive: true });
+      yield* h.writeOutOfBand("plans", "a plain file");
+      const headBefore = yield* h.gitText("family", ["rev-parse", "HEAD"]);
+
+      for (const [key, revision] of [
+        ["path:report.md", report.revision],
+        ["path:trip", trip.revision],
+        ["path:plans/day2.md", plan.revision],
+      ] as const) {
+        expect(
+          yield* codeOf(h.service.restore({ projectId: FAMILY, key, revision, actor: LEE })),
+        ).toBe("already_exists");
+      }
+
+      expect((yield* h.service.get({ projectId: FAMILY, key: notes.key })).content).toBe("# Notes");
+      expect((yield* h.service.get({ projectId: FAMILY, key: day1.key })).content).toBe("# Day 1");
+      expect(yield* h.fs.readFileString(h.onDisk("family", "plans"))).toBe("a plain file");
+      expect(h.paths((yield* h.listAll()).items)).toEqual([
+        "plans",
+        "report.md/notes.md",
+        "trip/day1.md",
+      ]);
+      expect(yield* h.gitText("family", ["rev-parse", "HEAD"])).toBe(headBefore);
+    }),
+  ),
+);
+
+it.effect("commits edits made outside T3 before restoring over them, and never a symlink", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const messages = (key: string) =>
+        h.service
+          .history({ projectId: FAMILY, key })
+          .pipe(Effect.map((entries) => entries.map((entry) => entry.message)));
+
+      const doc = yield* h.create("doc.md", "# Doc\nv1");
+      yield* h.writeOutOfBand("doc.md", "# Doc\nedited outside");
+      const restoredDoc = yield* h.service.restore({
+        projectId: FAMILY,
+        key: doc.key,
+        revision: doc.revision,
+        actor: LEE,
+      });
+      expect((yield* h.service.get({ projectId: FAMILY, key: doc.key })).content).toBe("# Doc\nv1");
+      expect(yield* messages(doc.key)).toEqual([
+        `Restore doc.md from ${doc.revision.slice(0, 7)}`,
+        "Snapshot uncommitted edits to doc.md before restore",
+        "Create doc.md",
+      ]);
+      const docHistory = yield* h.service.history({ projectId: FAMILY, key: doc.key });
+      expect(docHistory[0]?.sha).toBe(restoredDoc.revision);
+      const docSnapshot = docHistory[1]?.sha ?? "";
+      expect(
+        (yield* h.service.get({ projectId: FAMILY, key: doc.key, revision: docSnapshot })).content,
+      ).toBe("# Doc\nedited outside");
+
+      const trip = yield* h.site("trip", { "index.html": "<title>One</title>" });
+      yield* h.writeOutOfBand("trip/index.html", "<title>Edited</title>");
+      yield* h.writeOutOfBand("trip/extra.js", "console.log('extra')");
+      yield* h.fs.symlink("../doc.md", h.onDisk("family", "trip/leak.md"));
+      yield* h.service.restore({
+        projectId: FAMILY,
+        key: trip.key,
+        revision: trip.revision,
+        actor: LEE,
+      });
+      expect(yield* h.fs.readDirectory(h.onDisk("family", "trip"))).toEqual(["index.html"]);
+      expect(yield* h.fs.readFileString(h.onDisk("family", "trip/index.html"))).toBe(
+        "<title>One</title>",
+      );
+      expect(yield* messages(trip.key)).toEqual([
+        `Restore trip from ${trip.revision.slice(0, 7)}`,
+        "Snapshot uncommitted edits to trip before restore",
+        "Create trip",
+      ]);
+      const tripSnapshot =
+        (yield* h.service.history({ projectId: FAMILY, key: trip.key }))[1]?.sha ?? "";
+      const atSnapshot = (relativePath: string) =>
+        h.service
+          .readSiteFile({ projectId: FAMILY, key: trip.key, relativePath, revision: tripSnapshot })
+          .pipe(Effect.map((file) => file.content));
+      expect(yield* atSnapshot("index.html")).toBe("<title>Edited</title>");
+      expect(yield* atSnapshot("extra.js")).toBe("console.log('extra')");
+      expect(
+        yield* h.gitText("family", ["ls-tree", "-r", "--name-only", tripSnapshot, "--", "trip"]),
+      ).toBe("trip/extra.js\ntrip/index.html");
+      expect(yield* h.gitText("family", ["log", "--format=%H", "--", "trip/leak.md"])).toBe("");
+
+      const clean = yield* h.create("clean.md", "# Clean");
+      yield* h.service.restore({
+        projectId: FAMILY,
+        key: clean.key,
+        revision: clean.revision,
+        actor: LEE,
+      });
+      expect(yield* messages(clean.key)).toEqual(["Create clean.md"]);
+      yield* h.service.update({ projectId: FAMILY, key: clean.key, content: "v2", actor: LEE });
+      yield* h.service.restore({
+        projectId: FAMILY,
+        key: clean.key,
+        revision: clean.revision,
+        actor: LEE,
+      });
+      expect(yield* messages(clean.key)).toEqual([
+        `Restore clean.md from ${clean.revision.slice(0, 7)}`,
+        "Update clean.md",
+        "Create clean.md",
+      ]);
+      expect(yield* h.gitText("family", ["status", "--porcelain"])).toBe("");
+    }),
+  ),
+);
+
 it.effect(
   "pages through every artifact, and filters by title, path, description, kind, and folder",
   () =>

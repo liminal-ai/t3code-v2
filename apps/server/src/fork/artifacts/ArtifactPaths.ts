@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import type * as PlatformError from "effect/PlatformError";
 
 const META_DIR = ".t3-artifacts";
@@ -87,12 +88,18 @@ export const toStorageError = (message: string) => (cause: unknown) =>
     cause,
   });
 
+/** A path below a plain file (ENOTDIR) does not exist either. */
+const isAbsent = (error: PlatformError.PlatformError) =>
+  error.reason._tag === "NotFound" ||
+  (error.reason._tag === "BadResource" &&
+    Predicate.hasProperty(error.reason.cause, "code") &&
+    error.reason.cause.code === "ENOTDIR");
+
 const lstatOption = (fs: FileSystem.FileSystem, target: string) =>
   fs.lstat(target).pipe(
     Effect.asSome,
     Effect.catchTags({
-      PlatformError: (error) =>
-        error.reason._tag === "NotFound" ? Effect.succeedNone : Effect.fail(error),
+      PlatformError: (error) => (isAbsent(error) ? Effect.succeedNone : Effect.fail(error)),
     }),
   );
 
