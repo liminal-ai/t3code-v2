@@ -348,9 +348,64 @@ NodeTest.test("rows come from what the release enables, plus every instance prod
 });
 
 NodeTest.test("a Pi instance gets a proof model without --model", () => {
-  NodeAssert.equal(DRIVERS.pi.model, "anthropic/claude-haiku-5-5");
+  NodeAssert.equal(DRIVERS.pi.model, "default");
   const [row] = planRows([provider("pi", "pi")], [provider("pi", "pi")], prod);
-  NodeAssert.deepEqual([row.model, row.error], ["anthropic/claude-haiku-5-5", undefined]);
+  NodeAssert.deepEqual([row.model, row.error], ["default", undefined]);
+});
+
+const piProd = {
+  providerInstances: {
+    pi: {
+      driver: "pi",
+      enabled: true,
+      environment: [
+        { name: "PI_CODING_AGENT_DIR", value: "/prod/pi-agent", sensitive: false },
+        { name: "MEMBASE_HOME", value: "/prod/limbase/cloud/home", sensitive: false },
+      ],
+    },
+    piBlank: {
+      driver: "pi",
+      environment: [{ name: "MEMBASE_HOME", value: "  ", sensitive: false }],
+    },
+  },
+};
+
+NodeTest.test("a MEMBASE_HOME environment entry moves to the lane, other entries stay", () => {
+  const before = structuredClone(piProd);
+  const copy = copySettings(piProd, scratch);
+  NodeAssert.deepEqual(copy.providerInstances.pi.environment, [
+    { name: "PI_CODING_AGENT_DIR", value: "/prod/pi-agent", sensitive: false },
+    { name: "MEMBASE_HOME", value: "/scratch/lane/home", sensitive: false },
+  ]);
+  NodeAssert.equal(copy.providerInstances.pi.enabled, true);
+  NodeAssert.deepEqual(copy.providerInstances.piBlank, piProd.providerInstances.piBlank);
+  NodeAssert.deepEqual(piProd, before, "input is not mutated");
+  NodeAssert.deepEqual(copyProblems(piProd, copy), []);
+});
+
+NodeTest.test("a copy that leaves MEMBASE_HOME on prod or changes another variable fails", () => {
+  const copy = copySettings(piProd, scratch);
+  const leaked = structuredClone(copy);
+  leaked.providerInstances.pi.environment[1].value = "/prod/limbase/cloud/home";
+  NodeAssert.deepEqual(copyProblems(piProd, leaked), [
+    "pi: environment.MEMBASE_HOME still points at prod",
+  ]);
+  const dropped = structuredClone(copy);
+  dropped.providerInstances.pi.environment.pop();
+  NodeAssert.deepEqual(copyProblems(piProd, dropped), [
+    "pi: environment changed",
+    "pi: environment.MEMBASE_HOME missing",
+  ]);
+  const edited = structuredClone(copy);
+  edited.providerInstances.pi.environment[0].value = "/elsewhere";
+  edited.providerInstances.piBlank.environment[0].value = "/scratch/lane/home";
+  NodeAssert.deepEqual(copyProblems(piProd, edited), [
+    "pi: environment.PI_CODING_AGENT_DIR changed",
+    "piBlank: environment.MEMBASE_HOME changed",
+  ]);
+  NodeAssert.deepEqual(copyProblems(piProd, { ...piProd }), [
+    "pi: environment.MEMBASE_HOME still points at prod",
+  ]);
 });
 
 const status = (driver, probe, enabled = true) => ({

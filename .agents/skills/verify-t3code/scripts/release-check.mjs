@@ -68,7 +68,7 @@ export const DRIVERS = {
     ],
   },
   muse: { model: "muse-ember-1.0" },
-  pi: { model: "anthropic/claude-haiku-5-5" },
+  pi: { model: "default" },
 };
 
 const isLimbase = (instance) =>
@@ -76,16 +76,31 @@ const isLimbase = (instance) =>
 
 const blank = (value) => !value?.trim();
 
-export function copySettings(prod, { codexHome, codexShadowHome, limbaseHome }) {
+const isMembaseHome = (entry) => entry?.name === "MEMBASE_HOME" && !blank(entry.value);
+
+const hasMembaseHomeEnv = (instance) =>
+  Array.isArray(instance.environment) && instance.environment.some(isMembaseHome);
+
+const usesLimbase = (instance) => isLimbase(instance) || hasMembaseHomeEnv(instance);
+
+function copyConfig(id, instance, { codexHome, codexShadowHome, limbaseHome }) {
+  if (instance.driver === "codex") {
+    const config = { ...instance.config, homePath: codexHome(id) };
+    if (!blank(instance.config?.shadowHomePath)) config.shadowHomePath = codexShadowHome(id);
+    return { ...instance, config };
+  }
+  if (isLimbase(instance)) return { ...instance, config: { ...instance.config, limbaseHome } };
+  return instance;
+}
+
+export function copySettings(prod, scratch) {
   const instances = Object.entries(prod.providerInstances ?? {}).map(([id, instance]) => {
-    if (instance.driver === "codex") {
-      const config = { ...instance.config, homePath: codexHome(id) };
-      if (!blank(instance.config?.shadowHomePath)) config.shadowHomePath = codexShadowHome(id);
-      return [id, { ...instance, config }];
-    }
-    if (isLimbase(instance))
-      return [id, { ...instance, config: { ...instance.config, limbaseHome } }];
-    return [id, instance];
+    const copy = copyConfig(id, instance, scratch);
+    if (!hasMembaseHomeEnv(instance)) return [id, copy];
+    const environment = instance.environment.map((entry) =>
+      isMembaseHome(entry) ? { ...entry, value: scratch.limbaseHome } : entry,
+    );
+    return [id, { ...copy, environment }];
   });
   return { ...prod, ...SAFETY_SETTINGS, providerInstances: Object.fromEntries(instances) };
 }
@@ -99,7 +114,10 @@ export function copyProblems(prod, copy) {
       continue;
     }
     for (const key of new Set([...Object.keys(source), ...Object.keys(copied)])) {
-      if (key !== "config" && JSON.stringify(source[key]) !== JSON.stringify(copied[key])) {
+      if (key === "config") continue;
+      if (key === "environment" && Array.isArray(source.environment)) {
+        problems.push(...environmentProblems(id, source.environment, copied.environment));
+      } else if (JSON.stringify(source[key]) !== JSON.stringify(copied[key])) {
         problems.push(`${id}: ${key} changed`);
       }
     }
@@ -115,6 +133,25 @@ export function copyProblems(prod, copy) {
     if (source.driver === "codex" && !copied.config?.homePath)
       problems.push(`${id}: config.homePath missing`);
   }
+  return problems;
+}
+
+function environmentProblems(id, source, copied) {
+  const after = Array.isArray(copied) ? copied : [];
+  const problems = after.length === source.length ? [] : [`${id}: environment changed`];
+  source.forEach((entry, index) => {
+    const next = after[index];
+    if (!isMembaseHome(entry)) {
+      if (JSON.stringify(entry) !== JSON.stringify(next))
+        problems.push(`${id}: environment.${entry?.name} changed`);
+    } else if (!isMembaseHome(next)) {
+      problems.push(`${id}: environment.MEMBASE_HOME missing`);
+    } else if (next.value === entry.value) {
+      problems.push(`${id}: environment.MEMBASE_HOME still points at prod`);
+    } else if (JSON.stringify({ ...next, value: entry.value }) !== JSON.stringify(entry)) {
+      problems.push(`${id}: environment.MEMBASE_HOME changed`);
+    }
+  });
   return problems;
 }
 
@@ -825,7 +862,7 @@ async function pre(options) {
   const rows = [];
   const facts = [
     `Release \`${name}\`, t3 sha256 \`${sha256(NodeFS.readFileSync(t3))}\``,
-    `Settings copied from \`${prodSettingsPath}\` with every provider instance kept, codex homes and shadow homes moved to scratch, Limbase homes moved to a throwaway lane`,
+    `Settings copied from \`${prodSettingsPath}\` with every provider instance kept, codex homes and shadow homes moved to scratch, Limbase homes and \`MEMBASE_HOME\` moved to a throwaway lane`,
   ];
   try {
     const { expected, prodRuntimes } = await withHostSession(
@@ -872,7 +909,7 @@ async function pre(options) {
     );
 
     let laneError;
-    if (Object.values(prod.providerInstances ?? {}).some(isLimbase)) {
+    if (Object.values(prod.providerInstances ?? {}).some(usesLimbase)) {
       try {
         await startLimbaseLane(laneDir, name, teardown);
       } catch (error) {
@@ -936,7 +973,7 @@ async function pre(options) {
     facts.push(probeFact(probe));
     rows.push(...addSkillReads(planRows(expected, providers, settings, models), probe));
     for (const row of rows) {
-      if (laneError && isLimbase(settings.providerInstances?.[row.instance] ?? {}))
+      if (laneError && usesLimbase(settings.providerInstances?.[row.instance] ?? {}))
         row.error = laneError;
       row.error ??= unstaged.get(row.instance);
       const runtime = releaseRuntimes.get(row.instance);
