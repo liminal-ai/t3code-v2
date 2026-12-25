@@ -3,7 +3,10 @@
  * every thread in it, worktree threads included. An instance's own `TMPDIR` wins. A missing or
  * unwritable root gives no directory and logs why once, and nothing here fails a launch.
  */
-import type { ProviderInstanceEnvironment, ProviderInstanceId } from "@t3tools/contracts";
+import type {
+  ProviderInstanceEnvironment,
+  ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

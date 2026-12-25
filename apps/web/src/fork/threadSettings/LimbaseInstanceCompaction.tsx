@@ -1,11 +1,11 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
-import {
-  AuthProvidersManageScope,
-  type EnvironmentId,
-  type LimbaseCompactionInstanceView,
-  type LimbaseCompactionPatch,
-  type ProviderInstanceId,
-} from "@t3tools/contracts";
+import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type {
+  LimbaseCompactionInstanceView,
+  LimbaseCompactionPatch,
+} from "@t3tools/contracts/fork/forkSettings";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 import { SettingsRow } from "../../components/settings/settingsLayout";
 import { useEnvironmentScope } from "../../state/session";

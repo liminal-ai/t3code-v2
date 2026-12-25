@@ -12,8 +12,6 @@ import {
   MessageId,
   NodeId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
   RunId,
@@ -21,11 +19,14 @@ import {
   ScheduledTaskId,
   ThreadId,
   TurnItemId,
-  type ModelSelection,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2Run,
-  type ServerSettings as ServerSettingsShape,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerSettings as ServerSettingsShape } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -35,12 +36,12 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
-import { FetchHttpClient } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
-import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -49,7 +50,7 @@ import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenanc
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderRuntimeRecoveryService from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
-import * as ProviderTurnStartServiceTestkit from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
+import * as ProviderTurnStartFixtures from "../../testkit/ProviderTurnStartFixtures.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -74,22 +75,22 @@ const projectId = ProjectId.make("project:held-queue");
 const projectOff = ProjectId.make("project:held-queue-off");
 
 interface StartedTurn {
-  readonly turn: ProviderAdapter.ProviderAdapterV2TurnInput;
-  readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>;
+  readonly turn: ProviderAdapter.ProviderAdapterTurnInput;
+  readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterEvent>;
 }
 
 const makeAdapter = (cwd: string) => {
   const started: Array<StartedTurn> = [];
   const control = { failStarts: 0 };
-  const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+  const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
     instanceId,
     driver,
-    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (input) =>
       Effect.gen(function* () {
         const now = yield* DateTime.now;
-        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         return {
           instanceId,
           driver,
@@ -101,7 +102,7 @@ const makeAdapter = (cwd: string) => {
             status: "ready",
             cwd,
             model: modelSelection.model,
-            capabilities: CodexProviderCapabilitiesV2,
+            capabilities: CodexProviderCapabilities,
             createdAt: now,
             updatedAt: now,
             lastError: null,
@@ -190,7 +191,7 @@ const layerCheckpointStoreTest = CheckpointStore.layer.pipe(
 );
 
 const layerTest = (
-  adapter: ProviderAdapter.ProviderAdapterV2["Service"],
+  adapter: ProviderAdapter.ProviderAdapter["Service"],
   settings: Partial<ServerSettingsShape> = {},
 ) => {
   const providerInstance = {
@@ -232,7 +233,7 @@ const layerTest = (
     Layer.provide(layerServerConfig),
     Layer.provide(layerProviderInstances),
     Layer.provide(ModelManifest.layerTest),
-    Layer.provide(ProviderTurnStartServiceTestkit.layer),
+    Layer.provide(ProviderTurnStartFixtures.layer),
     Layer.provide(layerPlatformTest),
   );
 };
@@ -1462,8 +1463,8 @@ it.effect(
     ),
 );
 
-it.effect.each([false, true])(
-  "resumes after event pruning and another restart (pruned: %s)",
+it.effect.each(["unpruned", "online", "offline"] as const)(
+  "resumes after event pruning and another restart (%s)",
   (prune) =>
     withHarness(`prune-restart-${prune}`, ({ cwd, started }) =>
       Effect.gen(function* () {
@@ -1481,8 +1482,10 @@ it.effect.each([false, true])(
         );
         yield* maintenance.pruneEventStore();
         yield* TestClock.adjust("2 days");
-        if (prune) {
-          const result = yield* maintenance.pruneEventStore();
+        if (prune !== "unpruned") {
+          const result = yield* maintenance.pruneEventStore(Effect.void, {
+            offline: prune === "offline",
+          });
           assert.isAbove(result.deletedEventCount, 0);
         }
         yield* Fiber.interrupt(firstScan);

@@ -2,13 +2,10 @@ import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { request } from "@t3tools/client-runtime/rpc";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import {
-  type EnvironmentId,
-  FORK_SETTINGS_WS_METHODS,
-  type ProviderInstanceId,
-  type ServerSettings,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { FORK_SETTINGS_WS_METHODS } from "@t3tools/contracts/fork/forkSettings";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 import {
   type AtomCommandResult,
   createEnvironmentRpcCommand,
@@ -17,7 +14,8 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useContext } from "react";
 
 import { connectionAtomRuntime } from "../../connection/runtime";

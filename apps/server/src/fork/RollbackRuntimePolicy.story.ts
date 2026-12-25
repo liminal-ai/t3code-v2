@@ -1,9 +1,9 @@
 import { describe, it } from "@effect/vitest";
 
-import { Provider, Story, Thread } from "../orchestration-v2/story/Story.ts";
+import { Provider, Story, Thread } from "../../testkit/story/Story.ts";
 
 // Codex ignores `config` when it resumes an unloaded thread for a rollback, so the adapter needs
-// the thread's own policy to send its project TMPDIR (ProjectTmpDir.ts, CodexAdapterV2.ts).
+// the thread's own policy to send its project TMPDIR (ProjectTmpDir.ts, CodexAdapter.ts).
 describe("Fork: a rollback carries the thread's runtime policy", () => {
   const story = Story.make({ name: "rollback-runtime-policy" });
 

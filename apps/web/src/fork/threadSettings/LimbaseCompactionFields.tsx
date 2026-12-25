@@ -5,7 +5,7 @@ import {
   type LimbaseCompactionPatch,
   parseTokenAmount,
   patchLimbaseCompaction,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/forkSettings";
 import { useState } from "react";
 
 import { cn } from "../../lib/utils";

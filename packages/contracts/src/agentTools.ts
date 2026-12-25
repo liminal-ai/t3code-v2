@@ -118,6 +118,8 @@ export type McpServerConfig = typeof McpServerConfig.Type;
 export const McpServerProjectOverride = Schema.Struct({
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   transport: Schema.optionalKey(McpServerTransport),
+  /** Whether the project's own command server starts with every session. Unset follows `eagerMcpServers`. */
+  eager: Schema.optionalKey(Schema.Boolean),
 });
 export type McpServerProjectOverride = typeof McpServerProjectOverride.Type;
 
@@ -160,6 +162,10 @@ export type ThreadToolOverrides = typeof ThreadToolOverrides.Type;
 export interface ResolvedMcpServer {
   readonly name: McpServerName;
   readonly transport: McpServerTransport;
+  /** A command server that starts with every session, not on first use. */
+  readonly eager?: boolean;
+  /** T3 withheld this client's secret, so only T3 may sign the client in. */
+  readonly gatewayOnlyOAuth?: true;
 }
 
 /** Variables as a provider needs them; a redacted value that never materialized is dropped. */

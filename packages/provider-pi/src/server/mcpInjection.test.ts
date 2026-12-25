@@ -1,10 +1,7 @@
 import { assert, describe, expect, it } from "@effect/vitest";
-import {
-  EnvironmentId,
-  ProviderInstanceId,
-  ThreadId,
-  type ResolvedMcpServer,
-} from "@t3tools/contracts";
+import type { ResolvedMcpServer } from "@t3tools/contracts/agentTools";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 import {
   T3_MCP_BEARER_ENV,
@@ -257,6 +254,8 @@ describe("acquirePiMcpServersFile", () => {
         Effect.gen(function* () {
           const file = yield* acquirePiMcpServersFile(cacheDir, servers);
           assert.isDefined(file);
+          const path = yield* NodePath.Path;
+          assert.equal((yield* fs.stat(path.dirname(file!))).mode & 0o777, 0o700);
           assert.equal((yield* fs.stat(file!)).mode & 0o777, 0o600);
           assert.deepEqual(JSON.parse(yield* fs.readFileString(file!)), {
             linear: {
@@ -302,10 +301,21 @@ describe("acquirePiMcpServersFile", () => {
           { clientId: "confidential", clientSecret: secret },
           { clientId: "issuer-only", issuer: "https://auth.example.test" },
         ] as const
-      ).map((oauth) => ({
-        name: oauth.clientId,
-        transport: { type: "http", url: "https://mcp.example.test/mcp", headers: [], oauth },
-      }));
+      )
+        .map((oauth): ResolvedMcpServer => ({
+          name: oauth.clientId,
+          transport: { type: "http", url: "https://mcp.example.test/mcp", headers: [], oauth },
+        }))
+        .concat({
+          name: "withheld-secret",
+          gatewayOnlyOAuth: true,
+          transport: {
+            type: "http",
+            url: "https://mcp.example.test/mcp",
+            headers: [],
+            oauth: { clientId: "withheld-secret" },
+          },
+        });
       const text = yield* Effect.scoped(
         Effect.gen(function* () {
           const file = yield* acquirePiMcpServersFile(cacheDir, oauthServers);
@@ -318,6 +328,7 @@ describe("acquirePiMcpServersFile", () => {
         pinned: entry,
         confidential: entry,
         "issuer-only": entry,
+        "withheld-secret": entry,
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );

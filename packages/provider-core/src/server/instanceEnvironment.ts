@@ -1,11 +1,11 @@
-import type { ProviderInstanceEnvironment } from "@t3tools/contracts";
+import type { ProviderInstanceEnvironment } from "@t3tools/contracts/providerInstance";
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { vendorCliInstallDirectories } from "@t3tools/shared/vendorCliInstall";
 import * as Effect from "effect/Effect";
 
 import { expandHomeVariable } from "./pathExpansion.ts";
-import type { ProviderAdapterV2RuntimePolicy } from "./ProviderAdapter.ts";
+import type { ProviderAdapterRuntimePolicy } from "./ProviderAdapter.ts";
 
 /**
  * Appends the vendor CLI install folders after PATH's own entries, so a CLI T3 Code just installed
@@ -74,7 +74,7 @@ export const mergeProviderInstanceEnvironment = Effect.fn(function* (
 /** Points the agent's `TMPDIR` at its project's `.pstack/tmp/` when the runtime policy names one. */
 export function withProjectTmpDir<Env extends Readonly<Record<string, string | undefined>>>(
   environment: Env,
-  runtimePolicy: Pick<ProviderAdapterV2RuntimePolicy, "projectTmpDir"> | undefined,
+  runtimePolicy: Pick<ProviderAdapterRuntimePolicy, "projectTmpDir"> | undefined,
 ): Env {
   const projectTmpDir = runtimePolicy?.projectTmpDir;
   return projectTmpDir === undefined ? environment : { ...environment, TMPDIR: projectTmpDir };
