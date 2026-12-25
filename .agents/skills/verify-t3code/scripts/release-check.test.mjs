@@ -23,6 +23,7 @@ import {
   planRows,
   providerChecking,
   renderTable,
+  runAndArchive,
   runTurns,
   SAFETY_SETTINGS,
   serverEnv,
@@ -538,10 +539,371 @@ NodeTest.test("an archive failure fails its own row with the reason", async () =
   });
   NodeAssert.match(
     renderTable(rows),
-    /\| a \|.*\| FAIL \| pong \(archive failed: socket closed\) \| t-a \| no \|/,
+    /\| a \|.*\| FAIL \| pong \(archive failed: socket closed; still visible after archive: t-a\) \| t-a \| no \|/,
   );
   NodeAssert.ok(!passed(rows));
 });
+
+const shell = (id, parentThreadId = null) => ({
+  id,
+  lineage: { parentThreadId, rootThreadId: "root" },
+});
+
+const fakeServer = (threads, alreadyArchived = []) => {
+  const archived = new Set(alreadyArchived);
+  const parentOf = (id) => threads.find((t) => t.id === id)?.lineage.parentThreadId ?? null;
+  return {
+    archived,
+    archive: async (id) => archived.add(id),
+    show: async (id) => ({
+      thread: { id, archived: archived.has(id), parentThreadId: parentOf(id) },
+    }),
+    family: async () => threads.filter((t) => !archived.has(t.id)),
+  };
+};
+
+NodeTest.test(
+  "child threads of this run's threads are archived with them, and their relatives are not",
+  async () => {
+    const server = fakeServer([
+      shell("root"),
+      shell("t-a", "root"),
+      shell("sub-1", "t-a"),
+      shell("sub-2", "sub-1"),
+      shell("sibling", "root"),
+      shell("niece", "sibling"),
+    ]);
+    const rows = [{ instance: "a", check: "pong" }];
+    const facts = [];
+    const turn = { code: 0, stdout: '{"threadId":"t-a","status":"completed","reply":"pong"}\n' };
+    await runAndArchive(rows, facts, async () => turn, {
+      ...server,
+      title: () => "",
+      list: async () => [
+        { threadId: "t-a", title: "" },
+        { threadId: "control", title: "release-check other a pong" },
+      ],
+    });
+    NodeAssert.deepEqual([...server.archived].sort(), ["sub-1", "sub-2", "t-a"]);
+    NodeAssert.ok(passed(rows));
+    NodeAssert.deepEqual(facts, [
+      "Left alone 1 unarchived threads this run did not start: control",
+      "Archived 3 threads this run started, hidden from the inbox and not deleted: t-a, sub-1, sub-2",
+    ]);
+  },
+);
+
+NodeTest.test(
+  "an active grandchild under an already archived child is archived, and its relatives are not",
+  async () => {
+    const server = fakeServer(
+      [
+        shell("root"),
+        shell("t-a", "root"),
+        shell("sub-1", "t-a"),
+        shell("sub-2", "sub-1"),
+        shell("sibling", "root"),
+        shell("niece", "sibling"),
+      ],
+      ["sub-1"],
+    );
+    const rows = [{ instance: "a", threadId: "t-a", pass: true }];
+    await archiveOwn(rows, { ...server, title: () => "", list: async () => [] });
+    NodeAssert.deepEqual([...server.archived].sort(), ["sub-1", "sub-2", "t-a"]);
+    NodeAssert.deepEqual(rows[0].children, ["sub-2"]);
+    NodeAssert.equal(rows[0].archived, true);
+    NodeAssert.ok(passed(rows));
+  },
+);
+
+NodeTest.test(
+  "an unreadable archived parent fails the row instead of skipping its child",
+  async () => {
+    const server = fakeServer(
+      [shell("t-a"), shell("sub-1", "t-a"), shell("sub-2", "sub-1")],
+      ["sub-1"],
+    );
+    const rows = [{ instance: "a", threadId: "t-a", pass: true }];
+    await archiveOwn(rows, {
+      ...server,
+      show: async (id) => {
+        if (id === "sub-1") throw new Error("thread show timed out");
+        return server.show(id);
+      },
+      title: () => "",
+      list: async () => [],
+    });
+    NodeAssert.equal(rows[0].archived, false);
+    NodeAssert.equal(
+      rows[0].error,
+      "(ancestry unresolved: sub-2: parent sub-1 unreadable: thread show timed out)",
+    );
+    NodeAssert.ok(!passed(rows));
+  },
+);
+
+NodeTest.test("a child archive failure still names every thread left visible", async () => {
+  const server = fakeServer([shell("t-a"), shell("sub-1", "t-a"), shell("sub-2", "sub-1")]);
+  const rows = [{ instance: "a", threadId: "t-a", pass: true, reply: "pong" }];
+  await archiveOwn(rows, {
+    ...server,
+    archive: async (id) => {
+      if (id === "sub-1") throw new Error("has running delegated tasks");
+    },
+    title: () => "",
+    list: async () => [],
+  });
+  NodeAssert.equal(
+    rows[0].error,
+    "pong (archive failed: sub-1: has running delegated tasks; still visible after archive: t-a, sub-1, sub-2)",
+  );
+  NodeAssert.match(
+    renderTable(rows),
+    /still visible after archive: t-a, sub-1, sub-2\) \| t-a \| no \|/,
+  );
+  NodeAssert.ok(!passed(rows));
+});
+
+NodeTest.test("a long archive error never hides an unresolved thread id", async () => {
+  const server = fakeServer([
+    shell("parent"),
+    shell("child", "parent"),
+    shell("grandchild", "child"),
+  ]);
+  const rows = [{ instance: "a", threadId: "parent", pass: true, reply: "pong" }];
+  const facts = await archiveOwn(rows, {
+    ...server,
+    archive: async (id) => {
+      if (id === "child") throw new Error(`has running delegated tasks ${"x".repeat(330)}`);
+    },
+    title: () => "",
+    list: async () => [],
+  });
+  NodeAssert.doesNotMatch(renderTable(rows), /grandchild/);
+  NodeAssert.deepEqual(facts, [
+    "Still visible after archive (unresolved): parent, child, grandchild",
+  ]);
+});
+
+NodeTest.test("a failed family discovery still archives the root and fails the row", async () => {
+  const server = fakeServer([shell("parent")]);
+  const rows = [{ instance: "a", threadId: "parent", pass: true, reply: "pong" }];
+  let calls = 0;
+  const facts = await archiveOwn(rows, {
+    ...server,
+    family: async (id) => {
+      calls += 1;
+      if (calls === 1) throw new Error("getThreadFamily timed out");
+      return server.family(id);
+    },
+    title: () => "",
+    list: async () => [],
+  });
+  NodeAssert.deepEqual([...server.archived], ["parent"]);
+  NodeAssert.equal(rows[0].archived, false);
+  NodeAssert.equal(rows[0].error, "pong (family discovery failed: getThreadFamily timed out)");
+  NodeAssert.deepEqual(facts, [
+    "Child threads not found because family discovery failed for: parent (getThreadFamily timed out)",
+  ]);
+  NodeAssert.ok(!passed(rows));
+});
+
+NodeTest.test(
+  "a failed archive check keeps earlier archive errors and unverified ids",
+  async () => {
+    const server = fakeServer([
+      shell("parent"),
+      shell("child", "parent"),
+      shell("grandchild", "child"),
+    ]);
+    const rows = [{ instance: "a", threadId: "parent", pass: true, reply: "pong" }];
+    const facts = await archiveOwn(rows, {
+      ...server,
+      archive: async (id) => {
+        if (id === "grandchild") throw new Error("archive request failed");
+        server.archived.add(id);
+      },
+      show: async () => {
+        throw new Error("thread show failed");
+      },
+      family: async () => {
+        if (server.archived.size > 0) throw new Error("thread family failed");
+        return server.family();
+      },
+      title: () => "",
+      list: async () => [],
+    });
+    NodeAssert.equal(
+      rows[0].error,
+      "pong (archive failed: grandchild: archive request failed; archive check failed: thread show failed; family check failed: thread family failed)",
+    );
+    NodeAssert.deepEqual(facts, [
+      "Still visible after archive (unresolved): parent, child, grandchild",
+    ]);
+    NodeAssert.ok(!passed(rows));
+  },
+);
+
+NodeTest.test("a child thread still visible after archiving fails its row by id", async () => {
+  const server = fakeServer([shell("t-a"), shell("sub-1", "t-a")]);
+  const rows = [{ instance: "a", threadId: "t-a", pass: true }];
+  await archiveOwn(rows, {
+    ...server,
+    archive: async (id) => id !== "sub-1" && server.archived.add(id),
+    title: () => "",
+    list: async () => [],
+  });
+  NodeAssert.equal(rows[0].archived, false);
+  NodeAssert.equal(rows[0].error, "(still visible after archive: sub-1)");
+  NodeAssert.ok(!passed(rows));
+});
+
+NodeTest.test("a child that will not archive still lets its parent archive", async () => {
+  const server = fakeServer([shell("t-a"), shell("sub-1", "t-a"), shell("sub-2", "sub-1")]);
+  const rows = [{ instance: "a", threadId: "t-a", pass: true, reply: "pong" }];
+  await archiveOwn(rows, {
+    ...server,
+    archive: async (id) => {
+      if (id === "sub-1") throw new Error("has running delegated tasks");
+      server.archived.add(id);
+    },
+    title: () => "",
+    list: async () => [],
+  });
+  NodeAssert.deepEqual([...server.archived], ["sub-2", "t-a"]);
+  NodeAssert.equal(
+    rows[0].error,
+    "pong (archive failed: sub-1: has running delegated tasks; still visible after archive: sub-1)",
+  );
+  NodeAssert.ok(!passed(rows));
+});
+
+NodeTest.test("a failed thread list fails a started row whose thread was never found", async () => {
+  const title = (row) => `release-check n1 ${row.instance} pong`;
+  const rows = [
+    { instance: "a", started: true, pass: false, error: "no reply within 240 s" },
+    { instance: "b", pass: false, error: "not enabled on this host" },
+  ];
+  await archiveOwn(rows, {
+    ...fakeServer([]),
+    title,
+    list: async () => {
+      throw new Error("ssh: connect refused");
+    },
+  });
+  NodeAssert.equal(
+    rows[0].error,
+    'no reply within 240 s (not archived: thread list failed, so its thread "release-check n1 a pong" was not found)',
+  );
+  NodeAssert.equal(rows[1].error, "not enabled on this host");
+  NodeAssert.deepEqual(
+    [rows[2].instance, rows[2].error],
+    ["(thread list)", "ssh: connect refused"],
+  );
+  NodeAssert.ok(!passed(rows));
+});
+
+NodeTest.test("a turn that throws still archives the threads already started", async () => {
+  const title = (row) => `release-check n1 ${row.instance} pong`;
+  const server = fakeServer([]);
+  const rows = [
+    { instance: "a", check: "pong" },
+    { instance: "b", check: "pong" },
+  ];
+  await NodeAssert.rejects(
+    runAndArchive(
+      rows,
+      [],
+      async (row) => {
+        if (row.instance === "b") throw new Error("lim-thread crashed");
+        return { code: 0, stdout: '{"threadId":"t-a","status":"completed","reply":"pong"}\n' };
+      },
+      {
+        ...server,
+        title,
+        list: async () => [
+          { threadId: "t-a", title: title({ instance: "a" }) },
+          { threadId: "t-b", title: title({ instance: "b" }) },
+        ],
+      },
+    ),
+    /lim-thread crashed/,
+  );
+  NodeAssert.deepEqual([...server.archived].sort(), ["t-a", "t-b"]);
+  NodeAssert.ok(rows.every((r) => r.archived));
+});
+
+NodeTest.test(
+  "a turn that throws stops its siblings and waits for them before archiving",
+  async () => {
+    const title = (row) => `release-check n1 ${row.instance} pong`;
+    const server = fakeServer([]);
+    const rows = [
+      { instance: "a", check: "pong" },
+      { instance: "b", check: "pong" },
+    ];
+    let settled = false;
+    await NodeAssert.rejects(
+      runAndArchive(
+        rows,
+        [],
+        async (row, signal) => {
+          if (row.instance === "b") throw new Error("lim-thread crashed");
+          await new Promise((resolve) => signal.addEventListener("abort", resolve));
+          settled = true;
+          return { code: 1, stdout: "", error: { code: "ABORT_ERR" } };
+        },
+        {
+          ...server,
+          title,
+          list: async () => {
+            NodeAssert.ok(settled, "the pending turn settled before archiving");
+            return [
+              { threadId: "t-a", title: title({ instance: "a" }) },
+              { threadId: "t-b", title: title({ instance: "b" }) },
+            ];
+          },
+        },
+      ),
+      /lim-thread crashed/,
+    );
+    NodeAssert.deepEqual([...server.archived].sort(), ["t-a", "t-b"]);
+    NodeAssert.equal(rows[0].error, "stopped by a signal before it replied");
+  },
+);
+
+NodeTest.test(
+  "a signal stops the turns, archives, fails the run and removes its handlers",
+  async () => {
+    const listeners = () => ["SIGINT", "SIGTERM"].map((s) => process.listenerCount(s));
+    const before = listeners();
+    const server = fakeServer([]);
+    const rows = [{ instance: "a", check: "pong" }];
+    await runAndArchive(
+      rows,
+      [],
+      async (row, signal) => {
+        process.emit("SIGTERM", "SIGTERM");
+        return signal.aborted
+          ? { code: 1, stdout: "", error: { code: "ABORT_ERR" } }
+          : { code: 0, stdout: "" };
+      },
+      {
+        ...server,
+        title: (row) => `release-check n1 ${row.instance} pong`,
+        list: async () => [{ threadId: "t-a", title: "release-check n1 a pong" }],
+      },
+    );
+    NodeAssert.deepEqual([...server.archived], ["t-a"]);
+    NodeAssert.equal(rows[0].error, "stopped by a signal before it replied");
+    NodeAssert.deepEqual(
+      [rows[1].instance, rows[1].error],
+      ["(interrupted)", "SIGTERM stopped the run"],
+    );
+    NodeAssert.ok(!passed(rows));
+    NodeAssert.deepEqual(listeners(), before);
+  },
+);
 
 NodeTest.test("the port skips listeners and prod's ports", () => {
   const ss =

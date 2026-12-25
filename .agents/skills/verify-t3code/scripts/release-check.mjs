@@ -481,6 +481,7 @@ async function rpc(origin, token, tag, payload, { until, timeoutMs = 30_000 } = 
 export async function runTurns(rows, startTurn) {
   const turnOn = async (row) => {
     log(`turn on ${row.instance} ${row.check} with ${row.model}`);
+    row.started = true;
     const result = await startTurn(row);
     try {
       const turn = lastJson(result.stdout);
@@ -490,16 +491,22 @@ export async function runTurns(rows, startTurn) {
       row.error =
         turn !== undefined
           ? turnFailure(row, turn)
-          : result.error?.killed
-            ? `no reply within ${TURN_TIMEOUT_MS / 1000} s`
-            : (result.stderr || result.stdout).trim().slice(-300) || `exit ${result.code}`;
+          : result.error?.code === "ABORT_ERR"
+            ? "stopped by a signal before it replied"
+            : result.error?.killed
+              ? `no reply within ${TURN_TIMEOUT_MS / 1000} s`
+              : (result.stderr || result.stdout).trim().slice(-300) || `exit ${result.code}`;
       row.pass = row.error === undefined;
     } catch (error) {
       row.pass = false;
       row.error = `unreadable turn output: ${error.message}`;
     }
   };
-  await Promise.all(rows.filter((r) => !r.error).map(turnOn));
+  const thrown = [];
+  await Promise.all(
+    rows.filter((r) => !r.error).map((row) => turnOn(row).catch((error) => thrown.push(error))),
+  );
+  if (thrown.length > 0) throw thrown[0];
 }
 
 const archiver = (origin, token) => (threadId) =>
@@ -509,33 +516,188 @@ const archiver = (origin, token) => (threadId) =>
     threadId,
   });
 
-export async function archiveOwn(rows, { title, archive, show, list }) {
+const activeFamilyReader = (origin, token) => async (threadId) =>
+  (await rpc(origin, token, "orchestration.getThreadFamily", { threadId })).threads;
+
+async function descendants(active, rootId, parentOf) {
+  const byId = new Map(active.map((t) => [t.id, t]));
+  const owned = [];
+  const unresolved = [];
+  for (const thread of active) {
+    if (thread.id === rootId) continue;
+    const seen = new Set([thread.id]);
+    let depth = 1;
+    let id = thread.lineage.parentThreadId;
+    try {
+      while (id !== null && id !== rootId && !seen.has(id)) {
+        seen.add(id);
+        id = byId.has(id) ? byId.get(id).lineage.parentThreadId : await parentOf(id);
+        depth += 1;
+      }
+    } catch (error) {
+      unresolved.push({ id: thread.id, reason: `parent ${id} unreadable: ${error.message}` });
+      continue;
+    }
+    if (id === rootId) owned.push({ id: thread.id, depth });
+  }
+  return { ids: owned.sort((a, b) => a.depth - b.depth).map((t) => t.id), unresolved };
+}
+
+async function archiveTree(row, { archive, show, family, parentOf }) {
+  const checks = [];
+  const unverified = [];
+  let found = { ids: [], unresolved: [] };
+  let discoveryError;
+  if (family) {
+    try {
+      found = await descendants(await family(row.threadId), row.threadId, parentOf);
+    } catch (error) {
+      discoveryError = error.message;
+      checks.push(`family discovery failed: ${error.message}`);
+    }
+  }
+  row.children = found.ids;
+  const failures = [];
+  const failed = [];
+  for (const id of [...row.children].reverse().concat(row.threadId)) {
+    try {
+      await archive(id);
+    } catch (error) {
+      failed.push(id);
+      failures.push(id === row.threadId ? error.message : `${id}: ${error.message}`);
+    }
+  }
+  const visible = [];
+  const unresolved = [...found.unresolved];
+  try {
+    if ((await show(row.threadId))?.thread?.archived !== true) visible.push(row.threadId);
+  } catch (error) {
+    checks.push(`archive check failed: ${error.message}`);
+    unverified.push(row.threadId);
+  }
+  if (family) {
+    try {
+      const after = await family(row.threadId);
+      const left = await descendants(after, row.threadId, parentOf);
+      const owned = new Set([...row.children, ...left.ids]);
+      visible.push(...after.filter((t) => owned.has(t.id)).map((t) => t.id));
+      unresolved.push(...left.unresolved);
+    } catch (error) {
+      checks.push(`family check failed: ${error.message}`);
+      unverified.push(...row.children, ...failed);
+    }
+  }
+  const reasons = new Map(unresolved.map((u) => [`${u.id}: ${u.reason}`, u.id]));
+  return {
+    visible: [...new Set(visible)],
+    unverified,
+    failures,
+    checks,
+    discoveryError,
+    unresolved: reasons,
+  };
+}
+
+export async function archiveOwn(rows, { title, archive, show, list, family }) {
+  const parents = new Map();
+  const parentOf = (id) => {
+    if (!parents.has(id))
+      parents.set(
+        id,
+        show(id).then((shown) => {
+          if (shown?.thread === undefined) throw new Error("thread show returned no thread");
+          return shown.thread.parentThreadId ?? shown.thread.lineage?.parentThreadId ?? null;
+        }),
+      );
+    return parents.get(id);
+  };
   let listed = [];
+  let listFailed = false;
+  const unfound = [];
+  const stuck = [];
+  const undiscovered = [];
   try {
     listed = await list();
   } catch (error) {
+    listFailed = true;
     rows.push({ instance: "(thread list)", error: error.message });
   }
   for (const row of rows.filter((r) => !r.threadId))
     row.threadId = listed.find((t) => t.title === title(row))?.threadId;
-  for (const row of rows.filter((r) => r.threadId)) {
-    try {
-      await archive(row.threadId);
-      row.archived = (await show(row.threadId))?.thread?.archived === true;
-      if (!row.archived) row.error = `${row.error ?? ""} (archive did not stick)`.trim();
-    } catch (error) {
+  if (listFailed) {
+    for (const row of rows.filter((r) => r.started && !r.threadId)) {
       row.archived = false;
-      row.error = `${row.error ?? row.reply ?? ""} (archive failed: ${error.message})`.trim();
+      row.error =
+        `${row.error ?? ""} (not archived: thread list failed, so its thread "${title(row)}" was not found)`.trim();
+      unfound.push(`"${title(row)}"`);
     }
   }
+  for (const row of rows.filter((r) => r.threadId)) {
+    const { visible, unverified, failures, checks, discoveryError, unresolved } = await archiveTree(
+      row,
+      { archive, show, family, parentOf },
+    );
+    const problems = [
+      failures.length > 0 && `archive failed: ${failures.join("; ")}`,
+      ...checks,
+      unresolved.size > 0 && `ancestry unresolved: ${[...unresolved.keys()].join("; ")}`,
+      visible.length > 0 && `still visible after archive: ${visible.join(", ")}`,
+    ].filter(Boolean);
+    stuck.push(...visible, ...unverified, ...unresolved.values());
+    if (discoveryError !== undefined) undiscovered.push(`${row.threadId} (${discoveryError})`);
+    row.archived = problems.length === 0;
+    if (!row.archived)
+      row.error = `${row.error ?? row.reply ?? ""} (${problems.join("; ")})`.trim();
+  }
   const leftovers = listed.filter(
-    (t) => !t.archived && !rows.some((r) => r.threadId === t.threadId),
+    (t) =>
+      !t.archived &&
+      !rows.some((r) => r.threadId === t.threadId || r.children?.includes(t.threadId)),
   );
-  return leftovers.length === 0
-    ? []
-    : [
-        `Left alone ${leftovers.length} unarchived threads this run did not start: ${leftovers.map((t) => t.threadId).join(", ")}`,
-      ];
+  return [
+    stuck.length > 0 &&
+      `Still visible after archive (unresolved): ${[...new Set(stuck)].join(", ")}`,
+    undiscovered.length > 0 &&
+      `Child threads not found because family discovery failed for: ${undiscovered.join(", ")}`,
+    unfound.length > 0 &&
+      `Not archived because the thread list failed, threads not found: ${unfound.join(", ")}`,
+    leftovers.length > 0 &&
+      `Left alone ${leftovers.length} unarchived threads this run did not start: ${leftovers.map((t) => t.threadId).join(", ")}`,
+  ].filter(Boolean);
+}
+
+const STOP_SIGNALS = ["SIGINT", "SIGTERM"];
+
+// A listener replaces Node's default exit on these signals, so an interrupted run still archives,
+// revokes its session, tears down and writes its report.
+export async function runAndArchive(rows, facts, startTurn, archiveOptions) {
+  const controller = new AbortController();
+  const stop = (signal) => {
+    if (controller.signal.aborted) return;
+    log(`${signal}: stopping turns, then archiving this run's threads`);
+    rows.push({ instance: "(interrupted)", error: `${signal} stopped the run` });
+    controller.abort();
+  };
+  for (const signal of STOP_SIGNALS) process.on(signal, stop);
+  try {
+    await runTurns(rows, (row) =>
+      startTurn(row, controller.signal).catch((error) => {
+        controller.abort();
+        throw error;
+      }),
+    );
+  } finally {
+    try {
+      facts.push(...(await archiveOwn(rows, archiveOptions)));
+      const hidden = rows.flatMap((r) => (r.archived ? [r.threadId, ...r.children] : []));
+      if (hidden.length > 0)
+        facts.push(
+          `Archived ${hidden.length} threads this run started, hidden from the inbox and not deleted: ${hidden.join(", ")}`,
+        );
+    } finally {
+      for (const signal of STOP_SIGNALS) process.off(signal, stop);
+    }
+  }
 }
 
 function writeReport(file, title, facts, rows) {
@@ -982,27 +1144,29 @@ async function pre(options) {
       if (runtime.source === "none") row.error ??= "the release resolves no Antigravity executable";
     }
     await must(t3, ["project", "add", "--base-dir", base, project], { cwd: project, env });
-    await runTurns(rows, (row) =>
-      t3Run(
-        [
-          ..."thread start --wait --json --base-dir".split(" "),
-          base,
-          "--title",
-          title(row),
-          "--provider",
-          row.instance,
-          "--model",
-          row.model,
-          ".",
-          row.prompt,
-        ],
-        { timeout: TURN_TIMEOUT_MS },
-      ),
-    );
-    facts.push(
-      ...(await archiveOwn(rows, {
+    await runAndArchive(
+      rows,
+      facts,
+      (row, signal) =>
+        t3Run(
+          [
+            ..."thread start --wait --json --base-dir".split(" "),
+            base,
+            "--title",
+            title(row),
+            "--provider",
+            row.instance,
+            "--model",
+            row.model,
+            ".",
+            row.prompt,
+          ],
+          { timeout: TURN_TIMEOUT_MS, signal },
+        ),
+      {
         title,
         archive: archiver(origin, token),
+        family: activeFamilyReader(origin, token),
         show: async (id) =>
           lastJson((await t3Run(["thread", "show", "--base-dir", base, "--json", id])).stdout),
         list: async () =>
@@ -1012,7 +1176,7 @@ async function pre(options) {
               env,
             }),
           ),
-      })),
+      },
     );
   } catch (error) {
     rows.push({ instance: "(setup)", error: error.message });
@@ -1101,16 +1265,18 @@ async function smoke(host, options) {
       ).trim();
       facts.push(`Scratch project \`${project}\` on the host`);
       const onBox = (command, options) => run(LIM_THREAD, [via, "sh", command], options);
-      await runTurns(rows, (row) =>
-        onBox(
-          `${t3} thread start --base-dir ${base} --title ${quote(title(row))} --wait --json --provider ${quote(row.instance)} --model ${quote(row.model)} ${quote(project)} -`,
-          { input: row.prompt, timeout: TURN_TIMEOUT_MS },
-        ),
-      );
-      facts.push(
-        ...(await archiveOwn(rows, {
+      await runAndArchive(
+        rows,
+        facts,
+        (row, signal) =>
+          onBox(
+            `${t3} thread start --base-dir ${base} --title ${quote(title(row))} --wait --json --provider ${quote(row.instance)} --model ${quote(row.model)} ${quote(project)} -`,
+            { input: row.prompt, timeout: TURN_TIMEOUT_MS, signal },
+          ),
+        {
           title,
           archive: archiver(url, token),
+          family: activeFamilyReader(url, token),
           show: async (id) =>
             lastJson(
               (await onBox(`${t3} thread show --base-dir ${base} --json ${quote(id)}`)).stdout,
@@ -1119,7 +1285,7 @@ async function smoke(host, options) {
             JSON.parse(
               await sh(`${t3} thread list --base-dir ${base} --project ${quote(project)} --json`),
             ),
-        })),
+        },
       );
     });
   } catch (error) {
