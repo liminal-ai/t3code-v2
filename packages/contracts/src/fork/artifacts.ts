@@ -231,6 +231,8 @@ export type ArtifactPresentInput = typeof ArtifactPresentInput.Type;
 export const ArtifactDeliveryGrantInput = Schema.Struct({
   projectId: ProjectId,
   key: Schema.String,
+  /** Grants the artifact as it was at this commit. */
+  revision: Schema.optionalKey(Schema.String),
   disposition: Schema.optionalKey(Schema.Literals(["inline", "download"])),
 });
 export type ArtifactDeliveryGrantInput = typeof ArtifactDeliveryGrantInput.Type;

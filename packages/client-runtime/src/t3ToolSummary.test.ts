@@ -29,6 +29,32 @@ describe("summarizeT3ToolCalls", () => {
     });
   });
 
+  it("counts artifacts by key and says when an artifact call failed", () => {
+    expect(
+      summarizeT3ToolCalls("artifact-update", [
+        completed({ key: "art_1" }, { key: "art_1" }),
+        completed({ key: "art_1" }, { key: "art_1" }),
+        completed({ key: "art_2" }, { key: "art_2" }),
+      ]),
+    ).toEqual({ label: "Updated 2 artifacts", failedCount: 0 });
+    expect(
+      summarizeT3ToolCalls("artifact-create", [
+        completed({ path: "notes/a.md" }, { key: "art_3" }),
+        completed({ path: "notes/b.md" }, [
+          { type: "text", text: JSON.stringify({ _tag: "ArtifactError", code: "already_exists" }) },
+        ]),
+      ]),
+    ).toEqual({ label: "Saved 1 artifact", failedCount: 1 });
+    expect(
+      summarizeT3ToolCalls("artifact-promote", [
+        completed({ attachmentId: "x" }, { isError: true }),
+      ]),
+    ).toEqual({ label: "Tried to save 1 attachment as an artifact", failedCount: 1 });
+    expect(summarizeT3ToolCalls("artifact-list", [completed({}, { items: [] })]).label).toBe(
+      "Listed artifacts 1 time",
+    );
+  });
+
   it("does not confuse a child's failure or wait timeout with failure of the orchestration call", () => {
     const failedChild = { taskId: "task-1", status: "failed", summary: "command not found" };
     expect(

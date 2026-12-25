@@ -18,6 +18,7 @@ import {
   type ArtifactGetInput,
   type ArtifactHistoryEntry,
   type ArtifactHistoryInput,
+  type ArtifactKind,
   type ArtifactListInput,
   type ArtifactListResult,
   type ArtifactMoveInput,
@@ -65,6 +66,7 @@ import {
   deriveTitle,
   findSiteAncestor,
   folderOf,
+  inferArtifactKind,
   inferMimeType,
   isSameOrInside,
   normalizeArtifactRelativePath,
@@ -146,6 +148,26 @@ export interface ArtifactTargetInput {
   readonly revision?: string | undefined;
 }
 
+interface ArtifactSiteFileReadInput {
+  readonly projectId: ProjectId;
+  readonly key: string;
+  /** A file inside the site, relative to its folder. */
+  readonly relativePath: string;
+  readonly revision?: string | undefined;
+  readonly maxBytes?: number | undefined;
+}
+
+interface ArtifactFileContent {
+  readonly content?: string;
+  readonly encoding?: "utf8" | "base64";
+  readonly truncated: boolean;
+}
+
+export interface ArtifactSiteFileContent extends ArtifactFileContent {
+  readonly relativePath: string;
+  readonly mimeType: string;
+}
+
 type Result<A> = Effect.Effect<A, ArtifactError>;
 
 export class ArtifactService extends Context.Service<
@@ -186,6 +208,8 @@ export class ArtifactService extends Context.Service<
       projectId: ProjectId,
       key: string,
     ) => Result<ReadonlyArray<ArtifactSiteFileEntry>>;
+    /** One file of a site, never one outside it, as it is now or at `revision`. */
+    readonly readSiteFile: (input: ArtifactSiteFileReadInput) => Result<ArtifactSiteFileContent>;
     readonly exportSiteZip: (
       projectId: ProjectId,
       key: string,
@@ -234,6 +258,22 @@ const decodeContent = (content: string, encoding: "utf8" | "base64" | undefined,
     ? Effect.succeed(new Uint8Array(Buffer.from(compact, "base64")))
     : Effect.fail(invalidInput(`${label} is not valid base64.`));
 };
+
+/** Text up to `maxBytes`; binary whole, or nothing when it is larger. */
+const encodeFileContent = (
+  kind: ArtifactKind,
+  bytes: Uint8Array,
+  maxBytes: number,
+): ArtifactFileContent =>
+  TEXT_KINDS.has(kind)
+    ? {
+        content: new TextDecoder().decode(bytes.slice(0, maxBytes)),
+        encoding: "utf8",
+        truncated: bytes.length > maxBytes,
+      }
+    : bytes.length > maxBytes
+      ? { truncated: true }
+      : { content: Buffer.from(bytes).toString("base64"), encoding: "base64", truncated: false };
 
 const slugify = (title: string) =>
   title
@@ -866,31 +906,16 @@ const make = Effect.gen(function* () {
         artifact,
         siteFiles,
         revision,
-        content: new TextDecoder().decode(entry.slice(0, maxBytes)),
-        encoding: "utf8",
-        truncated: entry.length > maxBytes,
+        ...encodeFileContent("html", entry, maxBytes),
       } satisfies ArtifactReadResult;
     }
     if (!includeContent) return { artifact, revision } satisfies ArtifactReadResult;
     const bytes = yield* readFile(undefined);
-    if (TEXT_KINDS.has(scanned.kind)) {
-      return {
-        artifact,
-        revision,
-        content: new TextDecoder().decode(bytes.slice(0, maxBytes)),
-        encoding: "utf8",
-        truncated: bytes.length > maxBytes,
-      } satisfies ArtifactReadResult;
-    }
-    return bytes.length > maxBytes
-      ? ({ artifact, revision, truncated: true } satisfies ArtifactReadResult)
-      : ({
-          artifact,
-          revision,
-          content: Buffer.from(bytes).toString("base64"),
-          encoding: "base64",
-          truncated: false,
-        } satisfies ArtifactReadResult);
+    return {
+      artifact,
+      revision,
+      ...encodeFileContent(scanned.kind, bytes, maxBytes),
+    } satisfies ArtifactReadResult;
   });
 
   const history = Effect.fn("ArtifactService.history")(function* (input: ArtifactHistoryInput) {
@@ -1572,7 +1597,7 @@ const make = Effect.gen(function* () {
     if (resolved.scanned.kind !== "site") {
       return yield* invalidInput(`${resolved.scanned.path} is not a site.`);
     }
-    return { ctx, scanned: resolved.scanned };
+    return { ctx, scanned: resolved.scanned, artifactId: resolved.artifactId };
   });
 
   const listSiteFiles = Effect.fn("ArtifactService.listSiteFiles")(function* (
@@ -1585,6 +1610,34 @@ const make = Effect.gen(function* () {
       sizeBytes: file.sizeBytes,
       mimeType: inferMimeType(file.relativePath),
     }));
+  });
+
+  const readSiteFile = Effect.fn("ArtifactService.readSiteFile")(function* (
+    input: ArtifactSiteFileReadInput,
+  ) {
+    const { ctx, scanned, artifactId } = yield* resolveSite(input.projectId, input.key);
+    const relativePath = yield* requireArtifactPath(input.relativePath);
+    const target = yield* resolveArtifactTarget({
+      projectId: input.projectId,
+      path: `${scanned.path}/${relativePath}`,
+      artifactId: artifactId ?? undefined,
+      revision: input.revision,
+    });
+    const bytes =
+      target.source.type === "working"
+        ? yield* fs
+            .readFile(target.source.absolutePath)
+            .pipe(Effect.mapError(toStorageError(`Could not read ${target.filePath}`)))
+        : yield* git.readFileAtRevision(ctx.dir, target.filePath, target.source.revision);
+    return {
+      relativePath,
+      mimeType: target.mimeType,
+      ...encodeFileContent(
+        inferArtifactKind(relativePath),
+        bytes,
+        input.maxBytes ?? DEFAULT_READ_MAX_BYTES,
+      ),
+    } satisfies ArtifactSiteFileContent;
   });
 
   const exportSiteZip = Effect.fn("ArtifactService.exportSiteZip")(function* (
@@ -1625,6 +1678,7 @@ const make = Effect.gen(function* () {
     holdsIdentity: provided(holdsIdentity),
     readArtifactFileBytes: provided(readArtifactFileBytes),
     listSiteFiles: provided(listSiteFiles),
+    readSiteFile: provided(readSiteFile),
     exportSiteZip: provided(exportSiteZip),
   });
 });

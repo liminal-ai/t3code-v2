@@ -127,6 +127,34 @@ function pullRequestCount(
   return count;
 }
 
+type ArtifactSummaryAction = Extract<T3McpToolSummaryAction, `artifact-${string}`>;
+
+// The fork's copy stays English so it adds no keys to upstream's GT catalogs (FORK.md).
+const ARTIFACT_SUMMARIES: Record<
+  ArtifactSummaryAction,
+  readonly [done: string, tried: string, one: string, other: string]
+> = {
+  "artifact-list": ["Listed artifacts", "Tried to list artifacts", "time", "times"],
+  "artifact-read": ["Read", "Tried to read", "artifact", "artifacts"],
+  "artifact-create": ["Saved", "Tried to save", "artifact", "artifacts"],
+  "artifact-update": ["Updated", "Tried to update", "artifact", "artifacts"],
+  "artifact-promote": [
+    "Saved",
+    "Tried to save",
+    "attachment as an artifact",
+    "attachments as artifacts",
+  ],
+  "artifact-move": ["Moved", "Tried to move", "artifact", "artifacts"],
+  "artifact-delete": ["Deleted", "Tried to delete", "artifact", "artifacts"],
+  "artifact-restore": ["Restored", "Tried to restore", "artifact", "artifacts"],
+  "artifact-show": ["Showed", "Tried to show", "artifact", "artifacts"],
+};
+
+function artifactSummaryLabel(action: ArtifactSummaryAction, count: number, done: boolean) {
+  const [completed, tried, one, other] = ARTIFACT_SUMMARIES[action];
+  return `${done ? completed : tried} ${count} ${count === 1 ? one : other}`;
+}
+
 export function summarizeT3ToolCalls(
   action: T3McpToolSummaryAction,
   calls: ReadonlyArray<T3ToolSummaryCall>,
@@ -2691,6 +2719,21 @@ export function summarizeT3ToolCalls(
           )}`,
         );
       }
+      break;
+    }
+    case "artifact-list": {
+      label = artifactSummaryLabel(action, selected.length, done);
+      break;
+    }
+    case "artifact-read":
+    case "artifact-create":
+    case "artifact-update":
+    case "artifact-promote":
+    case "artifact-move":
+    case "artifact-delete":
+    case "artifact-restore":
+    case "artifact-show": {
+      label = artifactSummaryLabel(action, countEntities(entityIds("key")), done);
       break;
     }
     case "review-pr": {

@@ -20,6 +20,7 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import { RPC_REQUIRED_SCOPES } from "../../auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "../../auth/RpcAuthorization.ts";
 import { RPC_METHOD_NAMES } from "../../observability/RpcInstrumentation.ts";
+import { ArtifactDelivery } from "./ArtifactDelivery.ts";
 import * as ArtifactRpc from "./ArtifactRpc.ts";
 import { LEE, PATRICK, makeArtifactStackLayer } from "./Artifacts.testkit.ts";
 
@@ -101,6 +102,31 @@ describe("artifact RPC wiring", () => {
       });
       expect(updated.revision).not.toBe(note.revision);
       expect(yield* client[M.history]({ projectId: FAMILY, key: note.key })).toHaveLength(2);
+
+      const delivery = yield* ArtifactDelivery;
+      const servedAt = (relativeUrl: string) => {
+        const [token = "", fileName = ""] = relativeUrl.split("/").slice(-2);
+        return delivery
+          .resolveGrantRequest(token, fileName)
+          .pipe(
+            Effect.map((file) => (file === null ? null : new TextDecoder().decode(file.bytes))),
+          );
+      };
+      const before = yield* client[M.deliveryGrant]({
+        projectId: FAMILY,
+        key: note.key,
+        revision: note.revision,
+      });
+      expect(yield* servedAt(before.relativeUrl)).toBe("# Packing\n");
+      const current = yield* client[M.deliveryGrant]({ projectId: FAMILY, key: note.key });
+      expect(yield* servedAt(current.relativeUrl)).toBe("# Packing\n\n- hat\n");
+      expect(
+        yield* client[M.deliveryGrant]({
+          projectId: FAMILY,
+          key: note.key,
+          revision: "0000000000000000000000000000000000000000",
+        }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "ArtifactError" });
 
       const moved = yield* client[M.move]({
         projectId: FAMILY,

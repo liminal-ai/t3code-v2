@@ -45,6 +45,7 @@ const handlersFor = (service: ArtifactService["Service"], delivery: ArtifactDeli
       delivery.issueGrant({
         projectId: input.projectId,
         key: input.key,
+        revision: input.revision,
         download: input.disposition === "download",
       }),
     [M.getRemote]: (input: ArtifactProjectInput) => service.getRemote(input.projectId),
