@@ -68,6 +68,7 @@ import {
   storeAttachmentUpload,
   validateAttachmentUploadToken,
 } from "./assets/AttachmentUpload.ts";
+import { ARTIFACT_SERVE_ROUTE_PREFIX } from "./fork/artifacts/ArtifactDelivery.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { isDirectRouteRequest } from "./auth/utils.ts";
@@ -668,6 +669,7 @@ export const layerBrowserApiCors = Layer.unwrap(
         return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
           const path = request.url.split("?", 1)[0];
           if (path === MCP_HTTP_PATH || path?.startsWith(`${MCP_HTTP_PATH}/up/`)) return httpEffect;
+          if (path?.startsWith(`${ARTIFACT_SERVE_ROUTE_PREFIX}/`)) return httpEffect;
           if (!withDevCors) return withWildcardCors;
           if (request.headers.origin !== undefined) return withDevCors;
           if (request.method === "OPTIONS") {

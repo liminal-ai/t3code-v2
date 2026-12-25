@@ -24,6 +24,7 @@ import { readRenderHeights, rememberRenderHeight, renderHeightKey } from "./html
 import { HtmlRenderDialog } from "./HtmlRenderDialog";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { PromoteToArtifactsButton } from "../../fork/artifacts/PromoteToArtifactsButton";
 
 const MIN_URL_LIFE_MS = 5 * 60_000;
 
@@ -128,6 +129,14 @@ export function HtmlRenderFrame(props: {
             onFullscreenChange={onFullscreenChange}
           />
           <div className="absolute end-2 top-2 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100">
+            {props.threadRef ? (
+              <PromoteToArtifactsButton
+                threadRef={props.threadRef}
+                attachmentId={attachmentId}
+                title={title}
+                variant="glass"
+              />
+            ) : null}
             <SharedTooltipTrigger
               render={
                 <Button

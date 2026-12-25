@@ -97,7 +97,16 @@ export type T3McpToolSummaryAction =
   | "html-render"
   | "send-to-user"
   | "feedback"
-  | "tool-search";
+  | "tool-search"
+  | "artifact-list"
+  | "artifact-read"
+  | "artifact-create"
+  | "artifact-update"
+  | "artifact-promote"
+  | "artifact-move"
+  | "artifact-delete"
+  | "artifact-restore"
+  | "artifact-show";
 
 export interface T3McpToolDefinition {
   readonly displayName: string;
@@ -488,6 +497,20 @@ const T3_MCP_TOOL_DEFINITIONS = {
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
   t3_feedback: tool(["Write", "Writing", "Wrote", "T3 feedback"], "feedback"),
   tool_search: tool(["Search", "Searching", "Searched", "T3 tools"], "tool-search"),
+  artifact_list: tool(["List", "Listing", "Listed", "project artifacts"], "artifact-list"),
+  artifact_read: tool(["Read", "Reading", "Read", "an artifact"], "artifact-read"),
+  artifact_write: tool(["Save", "Saving", "Saved", "an artifact"], "artifact-create"),
+  artifact_create: tool(["Save", "Saving", "Saved", "a new artifact"], "artifact-create"),
+  artifact_update: tool(["Update", "Updating", "Updated", "an artifact"], "artifact-update"),
+  artifact_promote: tool(
+    ["Save", "Saving", "Saved", "an attachment as an artifact"],
+    "artifact-promote",
+  ),
+  artifact_manage: tool(["Change", "Changing", "Changed", "an artifact"], "artifact-move"),
+  artifact_move: tool(["Move", "Moving", "Moved", "an artifact"], "artifact-move"),
+  artifact_delete: tool(["Delete", "Deleting", "Deleted", "an artifact"], "artifact-delete"),
+  artifact_restore: tool(["Restore", "Restoring", "Restored", "an artifact"], "artifact-restore"),
+  artifact_show: tool(["Show", "Showing", "Showed", "an artifact"], "artifact-show"),
 } satisfies Record<string, T3McpToolDefinition>;
 
 /** Every T3 MCP tool with row and summary copy; the server type-checks its toolkits against it. */
@@ -573,6 +596,10 @@ const ACTION_TOOLS: Readonly<Record<string, (action: string) => string | undefin
     ({ fork: "t3_thread_fork", merge_back: "t3_thread_merge_back", status: "t3_thread_transfers" })[
       action
     ],
+  artifact_write: (action) =>
+    ({ create: "artifact_create", update: "artifact_update", promote: "artifact_promote" })[action],
+  artifact_manage: (action) =>
+    ({ move: "artifact_move", delete: "artifact_delete", restore: "artifact_restore" })[action],
 };
 
 /** Pass the call's input so an action tool resolves to the labels and summary of its action. */

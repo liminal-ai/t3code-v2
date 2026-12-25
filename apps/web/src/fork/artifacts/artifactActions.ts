@@ -1,0 +1,26 @@
+import type { ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
+
+import type { ArtifactsClient } from "./artifactsClient";
+import { downloadFileName } from "./model";
+
+/**
+ * Downloads through a download grant, which needs no session on the page that follows it, so it
+ * works over every connection. A site's grant answers with the `.zip` of its folder.
+ */
+export async function downloadArtifact(
+  client: ArtifactsClient,
+  artifact: ArtifactSummary,
+  revision: string | null = null,
+): Promise<void> {
+  const url = await client.deliveryUrl({
+    projectId: artifact.projectId,
+    key: artifact.key,
+    disposition: "download",
+    ...(revision === null ? {} : { revision }),
+  });
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = downloadFileName(artifact);
+  anchor.rel = "noopener";
+  anchor.click();
+}

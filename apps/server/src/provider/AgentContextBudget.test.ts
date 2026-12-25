@@ -26,6 +26,9 @@ import * as CloudManagedEndpointRuntime from "../cloud/ManagedEndpointRuntime.ts
 import * as ServerConfig from "../config.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ArtifactConfigStore from "../fork/artifacts/ArtifactConfigStore.ts";
+import * as ArtifactGit from "../fork/artifacts/ArtifactGit.ts";
+import * as ArtifactService from "../fork/artifacts/ArtifactService.ts";
 import * as EnvironmentThemeService from "../environmentTheme.ts";
 import * as HomeWidgets from "../homeWidgets.ts";
 import * as GitManager from "../git/GitManager.ts";
@@ -307,9 +310,19 @@ const layerPeersAndHandoff = Layer.mergeAll(
   ThreadIssueService.layer,
 ).pipe(Layer.provideMerge(layerPeerForwarding));
 
+const layerArtifacts = ArtifactService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      ArtifactConfigStore.layer,
+      ArtifactGit.layer().pipe(Layer.provide(ArtifactGit.commandRunnerLayer)),
+    ),
+  ),
+);
+
 const layerAdvertisedTools = McpHttpServer.layerTools.pipe(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
   Layer.provide(PullRequestSyncReactor.layer),
+  Layer.provide(layerArtifacts),
   Layer.provide(layerPeersAndHandoff),
 );
 

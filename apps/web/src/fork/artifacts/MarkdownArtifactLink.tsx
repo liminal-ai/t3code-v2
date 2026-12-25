@@ -1,0 +1,92 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
+import { useAtomValue } from "@effect/atom-react";
+import type { ArtifactKind, ArtifactListResult } from "@t3tools/contracts/fork/artifacts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import * as Option from "effect/Option";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
+import { use } from "react";
+
+import { ContextChip, ContextChipLabel, type ContextChipKind } from "~/components/ContextChip";
+import { UnresolvedChip } from "~/components/contextChipParts";
+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { ArtifactIcon } from "./ArtifactIcon";
+import {
+  ArtifactsHomeContext,
+  openArtifactFromHome,
+  useThreadArtifactsHome,
+} from "./ArtifactsHome";
+import { artifactMarkdownLink, findArtifactByKey, type ArtifactLink } from "./artifactLinks";
+import type { ArtifactRequestError } from "./artifactsClient";
+import { libraryAtom } from "./artifactsStore";
+
+const CHIP_KINDS: Record<ArtifactKind, ContextChipKind> = {
+  markdown: "file",
+  html: "file",
+  site: "file",
+  image: "image",
+  pdf: "doc-pdf",
+  csv: "doc-spreadsheet",
+  json: "file",
+  text: "file",
+  binary: "file",
+};
+
+const NO_LIBRARY = Atom.make(AsyncResult.initial<ArtifactListResult, ArtifactRequestError>(true));
+
+/** `label` is the link's written text; an autolink has none. */
+export function MarkdownArtifactLink(props: {
+  readonly link: ArtifactLink;
+  readonly label: string | null;
+  readonly threadRef: ScopedThreadRef | null;
+}) {
+  const { link } = props;
+  const contextHome = use(ArtifactsHomeContext);
+  const threadHome = useThreadArtifactsHome(contextHome ? null : props.threadRef);
+  const home = contextHome ?? threadHome;
+  const library = useAtomValue(home ? libraryAtom(home.environmentId, home.projectId) : NO_LIBRARY);
+  const items = Option.getOrNull(AsyncResult.value(library))?.items ?? null;
+  const artifact = items ? findArtifactByKey(items, link.key) : null;
+  const title = props.label ?? artifact?.title ?? link.key;
+  const copyMarkdown = artifactMarkdownLink(title, link.href);
+  if (!home) {
+    return (
+      <UnresolvedChip
+        label={title}
+        tooltip="Artifacts open from a thread whose project holds them."
+        copyMarkdown={copyMarkdown}
+      />
+    );
+  }
+  const unreachable = items === null && AsyncResult.isFailure(library);
+  if (unreachable || (items !== null && artifact === null)) {
+    return (
+      <UnresolvedChip
+        label={`${title} · missing`}
+        tooltip={
+          unreachable
+            ? `The ${home.projectName} library could not be reached.`
+            : `This artifact is no longer in ${home.projectName}. It may have been deleted.`
+        }
+        copyMarkdown={copyMarkdown}
+      />
+    );
+  }
+  return (
+    <SharedTooltipTrigger
+      render={
+        <ContextChip
+          kind={artifact ? CHIP_KINDS[artifact.kind] : "file"}
+          render={<button type="button" />}
+          aria-label={`Artifact, ${title}`}
+          data-markdown-copy={copyMarkdown}
+          onClick={() => openArtifactFromHome(home, artifact?.key ?? link.key)}
+        >
+          <ArtifactIcon kind={artifact?.kind ?? "markdown"} />
+          <ContextChipLabel>{title}</ContextChipLabel>
+        </ContextChip>
+      }
+      label={`Open in ${home.projectName} artifacts`}
+    />
+  );
+}

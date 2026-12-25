@@ -994,6 +994,12 @@ function summaryActionPriority(action: ToolGroupAction | T3McpToolSummaryAction)
     case "attachment-prepare":
     case "attachment-discard":
     case "attachment-send":
+    case "artifact-create":
+    case "artifact-update":
+    case "artifact-promote":
+    case "artifact-move":
+    case "artifact-delete":
+    case "artifact-restore":
       return 0;
     case "other":
     case "update":

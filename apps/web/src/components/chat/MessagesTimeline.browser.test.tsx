@@ -8,6 +8,7 @@ import {
   EnvironmentId,
   MessageId,
   NodeId,
+  ProjectId,
   RunId,
   RuntimeRequestId,
   TurnItemId,
@@ -63,6 +64,7 @@ import { collectThreadFindRanges } from "./threadFindHighlights";
 import { __setClientSettingsForTests } from "../../hooks/useSettings";
 import { rememberTimelinePosition } from "./timelineScrollAnchoring";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
+import { ArtifactsHomeContext } from "../../fork/artifacts/ArtifactsHome";
 
 const environmentQuery = vi.hoisted(() => ({
   error: "Pull request not found" as string | null,
@@ -1917,6 +1919,42 @@ describe("MessagesTimeline attachments", () => {
       await expect.element(page.getByText("Screenshot unavailable")).toBeVisible();
       expect(screen.buttons(`Preview ${name}`)).toHaveLength(1);
     }
+  });
+
+  it("offers Save to Artifacts on an image without taking over its preview", async () => {
+    await using screen = await renderElement(
+      <ArtifactsHomeContext
+        value={{
+          environmentId: EnvironmentId.make("environment-local"),
+          projectId: ProjectId.make("project-family"),
+          projectName: "Family",
+          threadId: ThreadId.make("thread-1"),
+          threadTitle: "Trip",
+        }}
+      >
+        <MessagesTimeline
+          {...baseProps()}
+          timelineEntries={[
+            message("", {
+              attachments: [
+                {
+                  type: "image",
+                  id: "photo",
+                  name: "beach.png",
+                  mimeType: "image/png",
+                  sizeBytes: 70,
+                  previewUrl:
+                    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+                },
+              ],
+            }),
+          ]}
+        />
+      </ArtifactsHomeContext>,
+    );
+    const save = screen.button("Save beach.png to Artifacts");
+    const preview = screen.button("Preview beach.png");
+    expect(preview.contains(save)).toBe(false);
   });
 
   it.each(["loadedmetadata"])(

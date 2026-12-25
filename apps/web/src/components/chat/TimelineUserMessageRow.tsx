@@ -114,6 +114,7 @@ import {
   userMessageFileLabel,
 } from "./TimelineUserMessageRow.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { PromoteToArtifactsButton } from "../../fork/artifacts/PromoteToArtifactsButton";
 
 // Drawn inside the media so dark screenshots keep an edge on the dark background.
 const MEDIA_EDGE_CLASS_NAME =
@@ -257,6 +258,11 @@ function UserFileCard({
           >
             <DownloadIcon />
           </SharedTooltipTrigger>
+          <PromoteToArtifactsButton
+            threadRef={ctx.threadRef}
+            attachmentId={file.id}
+            title={file.name}
+          />
         </>
       )}
     </div>
@@ -986,7 +992,7 @@ function UserTimelineRow({
           <div
             key={image.id}
             className={cn(
-              "bg-background/70",
+              "group/attachment-image relative bg-background/70",
               image.source?.kind === "snap-shot" && image.previewUrl
                 ? cn(
                     "col-span-2",
@@ -1060,6 +1066,16 @@ function UserTimelineRow({
                 {image.name}
               </div>
             )}
+            {image.previewUrl ? (
+              <div className="absolute top-1.5 right-1.5 z-20 opacity-0 transition-opacity group-hover/attachment-image:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
+                <PromoteToArtifactsButton
+                  threadRef={ctx.threadRef}
+                  attachmentId={image.id}
+                  title={image.name}
+                  variant="glass"
+                />
+              </div>
+            ) : null}
             {image.previewUrl && image.source?.kind === "snap-shot" ? (
               <SnapShotAttachmentDetails
                 source={image.source}
@@ -1326,6 +1342,11 @@ function UserTimelineRow({
                           >
                             <DownloadIcon />
                           </SharedTooltipTrigger>
+                          <PromoteToArtifactsButton
+                            threadRef={ctx.threadRef}
+                            attachmentId={file.id}
+                            title={file.name}
+                          />
                         </div>
                       );
                     }

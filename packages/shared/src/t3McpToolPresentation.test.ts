@@ -54,4 +54,23 @@ describe("resolveT3McpSummaryAction", () => {
     );
     expect(resolveT3McpSummaryAction("delegate_task", { task: "x" })).toBe("delegate");
   });
+
+  it("names each artifact write and manage call by its action", () => {
+    expect(
+      ["create", "update", "promote", "list"].map((action) =>
+        resolveT3McpSummaryAction("mcp__t3-code__artifact_write", { action }),
+      ),
+    ).toEqual(["artifact-create", "artifact-update", "artifact-promote", "artifact-create"]);
+    expect(
+      ["move", "delete", "restore"].map((action) =>
+        resolveT3McpSummaryAction("artifact_manage", { action }),
+      ),
+    ).toEqual(["artifact-move", "artifact-delete", "artifact-restore"]);
+    expect(resolveT3McpToolPresentation("t3-code.artifact_manage", { action: "delete" })).toEqual({
+      displayName: "Delete an artifact",
+      logo: "t3-code",
+    });
+    expect(resolveT3McpSummaryAction("artifact_show", { key: "art_1" })).toBe("artifact-show");
+    expect(resolveT3McpSummaryAction("artifact_list", {})).toBe("artifact-list");
+  });
 });

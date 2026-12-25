@@ -9,6 +9,12 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
+import * as ArtifactConfigStore from "./fork/artifacts/ArtifactConfigStore.ts";
+import * as ArtifactDelivery from "./fork/artifacts/ArtifactDelivery.ts";
+import * as ArtifactGit from "./fork/artifacts/ArtifactGit.ts";
+import * as ArtifactRoutes from "./fork/artifacts/ArtifactRoutes.ts";
+import * as ArtifactService from "./fork/artifacts/ArtifactService.ts";
+import * as ArtifactSigner from "./fork/artifacts/ArtifactSigner.ts";
 import * as ForkSettings from "./fork/ForkSettings.ts";
 import * as HeldQueueResumer from "./fork/HeldQueueResumer.ts";
 import * as DelegatedRequestTimeout from "./fork/DelegatedRequestTimeout.ts";
@@ -927,8 +933,24 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ),
 );
 
+const layerArtifacts = ArtifactDelivery.layer.pipe(
+  Layer.provideMerge(ArtifactService.layer),
+  Layer.provideMerge(
+    Layer.mergeAll(
+      ArtifactSigner.layer,
+      ArtifactConfigStore.layer.pipe(Layer.provide(SqlitePersistence.layerConfig)),
+      // ArtifactService reads it optionally, so it must be provided here or the check is skipped.
+      ProjectStore.layer.pipe(Layer.provide(SqlitePersistence.layerConfig)),
+      ArtifactGit.layer().pipe(
+        Layer.provide(ArtifactGit.commandRunnerLayer.pipe(Layer.provide(ProcessRunner.layer))),
+      ),
+    ),
+  ),
+);
+
 const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   Layer.provideMerge(ForkSettings.layer.pipe(Layer.provide(SqlitePersistence.layerConfig))),
+  Layer.provideMerge(layerArtifacts),
   Layer.provideMerge(layerPtyAdapter),
   Layer.provideMerge(AcpRegistrySupport.layerFromHost.pipe(Layer.provide(ProviderHostLive.layer))),
   Layer.provideMerge(
@@ -1045,6 +1067,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerAssetRoute,
     ServerHttp.layerAttachmentUploadRoute,
     LimbaseMigrationRoute.layer,
+    ArtifactRoutes.layer,
     GuestHttp.layer,
     LinkThreadHttp.layer,
     DeviceHubProxy.layer,
