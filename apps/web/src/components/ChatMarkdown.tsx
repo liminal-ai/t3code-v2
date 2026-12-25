@@ -98,6 +98,8 @@ import { parseWorkflowRunHref } from "@t3tools/shared/workflowRunLinks";
 import { Link } from "@tanstack/react-router";
 import { AssistantCitationEmbed } from "./chat/AssistantCitationChip";
 import { MarkdownThreadLink } from "./chat/MarkdownThreadLink";
+import { parseArtifactLinkHref } from "../fork/artifacts/artifactLinks";
+import { MarkdownArtifactLink } from "../fork/artifacts/MarkdownArtifactLink";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { artifactTemplateFromHastProperties } from "@t3tools/shared/codexArtifactTemplates";
 import {
@@ -465,6 +467,7 @@ function markdownUrlTransform(href: string) {
   if (parseAssistantCitationHref(href)) return href;
   if (parseComposerContextHref(href)) return href;
   if (parseThreadLinkHref(href)) return href;
+  if (parseArtifactLinkHref(href)) return href;
   if (isWindowsDrivePathHref(href)) return href;
   if (isLocalEditorFileHref(href)) return href;
   if (parseMarkdownSandboxFileLink(href)) return href;
@@ -1479,6 +1482,12 @@ const CHAT_MARKDOWN_COMPONENTS = {
       ) : (
         <span>{label ?? gt`Thread`}</span>
       );
+    }
+    const artifactLink = href ? parseArtifactLinkHref(href) : null;
+    if (artifactLink) {
+      const written = hastPlainTextDeep(node);
+      const label = written && parseArtifactLinkHref(written) === null ? written : null;
+      return <MarkdownArtifactLink link={artifactLink} label={label} />;
     }
     const contextReference = href ? parseComposerContextHref(href) : null;
     if (contextReference) {

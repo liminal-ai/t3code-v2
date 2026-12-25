@@ -1,5 +1,11 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
-import { ArrowDownIcon, ArrowUpIcon, DownloadIcon, FolderCodeIcon } from "lucide-react";
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  DownloadIcon,
+  FolderCodeIcon,
+  PresentationIcon,
+} from "lucide-react";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 
 import ChatMarkdown from "~/components/ChatMarkdown";
@@ -249,6 +255,8 @@ export function ArtifactDocument(props: {
   /** The version on screen; the first is current, and the rest are read only. */
   readonly version: ArtifactVersion;
   readonly eyebrow: string;
+  /** The agent that showed this artifact, so it reads apart from the user's own browsing. */
+  readonly presentedBy: string | null;
   readonly attachedTo: readonly ThreadInfo[];
   readonly activeThreadKey: string | null;
   readonly fullWidth: boolean;
@@ -273,9 +281,17 @@ export function ArtifactDocument(props: {
     >
       {props.banner}
       <header className="mb-5">
-        <p className="text-3xs font-semibold tracking-widest text-primary uppercase">
-          {props.eyebrow}
-        </p>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <p className="text-3xs font-semibold tracking-widest text-primary uppercase">
+            {props.eyebrow}
+          </p>
+          {props.presentedBy ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/8 px-2 py-px text-2xs text-foreground">
+              <PresentationIcon aria-hidden className="size-3 text-primary" />
+              Shown by {props.presentedBy} · sample
+            </span>
+          ) : null}
+        </div>
         <h1 className="mt-1.5 font-serif text-3xl leading-tight font-medium tracking-tight text-balance text-foreground">
           {markdown?.title ?? artifact.title}
         </h1>

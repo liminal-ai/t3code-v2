@@ -8,10 +8,13 @@ import {
   deleteArtifact,
   detachArtifact,
   openArtifacts,
+  presentArtifactIfActive,
   renameArtifact,
   resetSampleData,
   restoreVersion,
+  saveFromAgent,
   setArtifactTaskChecked,
+  setForegroundThread,
   useArtifactsStore,
 } from "./artifactsStore";
 import { currentContent } from "./model";
@@ -37,6 +40,7 @@ beforeEach(() => {
     selection: {},
     open: false,
     target: null,
+    foregroundThreadKey: null,
   });
   openArtifacts({ project: family, thread: patrick, projectThreads: [savannah, groceries] });
 });
@@ -47,7 +51,13 @@ describe("opening", () => {
     expect(titles(patrick.key)).toEqual(["Drive itinerary", "Trip Companion", "Packing checklist"]);
     expect(titles(savannah.key)).toEqual(["Hotels", "Trip budget.csv"]);
     expect(titles(groceries.key)).toEqual([]);
-    expect(state().target).toEqual({ project: family, thread: patrick, tab: "thread" });
+    expect(state().target).toEqual({
+      project: family,
+      thread: patrick,
+      tab: "thread",
+      artifactId: null,
+      presentedBy: null,
+    });
   });
 
   it("opens on the project when the thread has nothing attached", () => {
@@ -83,6 +93,110 @@ describe("opening", () => {
       "Savannah hotels",
       "Savannah hotel options",
     ]);
+  });
+});
+
+describe("opening on one artifact", () => {
+  it("opens on the thread tab when the artifact is attached there, and remembers it", () => {
+    openArtifacts({
+      project: family,
+      thread: patrick,
+      projectThreads: [],
+      artifactId: "packing-checklist",
+      presentedBy: "Patrick",
+    });
+    expect(state().target).toMatchObject({
+      tab: "thread",
+      artifactId: "packing-checklist",
+      presentedBy: "Patrick",
+    });
+    expect(state().selection[family.key]).toBe("packing-checklist");
+  });
+
+  it("opens on the project tab for an artifact the thread has not attached", () => {
+    openArtifacts({ project: family, thread: patrick, projectThreads: [], artifactId: "hotels" });
+    expect(state().target).toMatchObject({
+      tab: "project",
+      artifactId: "hotels",
+      presentedBy: null,
+    });
+  });
+
+  it("ignores an artifact the project does not have", () => {
+    const before = state().selection;
+    openArtifacts({
+      project: family,
+      thread: patrick,
+      projectThreads: [],
+      artifactId: "deleted-long-ago",
+      presentedBy: "Patrick",
+    });
+    expect(state().target).toMatchObject({ tab: "thread", artifactId: null, presentedBy: null });
+    expect(state().selection).toBe(before);
+  });
+});
+
+describe("an agent presenting an artifact", () => {
+  const present = () =>
+    presentArtifactIfActive({
+      project: family,
+      thread: patrick,
+      projectThreads: [savannah],
+      artifactId: "packing-checklist",
+      presentedBy: "Patrick",
+    });
+
+  it("opens it while the user is looking at the agent's thread", () => {
+    closeArtifacts();
+    setForegroundThread(patrick.key);
+    expect(present()).toBe(true);
+    expect(state().open).toBe(true);
+    expect(state().target).toMatchObject({
+      thread: patrick,
+      artifactId: "packing-checklist",
+      presentedBy: "Patrick",
+    });
+  });
+
+  it("does nothing while the user is elsewhere, and nothing when they come back", () => {
+    closeArtifacts();
+    const session = state().session;
+    setForegroundThread(savannah.key);
+    expect(present()).toBe(false);
+    setForegroundThread(patrick.key);
+    expect(state()).toMatchObject({ open: false, session });
+    setForegroundThread(null);
+    expect(present()).toBe(false);
+    expect(state().open).toBe(false);
+  });
+
+  it("leaves a library the user already has open alone", () => {
+    setForegroundThread(patrick.key);
+    const session = state().session;
+    expect(present()).toBe(false);
+    expect(state().session).toBe(session);
+  });
+});
+
+describe("an agent saving from chat", () => {
+  it("adds a version under the agent's name and attaches it to the thread", () => {
+    const fresh = { key: "env:t-florida", title: "Florida plans" };
+    saveFromAgent(
+      { project: family, thread: fresh, projectThreads: [] },
+      "trip-budget-csv",
+      "Patrick",
+      "Updated from chat",
+    );
+    expect(titles(fresh.key)).toEqual([
+      "Drive itinerary",
+      "Trip Companion",
+      "Packing checklist",
+      "Trip budget.csv",
+    ]);
+    const budget = library().find((artifact) => artifact.id === "trip-budget-csv")!;
+    expect(budget.versions).toHaveLength(3);
+    expect(budget.versions[0]).toMatchObject({ author: "Patrick", summary: "Updated from chat" });
+    expect(budget.versions[0].content).toBe(budget.versions[1]!.content);
   });
 });
 

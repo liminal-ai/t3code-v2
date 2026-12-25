@@ -218,6 +218,17 @@ describe("artifact kinds", () => {
     await expect.element(files.getByText(/fetch\("stops\.json"\)/)).toBeVisible();
   });
 
+  it("sizes a site's frame to its whole page, so the document scrolls instead", async () => {
+    using _library = await freshLibrary();
+    await using _screen = await render(<ArtifactsWorkspaceModal />);
+    openProject();
+    await page.getByRole("button", { name: "Trip Companion" }).click();
+    const frame = page.getByTitle("Trip Companion").element() as HTMLIFrameElement;
+    await expect.poll(() => frame.getBoundingClientRect().height).toBeGreaterThan(800);
+    const stage = page.getByRole("main").element();
+    expect(stage.scrollHeight).toBeGreaterThan(stage.clientHeight);
+  });
+
   it("checks off a task and keeps it checked after moving away", async () => {
     using _library = await freshLibrary();
     await using _screen = await render(<ArtifactsWorkspaceModal />);
@@ -246,6 +257,27 @@ describe("artifact kinds", () => {
     await expect.element(page.getByRole("button", { name: "History, 4 versions" })).toBeVisible();
     await expect.element(page.getByText(/Drive straight through on I-95/)).toBeVisible();
     await expect.element(page.getByRole("status")).not.toBeInTheDocument();
+  });
+});
+
+describe("at phone width", () => {
+  it("keeps the close button on screen and working", async () => {
+    using _library = await freshLibrary();
+    await page.viewport(390, 844);
+    await using _screen = await render(<ChatWithLibrary />);
+    openArtifacts({ project: family, thread: patrick, projectThreads: [], artifactId: "hotels" });
+    await expect.element(heading("Overnight in Savannah")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Attach" })).toBeVisible();
+
+    const close = page.getByRole("button", { name: "Back to Patrick" });
+    const box = close.element().getBoundingClientRect();
+    expect(box.left).toBeGreaterThanOrEqual(0);
+    expect(box.right).toBeLessThanOrEqual(390);
+    const bar = close.element().parentElement!;
+    expect(bar.scrollWidth).toBeLessThanOrEqual(bar.clientWidth);
+
+    await close.click();
+    await expect.element(dialog()).not.toBeInTheDocument();
   });
 });
 

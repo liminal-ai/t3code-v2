@@ -73,6 +73,7 @@ import {
   treeOrder,
   type Artifact,
 } from "./model";
+import { resetSampleChat } from "./sampleChatStore";
 import { SiteFilesPanel } from "./SiteArtifact";
 
 const EMPTY_LIBRARY: readonly Artifact[] = [];
@@ -81,6 +82,8 @@ const IGNORE_ARROWS =
 
 function initialSelection(data: ArtifactsData, target: ArtifactsTarget): Artifact | null {
   const library = data.libraries[target.project.key] ?? [];
+  const asked = library.find((artifact) => artifact.id === target.artifactId);
+  if (asked) return asked;
   const remembered = data.selection[target.project.key];
   const ids =
     target.tab === "thread" && target.thread
@@ -108,8 +111,8 @@ function IconButton({
   );
 }
 
-function BarSeparator() {
-  return <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-border" />;
+function BarSeparator(props: { readonly className?: string }) {
+  return <span aria-hidden className={cn("mx-1 h-4 w-px shrink-0 bg-border", props.className)} />;
 }
 
 function SamplePreviewPopover() {
@@ -139,6 +142,7 @@ function SamplePreviewPopover() {
           render={<Button size="sm" variant="outline" className="mt-4" />}
           onClick={() => {
             resetSampleData();
+            resetSampleChat();
             notify("Sample data reset");
           }}
         >
@@ -446,8 +450,13 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
               </MenuPopup>
             </Menu>
           ) : null}
-          <BarSeparator />
-          <IconButton label="Previous artifact" disabled={!order.length} onClick={() => step(-1)}>
+          <BarSeparator className="max-sm:hidden" />
+          <IconButton
+            label="Previous artifact"
+            className="max-sm:hidden"
+            disabled={!order.length}
+            onClick={() => step(-1)}
+          >
             <ChevronLeftIcon />
           </IconButton>
           <span
@@ -456,7 +465,12 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
           >
             {position >= 0 ? position + 1 : "–"} / {order.length}
           </span>
-          <IconButton label="Next artifact" disabled={!order.length} onClick={() => step(1)}>
+          <IconButton
+            label="Next artifact"
+            className="max-sm:hidden"
+            disabled={!order.length}
+            onClick={() => step(1)}
+          >
             <ChevronRightIcon />
           </IconButton>
           <IconButton
@@ -467,10 +481,11 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
           >
             {fullWidth ? <Minimize2Icon /> : <Maximize2Icon />}
           </IconButton>
-          <BarSeparator />
+          <BarSeparator className="max-sm:hidden" />
           <Button
             size="xs"
             variant="ghost"
+            className="shrink-0"
             aria-label={thread ? `Back to ${thread.title}` : "Close"}
             onClick={closeArtifacts}
           >
@@ -527,6 +542,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
                   artifact={selected}
                   version={version}
                   eyebrow={selected.folder.at(-1) ?? project.name}
+                  presentedBy={selected.id === target.artifactId ? target.presentedBy : null}
                   attachedTo={attachedTo}
                   activeThreadKey={thread?.key ?? null}
                   fullWidth={fullWidth}

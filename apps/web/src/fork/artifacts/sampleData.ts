@@ -2,6 +2,7 @@
 import {
   buildPdf,
   parseFolderPath,
+  slug,
   type Artifact,
   type ArtifactContent,
   type ArtifactVersion,
@@ -51,13 +52,6 @@ const pdf = (title: string, pages: readonly PdfPage[]): ArtifactContent => ({
 function textFile(mime: string, description: string, text: string): ArtifactContent {
   const blob = new Blob([text], { type: mime });
   return { kind: "file", mime, description, size: blob.size, load: async () => blob };
-}
-
-export function slug(title: string): string {
-  return title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
 }
 
 function firstDraft(content: ArtifactContent): ArtifactContent | null {
@@ -1041,6 +1035,13 @@ export function sampleLibrary(projectName: string, nowMs: number): readonly Arti
   return SAMPLES[collectionFor(projectName)]().map((sample) => toArtifact(sample, nowMs));
 }
 
+const SAMPLE_AGENT_THREAD = /patrick|florida/i;
+
+/** Family threads with Patrick, where the sample plays his side of the chat. */
+export function isSampleAgentThread(projectName: string, threadTitle: string): boolean {
+  return collectionFor(projectName) === "family" && SAMPLE_AGENT_THREAD.test(threadTitle);
+}
+
 /** The artifacts a thread starts with, from words in its title. */
 export function seededAttachments(projectName: string, threadTitle: string): readonly string[] {
   const titles = (() => {
@@ -1050,7 +1051,7 @@ export function seededAttachments(projectName: string, threadTitle: string): rea
       case "starter":
         return [];
       case "family":
-        if (/patrick|florida/i.test(threadTitle))
+        if (SAMPLE_AGENT_THREAD.test(threadTitle))
           return ["Drive itinerary", "Trip Companion", "Packing checklist"];
         if (/savannah|hotel/i.test(threadTitle)) return ["Hotels", "Trip budget.csv"];
         if (/kitchen|renovation/i.test(threadTitle))

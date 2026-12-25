@@ -41,6 +41,13 @@ export interface Artifact {
   readonly versions: readonly [ArtifactVersion, ...ArtifactVersion[]];
 }
 
+export function slug(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
 export function currentContent(artifact: Artifact): ArtifactContent {
   return artifact.versions[0].content;
 }
@@ -94,7 +101,7 @@ export function typeLabel(artifact: Artifact): string {
   }
 }
 
-function extensionOf(name: string): string {
+export function extensionOf(name: string): string {
   const match = /\.([a-z0-9]+)$/i.exec(name);
   return match ? match[1]! : "";
 }
@@ -251,6 +258,11 @@ const DATA_URL_TYPES: Readonly<Record<string, string>> = {
   json: "application/json",
 };
 
+/** The frame takes theme changes in place, so a site keeps its state when T3 switches theme. */
+export const SITE_THEME_MESSAGE = "t3-site-theme";
+/** The frame reports its page height, so the document scrolls instead of the frame. */
+export const SITE_HEIGHT_MESSAGE = "t3-site-height";
+
 /**
  * One self-contained page for a sandboxed `srcdoc` frame, which can load nothing relative:
  * stylesheets and scripts go inline, images become data URLs, and `fetch` of a site path
@@ -269,7 +281,13 @@ export function siteDocument(files: readonly SiteFile[], theme: SiteTheme): stri
     `<script>const siteFiles=${JSON.stringify(data).replace(/</g, "\\u003c")};` +
     `const folderFetch=window.fetch.bind(window);` +
     `window.fetch=(input,init)=>typeof input==="string"&&input in siteFiles` +
-    `?Promise.resolve(new Response(siteFiles[input])):folderFetch(input,init);</script>`;
+    `?Promise.resolve(new Response(siteFiles[input])):folderFetch(input,init);` +
+    `addEventListener("message",(event)=>{if(event.source!==parent||event.data?.type!=="${SITE_THEME_MESSAGE}")return;` +
+    `const root=document.documentElement.style;root.colorScheme=event.data.theme.scheme;` +
+    `for(const[name,value]of Object.entries(event.data.theme.tokens))root.setProperty("--"+name,value);});` +
+    `new ResizeObserver(()=>parent.postMessage({type:"${SITE_HEIGHT_MESSAGE}",` +
+    `height:Math.ceil(document.documentElement.getBoundingClientRect().height)},"*"))` +
+    `.observe(document.documentElement);</script>`;
   return (byPath.get("index.html") ?? "")
     .replace(/<link rel="stylesheet" href="([^"]+)">/g, (tag, path: string) =>
       byPath.has(path) ? `<style>${byPath.get(path)}</style>` : tag,

@@ -1,11 +1,16 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import { FileCodeIcon, FileImageIcon, XIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { Button } from "~/components/ui/button";
-import { useTheme } from "~/hooks/useTheme";
 import { cn } from "~/lib/utils";
-import { siteDocument, type SiteFile, type SiteTheme } from "./model";
+import {
+  SITE_HEIGHT_MESSAGE,
+  SITE_THEME_MESSAGE,
+  siteDocument,
+  type SiteFile,
+  type SiteTheme,
+} from "./model";
 
 const SITE_TOKENS = [
   "background",
@@ -19,25 +24,72 @@ const SITE_TOKENS = [
   "primary-foreground",
   "font-sans",
 ];
+const MAX_FRAME_HEIGHT = 20_000;
 
-function readSiteTheme(scheme: SiteTheme["scheme"]): SiteTheme {
-  const style = getComputedStyle(document.documentElement);
-  return {
-    scheme,
+let lastTheme: { readonly key: string; readonly theme: SiteTheme } | null = null;
+
+// T3 themes by the root's class, inline variables and theme id, not only by the system scheme.
+function readSiteTheme(): SiteTheme {
+  const root = document.documentElement;
+  const style = getComputedStyle(root);
+  const theme: SiteTheme = {
+    scheme: root.classList.contains("dark") ? "dark" : "light",
     tokens: Object.fromEntries(
       SITE_TOKENS.map((name) => [name, style.getPropertyValue(`--${name}`).trim()]),
     ),
   };
+  const key = JSON.stringify(theme);
+  if (lastTheme?.key !== key) lastTheme = { key, theme };
+  return lastTheme.theme;
+}
+
+function subscribeTheme(onChange: () => void): () => void {
+  const observer = new MutationObserver(onChange);
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["class", "style", "data-theme-id"],
+  });
+  return () => observer.disconnect();
+}
+
+function sendTheme(frame: HTMLIFrameElement | null, theme: SiteTheme): void {
+  // The sandboxed page has an opaque origin, which no target origin can name.
+  frame?.contentWindow?.postMessage({ type: SITE_THEME_MESSAGE, theme }, "*");
 }
 
 export function SiteFrame(props: { readonly title: string; readonly files: readonly SiteFile[] }) {
-  const { resolvedTheme } = useTheme();
+  const theme = useSyncExternalStore(subscribeTheme, readSiteTheme);
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  // The page keeps the theme it loaded with; later changes reach it as messages, without a reload.
+  const [loadTheme] = useState(theme);
+  const [height, setHeight] = useState<number | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- sends T3's new theme into the running site, which cannot read the parent page
+  useEffect(() => sendTheme(frameRef.current, theme), [theme]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for the height the running site reports, so the frame fits its page
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const data: unknown = event.data;
+      if (event.source !== frameRef.current?.contentWindow) return;
+      if (typeof data !== "object" || data === null) return;
+      const message = data as { readonly type?: unknown; readonly height?: unknown };
+      if (message.type !== SITE_HEIGHT_MESSAGE || typeof message.height !== "number") return;
+      setHeight(Math.min(message.height, MAX_FRAME_HEIGHT));
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
   return (
     <iframe
+      ref={frameRef}
       sandbox="allow-scripts allow-forms"
       title={props.title}
-      srcDoc={siteDocument(props.files, readSiteTheme(resolvedTheme))}
-      className="min-h-[560px] w-full flex-1 rounded-xl border bg-background"
+      srcDoc={siteDocument(props.files, loadTheme)}
+      onLoad={(event) => sendTheme(event.currentTarget, theme)}
+      style={height === null ? undefined : { height }}
+      className="min-h-[540px] w-full grow rounded-xl border bg-background"
     />
   );
 }

@@ -2,8 +2,8 @@
 import { setMarkdownTaskChecked } from "@t3tools/shared/markdownTaskEdits";
 import { create } from "zustand";
 
-import type { Artifact, ArtifactVersion } from "./model";
-import { sampleLibrary, samplePeerThreads, seededAttachments, slug } from "./sampleData";
+import { slug, type Artifact, type ArtifactVersion } from "./model";
+import { sampleLibrary, samplePeerThreads, seededAttachments } from "./sampleData";
 
 export interface ProjectInfo {
   readonly key: string;
@@ -22,6 +22,10 @@ export interface ArtifactsTarget {
   /** The thread the library opened from, when it belongs to the project. */
   readonly thread: ThreadInfo | null;
   readonly tab: ArtifactsTab;
+  /** Opens on this artifact instead of the one the project last showed. */
+  readonly artifactId: string | null;
+  /** The agent that put the artifact on screen, when one did rather than the user. */
+  readonly presentedBy: string | null;
 }
 
 interface KnownThread {
@@ -43,6 +47,8 @@ interface ArtifactsState extends ArtifactsData {
   /** Changes on every open, so the workspace starts fresh. */
   readonly session: number;
   readonly target: ArtifactsTarget | null;
+  /** The thread the user is looking at in the main window, if any. */
+  readonly foregroundThreadKey: string | null;
 }
 
 const EMPTY_DATA: ArtifactsData = { libraries: {}, attachments: {}, threads: {}, selection: {} };
@@ -56,6 +62,7 @@ export const useArtifactsStore = create<ArtifactsState>(() => ({
   open: false,
   session: 0,
   target: null,
+  foregroundThreadKey: null,
 }));
 
 const SAMPLE_THREAD_PREFIX = "sample:";
@@ -124,24 +131,66 @@ export interface OpenArtifactsInput {
   readonly projectThreads: readonly ThreadInfo[];
   /** Defaults to the thread's attachments when it has any, else the whole project. */
   readonly tab?: ArtifactsTab;
+  /** Opens on this artifact; the tab then defaults to the thread when it is attached there. */
+  readonly artifactId?: string;
+  readonly presentedBy?: string | null;
+}
+
+export interface ThreadPlace {
+  readonly project: ProjectInfo;
+  readonly thread: ThreadInfo;
+  readonly projectThreads: readonly ThreadInfo[];
+}
+
+function seedPlace(data: ArtifactsData, input: OpenArtifactsInput): ArtifactsData {
+  const threads = input.thread ? [...input.projectThreads, input.thread] : input.projectThreads;
+  return seedProject(data, input.project, threads, Date.now());
 }
 
 export function openArtifacts(input: OpenArtifactsInput): void {
-  const threads = input.thread ? [...input.projectThreads, input.thread] : input.projectThreads;
   useArtifactsStore.setState((state) => {
-    const data = seedProject(state, input.project, threads, Date.now());
-    const attached = input.thread ? (data.attachments[input.thread.key]?.length ?? 0) : 0;
+    const data = seedPlace(state, input);
+    const attached = input.thread ? (data.attachments[input.thread.key] ?? []) : [];
+    const wanted = input.artifactId;
+    const library = data.libraries[input.project.key] ?? [];
+    const artifactId = wanted && library.some((artifact) => artifact.id === wanted) ? wanted : null;
+    const showsInThread = artifactId ? attached.includes(artifactId) : attached.length > 0;
+    const tab = input.tab ?? (showsInThread ? "thread" : "project");
     return {
       ...data,
+      selection: artifactId
+        ? { ...data.selection, [input.project.key]: artifactId }
+        : data.selection,
       open: true,
       session: state.session + 1,
       target: {
         project: input.project,
         thread: input.thread,
-        tab: input.tab ?? (attached > 0 ? "thread" : "project"),
+        tab,
+        artifactId,
+        presentedBy: artifactId ? (input.presentedBy ?? null) : null,
       },
     };
   });
+}
+
+export function setForegroundThread(threadKey: string | null): void {
+  useArtifactsStore.setState({ foregroundThreadKey: threadKey });
+}
+
+/**
+ * Opens what an agent presents only while the user is looking at the agent's thread, and the
+ * library is not already open. Otherwise it does nothing and keeps nothing: the link in chat waits,
+ * and nothing pops up when the user comes back.
+ */
+export function presentArtifactIfActive(
+  input: ThreadPlace & { readonly artifactId: string; readonly presentedBy: string },
+): boolean {
+  const state = useArtifactsStore.getState();
+  const pageHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+  if (state.open || pageHidden || state.foregroundThreadKey !== input.thread.key) return false;
+  openArtifacts(input);
+  return true;
 }
 
 export function closeArtifacts(): void {
@@ -261,6 +310,40 @@ export function restoreVersion(projectKey: string, artifactId: string, versionId
     };
     return { ...artifact, versions: [version, ...artifact.versions] };
   });
+}
+
+/** An agent saving from chat: a new version under its name, attached to its thread. */
+export function saveFromAgent(
+  place: ThreadPlace,
+  artifactId: string,
+  author: string,
+  summary: string,
+): void {
+  useArtifactsStore.setState((state) => seedPlace(state, place));
+  updateArtifact(place.project.key, artifactId, (artifact) => {
+    const version: ArtifactVersion = {
+      ...artifact.versions[0],
+      id: `${artifact.id}-v${artifact.versions.length + 1}`,
+      author,
+      at: new Date().toISOString(),
+      summary,
+    };
+    return { ...artifact, versions: [version, ...artifact.versions] };
+  });
+  attachArtifact(place.thread.key, artifactId);
+}
+
+const sampleCatalogs = new Map<string, readonly Artifact[]>();
+
+/** The project's library, or before it first opens, the sample it will start from. */
+export function projectLibrary(data: ArtifactsData, project: ProjectInfo): readonly Artifact[] {
+  const library = data.libraries[project.key];
+  if (library) return library;
+  const cached = sampleCatalogs.get(project.name);
+  if (cached) return cached;
+  const catalog = sampleLibrary(project.name, Date.now());
+  sampleCatalogs.set(project.name, catalog);
+  return catalog;
 }
 
 export function addArtifact(projectKey: string, artifact: Artifact, attachTo: string | null): void {
