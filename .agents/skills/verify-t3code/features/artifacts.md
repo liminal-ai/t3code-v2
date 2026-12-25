@@ -59,5 +59,4 @@ Preconditions:
 - Replay turns never call MCP tools, so `artifact_show`, agent-written links and agent promotion need a real provider.
 - A delivery grant lasts 15 minutes. A frame left open longer can fail to load a file it fetches late; reopen the artifact for a fresh grant.
 - `artifact_show` is dropped, not queued, when the thread is not on screen, the page is hidden, or the library is open. A proof of `artifacts-show` keeps the thread on screen until the turn ends.
-- A site downloads as `.zip` through the direct link with the browser's session, so a T3 Connect browser downloads single files but not a site's zip.
 - An artifact created outside T3 has the key `path:<path>` until a change through T3 gives it an id. A `t3-artifact://path%3A…` link still resolves.

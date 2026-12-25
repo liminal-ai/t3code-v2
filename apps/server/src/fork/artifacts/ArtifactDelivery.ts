@@ -251,7 +251,11 @@ const make = Effect.gen(function* () {
       ? {
           grantKind: "artifact-site",
           siteRootRelativePath: target.artifactPath,
-          entryFileName: target.filePath.slice(target.artifactPath.length + 1),
+          // A site download is the whole site as one zip.
+          entryFileName:
+            options.download === true
+              ? `${baseNameOf(target.artifactPath)}.zip`
+              : target.filePath.slice(target.artifactPath.length + 1),
           ...shared,
         }
       : {
@@ -301,6 +305,38 @@ const make = Effect.gen(function* () {
     return claims.value.expiresAt > now ? claims : Option.none<GrantClaims>();
   });
 
+  const siteZip = Effect.fn("ArtifactDelivery.siteZip")(function* (
+    projectId: ProjectId,
+    artifactPath: string,
+    revision: string | undefined,
+  ) {
+    if (revision === undefined) return yield* service.exportSiteZip(projectId, artifactPath);
+    const dir = yield* projectDir(projectId);
+    const root = baseNameOf(artifactPath);
+    const files = yield* git.listFilesAtRevision(dir, artifactPath, revision);
+    if (!files.some((file) => file.relativePath === SITE_ENTRY)) {
+      return yield* new ArtifactError({
+        code: "not_found",
+        message: `${artifactPath} was not a site at ${revision}.`,
+      });
+    }
+    const entries: Array<ZipEntry> = [];
+    for (const file of files) {
+      entries.push({
+        relativePath: `${root}/${file.relativePath}`,
+        bytes: yield* git.readFileAtRevision(dir, `${artifactPath}/${file.relativePath}`, revision),
+      });
+    }
+    return { fileName: `${root}.zip`, bytes: createZipBuffer(entries) };
+  });
+
+  const readSiteZip = (target: ArtifactTarget) =>
+    siteZip(
+      target.projectId,
+      target.artifactPath,
+      target.source.type === "revision" ? target.source.revision : undefined,
+    );
+
   const resolveGrantRequest = Effect.fn("ArtifactDelivery.resolveGrantRequest")(function* (
     token: string,
     rawRelativeSubpath: string,
@@ -337,6 +373,19 @@ const make = Effect.gen(function* () {
       return Option.isNone(bytes) ? null : deliveryFile(grant.relativePath, bytes.value, download);
     }
 
+    if (download) {
+      if (subpath !== grant.entryFileName) return null;
+      const zip = yield* siteZip(grant.projectId, grant.siteRootRelativePath, grant.revision);
+      return {
+        bytes: zip.bytes,
+        mimeType: "application/zip",
+        fileName: grant.entryFileName,
+        download: true,
+        isHtml: false,
+        isXmlOrSvg: false,
+      } satisfies ArtifactDeliveryFile;
+    }
+
     const repoPath = `${grant.siteRootRelativePath}/${subpath}`;
     const bytes =
       grant.revision === undefined
@@ -360,34 +409,6 @@ const make = Effect.gen(function* () {
             target.source.revision,
           );
     return deliveryFile(target.filePath, bytes, options.download === true);
-  });
-
-  const readSiteZip = Effect.fn("ArtifactDelivery.readSiteZip")(function* (target: ArtifactTarget) {
-    if (target.source.type === "working") {
-      return yield* service.exportSiteZip(target.projectId, target.artifactPath);
-    }
-    const { revision } = target.source;
-    const dir = yield* projectDir(target.projectId);
-    const root = baseNameOf(target.artifactPath);
-    const files = yield* git.listFilesAtRevision(dir, target.artifactPath, revision);
-    if (!files.some((file) => file.relativePath === SITE_ENTRY)) {
-      return yield* new ArtifactError({
-        code: "not_found",
-        message: `${target.artifactPath} was not a site at ${revision}.`,
-      });
-    }
-    const entries: Array<ZipEntry> = [];
-    for (const file of files) {
-      entries.push({
-        relativePath: `${root}/${file.relativePath}`,
-        bytes: yield* git.readFileAtRevision(
-          dir,
-          `${target.artifactPath}/${file.relativePath}`,
-          revision,
-        ),
-      });
-    }
-    return { fileName: `${root}.zip`, bytes: createZipBuffer(entries) };
   });
 
   return ArtifactDelivery.of({

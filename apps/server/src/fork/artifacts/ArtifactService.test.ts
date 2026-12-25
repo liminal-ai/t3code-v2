@@ -11,11 +11,12 @@ import * as Stream from "effect/Stream";
 
 import { createAttachmentId } from "../../attachmentStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ArtifactConfigStore from "./ArtifactConfigStore.ts";
 import * as ArtifactGit from "./ArtifactGit.ts";
 import * as ArtifactService from "./ArtifactService.ts";
-import { LEE, PATRICK, makeGhMock } from "./Artifacts.testkit.ts";
+import { LEE, PATRICK, makeGhMock, registerProject } from "./Artifacts.testkit.ts";
 import { createZipBuffer, extractZipEntries } from "./ArtifactZip.ts";
 
 const FAMILY = ProjectId.make("family");
@@ -1635,5 +1636,37 @@ it.effect("refuses links into .git or .t3-artifacts, and symlinks committed to h
       yield* h.service.restore({ projectId: FAMILY, key: trip.key, revision: siteRev, actor: LEE });
       expect(yield* h.fs.readDirectory(h.onDisk("family", "trip"))).toEqual(["index.html"]);
     }),
+  ),
+);
+
+it.effect("refuses a project T3 does not know, and creates no folder for it", () =>
+  Effect.gen(function* () {
+    yield* registerProject(FAMILY);
+    const h = yield* harness;
+    const created = yield* h.create("notes/known.md", "# Known\n");
+    expect(created.projectId).toBe(FAMILY);
+
+    const ghostCreate = yield* h.service
+      .create({ projectId: WORK, path: "notes/orphan.md", content: "x", actor: PATRICK })
+      .pipe(Effect.flip);
+    expect(ghostCreate).toMatchObject({ code: "not_found", message: "No project has id work." });
+    const attempts: ReadonlyArray<Effect.Effect<unknown, { readonly code: string }>> = [
+      h.service.list({ projectId: WORK }),
+      h.service.get({ projectId: WORK, key: created.key }),
+      h.service.history({ projectId: WORK, key: created.key }),
+      h.service.getRemote(WORK),
+      h.service.disconnectRemote(WORK),
+      h.service.resolveArtifactTarget({ projectId: WORK, path: "notes/known.md" }),
+    ];
+    for (const attempt of attempts) {
+      expect(yield* codeOf(attempt)).toBe("not_found");
+    }
+    expect(yield* h.fs.exists(h.projectDir("work"))).toBe(false);
+  }).pipe(
+    Effect.provide(
+      makeLayer().layer.pipe(
+        Layer.provideMerge(ProjectStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
+      ),
+    ),
   ),
 );

@@ -37,6 +37,7 @@ import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as ArtifactConfigStore from "../ArtifactConfigStore.ts";
 import * as ArtifactGit from "../ArtifactGit.ts";
 import * as ArtifactService from "../ArtifactService.ts";
+import { registerProject } from "../Artifacts.testkit.ts";
 import {
   ArtifactListTool,
   ArtifactManageTool,
@@ -98,6 +99,8 @@ const layerSeedThreads = Layer.effectDiscard(
       return [created, runEvent(`seed:artifact-mcp:run:${index}`, "run.created", run)];
     });
     yield* eventSink.write({ events });
+    yield* registerProject(FAMILY);
+    yield* registerProject(WORKSHOP);
   }),
 );
 
@@ -862,6 +865,26 @@ describe("artifact MCP toolkit", () => {
       ).toBe("capability_denied");
       expect((yield* failed(reader, "artifact_list", {})).code).toBe("target_required");
       expect((yield* read(A, { key: created.key })).content).toBe("# Outside\n");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("refuses a project T3 does not know, and creates no library for it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const ghost = ProjectId.make("ghost-project");
+      const client = clientScope("full-access");
+      const refused = yield* failed(client, "artifact_write", {
+        action: "create",
+        projectId: ghost,
+        path: "notes/orphan.md",
+        content: "# Orphan\n",
+      });
+      expect(refused).toMatchObject({
+        code: "not_found",
+        message: "No project has id ghost-project.",
+      });
+      expect((yield* failed(client, "artifact_list", { projectId: ghost })).code).toBe("not_found");
+      expect(yield* fs.exists(yield* projectDir(ghost))).toBe(false);
     }).pipe(Effect.provide(layerTest)),
   );
 

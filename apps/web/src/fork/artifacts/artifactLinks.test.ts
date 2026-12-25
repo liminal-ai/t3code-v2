@@ -1,7 +1,7 @@
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveArtifactLink } from "./artifactLinkRoute";
+import { artifactLinkOutcome, resolveArtifactLink } from "./artifactLinkRoute";
 import { createFakeArtifactsClient } from "./artifacts.testkit";
 import {
   artifactLinkHref,
@@ -102,5 +102,32 @@ describe("resolveArtifactLink", () => {
     expect(
       resolveArtifactLink(projects, { projectId: "project-elsewhere", path: "a.md", id: null }),
     ).toBeNull();
+  });
+});
+
+describe("artifactLinkOutcome", () => {
+  const link = {
+    environmentId: EnvironmentId.make("env-b"),
+    projectId: ProjectId.make("project-family"),
+    projectName: "Family",
+    artifactKey: "art_1",
+  };
+
+  it("opens as soon as a loaded environment holds the project, even while another is pending", () => {
+    expect(artifactLinkOutcome({ link, allEnvironmentsReady: false, waitExpired: false })).toBe(
+      link,
+    );
+  });
+
+  it("waits for pending environments, then gives up when all load or the wait runs out", () => {
+    expect(
+      artifactLinkOutcome({ link: null, allEnvironmentsReady: false, waitExpired: false }),
+    ).toBe("wait");
+    expect(
+      artifactLinkOutcome({ link: null, allEnvironmentsReady: true, waitExpired: false }),
+    ).toBe("missing");
+    expect(
+      artifactLinkOutcome({ link: null, allEnvironmentsReady: false, waitExpired: true }),
+    ).toBe("missing");
   });
 });

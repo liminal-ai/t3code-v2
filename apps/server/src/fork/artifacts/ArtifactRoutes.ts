@@ -30,6 +30,7 @@ import {
   failEnvironmentScopeRequired,
 } from "../../auth/http.ts";
 import { downloadContentDisposition } from "../../http.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { requestUrl } from "../../requestUrl.ts";
 import {
   ARTIFACT_DIRECT_ROUTE_PREFIX,
@@ -309,6 +310,13 @@ const uploadRoute = HttpRouter.add(
     const threadId = rawThreadId === null ? Option.none<ThreadId>() : decodeThreadId(rawThreadId);
     if (rawThreadId !== null && Option.isNone(threadId)) {
       return jsonError(400, "threadId is not a thread id.");
+    }
+    const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
+    if (Option.isSome(threadId) && Option.isSome(threads)) {
+      const thread = yield* threads.value.getThreadShell(threadId.value);
+      if (thread === null || thread.deletedAt !== null || thread.projectId !== projectId.value) {
+        return jsonError(400, "threadId does not belong to that project.");
+      }
     }
     const actor: ArtifactActor = Option.match(threadId, {
       onNone: () => UPLOAD_ACTOR,

@@ -53,6 +53,7 @@ import {
   toSafeThreadAttachmentSegment,
 } from "../../attachmentStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ArtifactConfigStore from "./ArtifactConfigStore.ts";
 import * as ArtifactGit from "./ArtifactGit.ts";
 import {
@@ -335,6 +336,8 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const git = yield* ArtifactGit.ArtifactGit;
   const store = yield* ArtifactConfigStore.ArtifactConfigStore;
+  // Optional so isolated tests can run without orchestration; the server always provides it.
+  const projects = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const events = yield* PubSub.unbounded<ArtifactEvent>();
@@ -356,8 +359,21 @@ const make = Effect.gen(function* () {
     fields: { readonly artifactKey?: string; readonly path?: string; readonly threadId?: ThreadId },
   ) => publish({ type: "changed", projectId: ctx.projectId, reason, ...fields });
 
+  const requireProject = (projectId: ProjectId) =>
+    Option.isNone(projects)
+      ? Effect.void
+      : projects.value.get(projectId).pipe(
+          Effect.mapError(toStorageError("Could not look up the project")),
+          Effect.flatMap((row) =>
+            Option.isSome(row)
+              ? Effect.void
+              : Effect.fail(notFound(`No project has id ${projectId}.`)),
+          ),
+        );
+
   const projectContext = (projectId: ProjectId) =>
-    artifactProjectDir(config.artifactsDir, projectId).pipe(
+    requireProject(projectId).pipe(
+      Effect.andThen(artifactProjectDir(config.artifactsDir, projectId)),
       Effect.map((dir): ProjectContext => ({ projectId, dir })),
     );
 
@@ -1276,6 +1292,7 @@ const make = Effect.gen(function* () {
     );
 
   const getRemote = Effect.fn("ArtifactService.getRemote")(function* (projectId: ProjectId) {
+    yield* requireProject(projectId);
     const remote = yield* store.getProjectRemote(projectId);
     return {
       defaultGithubOrg: yield* store.getDefaultGithubOrg,

@@ -4,7 +4,7 @@ import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { EventId, type ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ArtifactActor } from "@t3tools/contracts/fork/artifacts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -19,6 +19,7 @@ import * as HttpServer from "effect/http/HttpServer";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
@@ -28,6 +29,34 @@ import * as ArtifactDelivery from "./ArtifactDelivery.ts";
 import * as ArtifactGit from "./ArtifactGit.ts";
 import * as ArtifactService from "./ArtifactService.ts";
 import * as ArtifactSigner from "./ArtifactSigner.ts";
+
+/** Registers `projectId` in the real project store, as creating the project in T3 would. */
+export const registerProject = Effect.fn("Artifacts.registerProject")(function* (
+  projectId: ProjectId,
+) {
+  const projects = yield* ProjectStore.ProjectStoreV2;
+  yield* projects.apply({
+    sequence: 1,
+    eventId: EventId.make(`event:artifacts:project:${projectId}`),
+    type: "project.created",
+    aggregateKind: "project",
+    aggregateId: projectId,
+    occurredAt: "2026-12-01T00:00:00.000Z",
+    commandId: null,
+    causationEventId: null,
+    correlationId: null,
+    metadata: {},
+    payload: {
+      projectId,
+      title: projectId,
+      workspaceRoot: `/projects/${projectId}`,
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    },
+  });
+});
 
 export const PATRICK: ArtifactActor = { kind: "agent", label: "Patrick" };
 export const LEE: ArtifactActor = { kind: "user", label: "Lee" };

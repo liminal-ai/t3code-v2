@@ -1,6 +1,7 @@
 import { assert, describe, expect, it } from "@effect/vitest";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import { ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
 import * as Effect from "effect/Effect";
@@ -13,6 +14,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { ArtifactDelivery } from "./ArtifactDelivery.ts";
 import { ArtifactGit } from "./ArtifactGit.ts";
 import * as ArtifactRoutes from "./ArtifactRoutes.ts";
@@ -187,6 +189,74 @@ describe("artifact HTTP routes", () => {
         );
       }),
     ),
+  );
+
+  it.effect(
+    "a site download grant answers with the site's zip without a session, now or at a revision",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const h = yield* harness;
+          const service = yield* ArtifactService;
+          const delivery = yield* ArtifactDelivery;
+          const site = h.library.tripSite;
+          const zipNames = (response: HttpClientResponse.HttpClientResponse) =>
+            Effect.flatMap(response.arrayBuffer, (bytes) =>
+              Effect.map(extractZipEntries(new Uint8Array(bytes)), (entries) =>
+                entries.map((entry) => entry.relativePath).toSorted(),
+              ),
+            );
+          const allFiles = Object.keys(TRIP_SITE_FILES)
+            .map((name) => `trip-companion/${name}`)
+            .toSorted();
+
+          const current = yield* delivery.issueGrant({
+            projectId: FAMILY,
+            key: site.key,
+            download: true,
+          });
+          expect(current.entryFileName).toBe("trip-companion.zip");
+          expect(current.relativeUrl).toMatch(/\/trip-companion\.zip$/);
+          const response = yield* h.request("GET", current.relativeUrl);
+          expect(response.status).toBe(200);
+          expect(response.headers).toMatchObject({
+            "content-type": "application/zip",
+            "content-disposition": 'attachment; filename="trip-companion.zip"',
+            "access-control-allow-origin": "*",
+          });
+          expect(yield* zipNames(response)).toEqual(allFiles);
+          expect(
+            (yield* h.request("GET", `${h.grantBase(current.relativeUrl)}/index.html`)).status,
+          ).toBe(404);
+
+          yield* service.update({
+            projectId: FAMILY,
+            key: site.key,
+            siteFiles: [{ relativePath: "index.html", content: "<title>Slim</title>" }],
+            actor: PATRICK,
+          });
+          expect(yield* zipNames(yield* h.request("GET", current.relativeUrl))).toEqual([
+            "trip-companion/index.html",
+          ]);
+          const old = yield* delivery.issueGrant({
+            projectId: FAMILY,
+            key: site.key,
+            revision: site.revision,
+            download: true,
+          });
+          expect(yield* zipNames(yield* h.request("GET", old.relativeUrl))).toEqual(allFiles);
+
+          yield* service.delete({ projectId: FAMILY, key: site.key, actor: PATRICK });
+          yield* service.create({
+            projectId: FAMILY,
+            path: site.path,
+            siteFiles: [{ relativePath: "index.html", content: "<title>Someone else</title>" }],
+            actor: PATRICK,
+          });
+          expect((yield* h.request("GET", current.relativeUrl)).status).toBe(404);
+          expect(yield* zipNames(yield* h.request("GET", old.relativeUrl))).toEqual(allFiles);
+        }),
+      ),
   );
 
   it.effect(
@@ -480,6 +550,43 @@ describe("artifact HTTP routes", () => {
       }),
     ),
   );
+
+  it.effect("refuses an upload credited to a thread from another project", () => {
+    const shells: Record<string, Pick<OrchestrationV2ThreadShell, "projectId" | "deletedAt">> = {
+      [THREAD]: { projectId: FAMILY, deletedAt: null },
+      [OTHER_THREAD]: { projectId: WORKSHOP, deletedAt: null },
+    };
+    // The route reads only getThreadShell.
+    const threads = {
+      getThreadShell: (threadId: ThreadId) => Effect.succeed(shells[threadId] ?? null),
+    } as unknown as ThreadManagementService.ThreadManagementService["Service"];
+    return run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const refused = yield* h.upload(
+          `projectId=family&path=uploads/cross.png&threadId=${OTHER_THREAD}`,
+          PNG_BYTES,
+        );
+        expect(refused.status).toBe(400);
+        expect(yield* refused.json).toEqual({ error: "threadId does not belong to that project." });
+        expect(
+          (yield* h.upload(
+            "projectId=family&path=uploads/ghost.png&threadId=thread-ghost",
+            PNG_BYTES,
+          )).status,
+        ).toBe(400);
+        expect(yield* fs.exists(path.join(h.library.projectDir, "uploads"))).toBe(false);
+
+        const own = yield* h.upload(
+          `projectId=family&path=uploads/own.png&threadId=${THREAD}`,
+          PNG_BYTES,
+        );
+        expect(own.status).toBe(201);
+      }).pipe(Effect.provideService(ThreadManagementService.ThreadManagementService, threads)),
+    );
+  });
 
   it.effect("a direct link never follows a symlink into .git or .t3-artifacts", () =>
     run(

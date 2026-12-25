@@ -206,7 +206,12 @@ export function createFakeArtifactsClient(
     deliveryUrl: (input) =>
       record("deliveryUrl", input, () => {
         const entry = find(input.key);
-        const file = entry.siteFiles ? "index.html" : entry.summary.path.split("/").at(-1)!;
+        const name = entry.summary.path.split("/").at(-1)!;
+        const file = !entry.siteFiles
+          ? name
+          : input.disposition === "download"
+            ? `${name}.zip`
+            : "index.html";
         const token = `${entry.summary.key}${input.revision ? `@${input.revision}` : ""}`;
         return `${globalThis.location?.origin ?? "http://localhost"}${PENDING_ORIGIN_PATH}/serve/${encodeURIComponent(token)}/${file}`;
       }),
@@ -332,7 +337,6 @@ export function createFakeArtifactsClient(
           throw new ArtifactRequestError({ code: "not_found", message: "Gone." });
         return text;
       }),
-    fetchDirect: (path) => record("fetchDirect", { path }, () => new Blob(["zip"])),
     absoluteUrl: (path) => `https://t3.example${path}`,
   };
 

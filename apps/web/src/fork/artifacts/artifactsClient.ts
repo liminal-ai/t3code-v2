@@ -78,8 +78,6 @@ export interface ArtifactsClient {
   readonly disconnectRemote: (projectId: ProjectId) => Promise<ArtifactRemoteView>;
   /** Reads text from a delivery grant URL, which needs no session. */
   readonly readGrantedText: (url: string) => Promise<string>;
-  /** GETs an authenticated server path, such as a site's `.zip`, with this client's session. */
-  readonly fetchDirect: (path: string) => Promise<Blob>;
   /** An authenticated server path (a direct or viewer link) as a full URL. */
   readonly absoluteUrl: (path: string) => string | null;
 }
@@ -266,24 +264,6 @@ async function failureMessage(response: Response, fallback: string): Promise<str
     : fallback;
 }
 
-async function fetchDirect(environmentId: EnvironmentId, path: string): Promise<Blob> {
-  const connection = requireConnection(environmentId);
-  const init = sessionRequestInit(connection);
-  let response: Response;
-  try {
-    response = await fetch(requireUrl(connection, path), init);
-  } catch (cause) {
-    throw new ArtifactRequestError({ code: "unavailable", message: "Download failed.", cause });
-  }
-  if (!response.ok) {
-    throw new ArtifactRequestError({
-      code: response.status === 404 ? "not_found" : "unavailable",
-      message: await failureMessage(response, `Download failed (${response.status}).`),
-    });
-  }
-  return response.blob();
-}
-
 async function readGrantedText(url: string): Promise<string> {
   let response: Response;
   try {
@@ -421,7 +401,6 @@ export function liveArtifactsClient(environmentId: EnvironmentId): ArtifactsClie
     syncRemote: (input) => run(environmentId, "syncRemote", input),
     disconnectRemote: (projectId) => run(environmentId, "disconnectRemote", { projectId }),
     readGrantedText,
-    fetchDirect: (path) => fetchDirect(environmentId, path),
     absoluteUrl,
   };
 }

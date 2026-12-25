@@ -939,6 +939,8 @@ const layerArtifacts = ArtifactDelivery.layer.pipe(
     Layer.mergeAll(
       ArtifactSigner.layer,
       ArtifactConfigStore.layer.pipe(Layer.provide(SqlitePersistence.layerConfig)),
+      // ArtifactService reads it optionally, so it must be provided here or the check is skipped.
+      ProjectStore.layer.pipe(Layer.provide(SqlitePersistence.layerConfig)),
       ArtifactGit.layer().pipe(
         Layer.provide(ArtifactGit.commandRunnerLayer.pipe(Layer.provide(ProcessRunner.layer))),
       ),

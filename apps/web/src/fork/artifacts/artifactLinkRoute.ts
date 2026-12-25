@@ -34,6 +34,22 @@ export function resolveArtifactLink(
   };
 }
 
+/** How long a link waits for environments still loading; an offline one may never finish. */
+export const ARTIFACT_LINK_WAIT_MS = 5_000;
+
+/**
+ * Opens as soon as any loaded environment holds the project. Gives up once every environment has
+ * loaded without it, or once the wait runs out while one is still pending.
+ */
+export function artifactLinkOutcome(input: {
+  readonly link: ResolvedArtifactLink | null;
+  readonly allEnvironmentsReady: boolean;
+  readonly waitExpired: boolean;
+}): ResolvedArtifactLink | "wait" | "missing" {
+  if (input.link !== null) return input.link;
+  return input.allEnvironmentsReady || input.waitExpired ? "missing" : "wait";
+}
+
 export function openArtifactLink(link: ResolvedArtifactLink): void {
   openArtifacts({ ...link, threadId: null, threadTitle: null, presentedBy: null });
 }

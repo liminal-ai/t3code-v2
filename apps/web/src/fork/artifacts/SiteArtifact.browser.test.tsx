@@ -99,10 +99,12 @@ describe("a compound site", () => {
     expect(panel.getByRole("textbox").elements()).toHaveLength(0);
 
     await panel.getByRole("button", { name: ".zip" }).click();
-    await expect.poll(() => env.fake.callsTo("fetchDirect")).toHaveLength(1);
-    const { path } = env.fake.callsTo("fetchDirect")[0]!.input as { path: string };
-    expect(path).toMatch(
-      /^\/api\/artifacts\/direct\/project-family\/travel\/companion\?id=art_travel_companion&format=zip$/,
-    );
+    await expect
+      .poll(() => env.fake.callsTo("deliveryUrl").at(-1)?.input)
+      .toEqual({
+        projectId: "project-family",
+        key: "art_travel_companion",
+        disposition: "download",
+      });
   });
 });
