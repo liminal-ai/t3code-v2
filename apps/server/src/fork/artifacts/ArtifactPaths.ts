@@ -98,7 +98,8 @@ const lstatOption = (fs: FileSystem.FileSystem, target: string) =>
 
 /**
  * Walks every existing component from `rootDir` to `targetPath`. A symlink that resolves outside
- * the root fails; on writes any symlink fails, so a write can never land behind one.
+ * the root, onto the root itself, or into a reserved folder fails; on writes any symlink fails,
+ * so a write can never land behind one.
  */
 export const assertContainedNoSymlinkEscape = Effect.fn(
   "ArtifactPaths.assertContainedNoSymlinkEscape",
@@ -140,6 +141,10 @@ export const assertContainedNoSymlinkEscape = Effect.fn(
       ),
     );
     if (!inside(real)) return yield* escape("The path goes through a link out of the project.");
+    const landed = path.relative(rootReal, real).split(path.sep).join("/");
+    if (!normalizeArtifactRelativePath(landed).ok) {
+      return yield* escape("The path goes through a link to a folder T3 does not serve.");
+    }
   }
 });
 

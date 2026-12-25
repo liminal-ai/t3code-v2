@@ -14,6 +14,7 @@ import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import { ArtifactDelivery } from "./ArtifactDelivery.ts";
+import { ArtifactGit } from "./ArtifactGit.ts";
 import * as ArtifactRoutes from "./ArtifactRoutes.ts";
 import { ArtifactService } from "./ArtifactService.ts";
 import {
@@ -28,6 +29,7 @@ import {
 import { createZipBuffer, extractZipEntries } from "./ArtifactZip.ts";
 
 const FAMILY = ProjectId.make("family");
+const DOCUMENT_CSP = "sandbox allow-scripts allow-forms allow-popups allow-downloads";
 const THREAD = ThreadId.make("thread-one");
 const decodeSummary = Schema.decodeUnknownEffect(ArtifactSummary);
 
@@ -263,7 +265,9 @@ describe("artifact HTTP routes", () => {
             "%00index.html",
             "lib\\format.js",
             "/etc/passwd",
-            "",
+            "/",
+            "lib//",
+            "../",
             "leak.md",
             "missing.js",
           ]) {
@@ -478,6 +482,172 @@ describe("artifact HTTP routes", () => {
           (yield* h.upload("projectId=family&path=uploads/a.png&attachToThread=1", PNG_BYTES))
             .status,
         ).toBe(400);
+      }),
+    ),
+  );
+
+  it.effect("a direct link never follows a symlink into .git or .t3-artifacts", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.symlink("../.git", path.join(h.library.projectDir, "notes", "g"));
+        yield* fs.symlink("../.t3-artifacts", path.join(h.library.projectDir, "notes", "m"));
+        for (const artifactPath of ["notes/g/config", "notes/g/HEAD", "notes/m/meta.json"]) {
+          for (const query of ["", "?download=1"]) {
+            const response = yield* h.direct(artifactPath, query);
+            const text = yield* response.text;
+            expect({
+              artifactPath,
+              query,
+              status: response.status,
+              leaked:
+                text.includes("[core]") ||
+                text.includes("refs/heads") ||
+                text.includes('"artifacts"'),
+            }).toEqual({ artifactPath, query, status: 400, leaked: false });
+          }
+        }
+      }),
+    ),
+  );
+
+  it.effect("rev never serves a symlink committed to history", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const git = yield* ArtifactGit;
+        const service = yield* ArtifactService;
+        const dir = h.library.projectDir;
+        yield* fs.symlink("sibling-secret.md", path.join(dir, "notes", "link.md"));
+        yield* fs.symlink("standalone.html", path.join(dir, "notes", "link.html"));
+        const rev = yield* git.commit({
+          projectDir: dir,
+          paths: ["trips/florida/trip-companion/leak.md", "notes/link.md", "notes/link.html"],
+          message: "Commit links",
+          actor: PATRICK,
+        });
+        assert(rev !== null);
+
+        const old = yield* h.grantFor("trips/florida/trip-companion", `?rev=${rev}`);
+        expect((yield* h.request("GET", old)).status).toBe(200);
+        const leak = yield* h.request("GET", `${h.grantBase(old)}/leak.md`);
+        expect(leak.status).toBe(404);
+        expect(yield* leak.text).not.toContain("sibling-secret");
+
+        for (const name of ["link.md", "link.html"]) {
+          yield* fs.remove(path.join(dir, "notes", name));
+          yield* service.create({
+            projectId: FAMILY,
+            path: `notes/${name}`,
+            content: "regular now",
+            actor: PATRICK,
+          });
+          const response = yield* h.direct(`notes/${name}`, `?rev=${rev}`);
+          expect({ name, status: response.status }).toEqual({ name, status: 400 });
+          expect(yield* response.text).not.toContain("sibling-secret");
+          expect(
+            yield* service
+              .get({ projectId: FAMILY, key: `path:notes/${name}`, revision: rev })
+              .pipe(Effect.match({ onFailure: (error) => error.code, onSuccess: () => "ok" })),
+          ).toBe("invalid_path");
+        }
+      }),
+    ),
+  );
+
+  it.effect("rev answers 404 before minting a grant for a file the revision did not have", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const before = h.library.tripSite.revision;
+        assert(before !== null);
+        for (const artifactPath of ["notes/standalone.html", "trips/florida/other-site"]) {
+          const response = yield* h.direct(artifactPath, `?rev=${before}`);
+          expect({
+            artifactPath,
+            status: response.status,
+            location: response.headers.location,
+          }).toEqual({ artifactPath, status: 404, location: undefined });
+        }
+        expect((yield* h.direct("notes/standalone.html", "?rev=0000000")).status).toBe(404);
+      }),
+    ),
+  );
+
+  it.effect("a site grant serves index.html for the site and its folders", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const service = yield* ArtifactService;
+        const delivery = yield* ArtifactDelivery;
+        yield* service.create({
+          projectId: FAMILY,
+          path: "sites/docs",
+          siteFiles: [
+            { relativePath: "index.html", content: "<p>home</p>" },
+            { relativePath: "about/index.html", content: "<p>about</p>" },
+          ],
+          actor: PATRICK,
+        });
+        const base = h.grantBase(yield* h.grantFor("sites/docs"));
+        for (const [subpath, body] of [
+          ["", "<p>home</p>"],
+          ["about/", "<p>about</p>"],
+        ] as const) {
+          const response = yield* h.request("GET", `${base}/${subpath}`);
+          expect({
+            subpath,
+            status: response.status,
+            csp: response.headers["content-security-policy"],
+            body: yield* response.text,
+          }).toEqual({ subpath, status: 200, csp: DOCUMENT_CSP, body });
+        }
+        expect((yield* h.request("GET", `${base}/about//`)).status).toBe(404);
+        expect((yield* h.request("GET", `${base}/missing/`)).status).toBe(404);
+        const token = base.slice("/api/artifacts/serve/".length);
+        for (const subpath of ["about//", "../", "%2e%2e/", "/", ".git/", "about%2F"]) {
+          expect({ subpath, file: yield* delivery.resolveGrantRequest(token, subpath) }).toEqual({
+            subpath,
+            file: null,
+          });
+        }
+
+        const page = yield* h.grantFor("notes/standalone.html");
+        const pageToken = h.grantBase(page).slice("/api/artifacts/serve/".length);
+        for (const subpath of ["", "standalone.html/"]) {
+          expect(yield* delivery.resolveGrantRequest(pageToken, subpath)).toBeNull();
+        }
+      }),
+    ),
+  );
+
+  it.effect("direct links serve scripts and styles only under a sandbox policy", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        for (const [name, type] of [
+          ["app.js", "text/javascript; charset=utf-8"],
+          ["lib/extra.mjs", "text/javascript; charset=utf-8"],
+          ["styles.css", "text/css; charset=utf-8"],
+        ] as const) {
+          const response = yield* h.direct(`trips/florida/trip-companion/${name}`);
+          expect({
+            name,
+            status: response.status,
+            type: response.headers["content-type"],
+            csp: response.headers["content-security-policy"],
+          }).toEqual({ name, status: 200, type, csp: "default-src 'none'; sandbox" });
+        }
+        const markdown = yield* h.direct("media/readme.md");
+        expect(markdown.headers["content-security-policy"]).toBeUndefined();
+
+        const base = h.grantBase(yield* h.grantFor("trips/florida/trip-companion"));
+        const granted = yield* h.request("GET", `${base}/app.js`);
+        expect(granted.headers["content-security-policy"]).toBeUndefined();
       }),
     ),
   );

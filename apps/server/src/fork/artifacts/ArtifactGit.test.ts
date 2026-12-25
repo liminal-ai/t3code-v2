@@ -217,6 +217,56 @@ it.layer(layer)("ArtifactGit", (it) => {
     }),
   );
 
+  it.effect("never reads, lists, or restores a symlink committed to history", () =>
+    Effect.gen(function* () {
+      const { fs, path, git, write, project } = yield* setup;
+      const dir = yield* project("symlinks");
+      yield* write(dir, "secret.md", "TOP-SECRET");
+      yield* write(dir, "site/index.html", "v1");
+      yield* fs.symlink("../secret.md", path.join(dir, "site", "leak.md"));
+      yield* fs.symlink("secret.md", path.join(dir, "link.md"));
+      const v1 = yield* git.commit({
+        projectDir: dir,
+        paths: ["secret.md", "site", "link.md"],
+        message: "v1",
+        actor: PATRICK,
+      });
+      assert(v1 !== null);
+
+      expect(yield* codeOf(git.readFileAtRevision(dir, "link.md", v1))).toBe("invalid_path");
+      expect(yield* codeOf(git.readFileAtRevision(dir, "site/leak.md", v1))).toBe("invalid_path");
+      expect(yield* codeOf(git.checkFileAtRevision(dir, "site/leak.md", v1))).toBe("invalid_path");
+      expect(yield* codeOf(git.checkFileAtRevision(dir, "site/index.html", v1))).toBe("ok");
+      expect(yield* codeOf(git.checkFileAtRevision(dir, "site/missing.js", v1))).toBe("not_found");
+      expect(yield* codeOf(git.checkFileAtRevision(dir, "site", v1))).toBe("not_found");
+      expect(yield* git.listFilesAtRevision(dir, "site", v1)).toEqual([
+        { relativePath: "index.html", sizeBytes: 2 },
+      ]);
+
+      yield* fs.remove(path.join(dir, "link.md"));
+      yield* write(dir, "link.md", "regular");
+      yield* git.commit({ projectDir: dir, paths: ["link.md"], message: "v2", actor: PATRICK });
+      const restoreFile = git.restoreFromRevision({
+        projectDir: dir,
+        relativePath: "link.md",
+        isSite: false,
+        rev: v1,
+        actor: LEE,
+      });
+      expect(yield* codeOf(restoreFile)).toBe("invalid_path");
+      expect((yield* fs.lstat(path.join(dir, "link.md"))).type).toBe("File");
+
+      yield* git.restoreFromRevision({
+        projectDir: dir,
+        relativePath: "site",
+        isSite: true,
+        rev: v1,
+        actor: LEE,
+      });
+      expect(yield* fs.readDirectory(path.join(dir, "site"))).toEqual(["index.html"]);
+    }),
+  );
+
   it.effect("creates GitHub repos only as private, through gh", () =>
     Effect.gen(function* () {
       const { git, write, gitText, project } = yield* setup;

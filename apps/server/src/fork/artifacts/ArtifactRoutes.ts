@@ -150,6 +150,21 @@ const inlineHeaders = (file: ArtifactDeliveryFile, cacheControl: string) => ({
   ...(file.isXmlOrSvg ? { "content-security-policy": XML_CSP } : {}),
 });
 
+const SCRIPT_OR_STYLE_TYPES = new Set([
+  "text/javascript",
+  "application/javascript",
+  "text/ecmascript",
+  "text/css",
+]);
+
+// T3's own origin never answers with runnable script or style outside a sandbox.
+const directInlineHeaders = (file: ArtifactDeliveryFile) => {
+  const essence = file.mimeType.split(";", 1)[0] ?? file.mimeType;
+  return SCRIPT_OR_STYLE_TYPES.has(essence)
+    ? { ...inlineHeaders(file, "private, no-cache"), "content-security-policy": DOWNLOAD_CSP }
+    : inlineHeaders(file, "private, no-cache");
+};
+
 const grantHeaders = (file: ArtifactDeliveryFile): Record<string, string> => {
   if (file.download) {
     return { ...downloadHeaders(file.fileName, safeDownloadType(file)), ...GRANT_CORS };
@@ -224,7 +239,7 @@ const directRoute = HttpRouter.add(
       });
     }
     const file = yield* delivery.readTarget(target, { revision });
-    return bytesResponse(request.method, file.bytes, inlineHeaders(file, "private, no-cache"));
+    return bytesResponse(request.method, file.bytes, directInlineHeaders(file));
   }).pipe(Effect.catch(failureResponse)),
 );
 

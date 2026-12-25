@@ -242,6 +242,18 @@ it.layer(NodeServices.layer)("project scanning and containment", (it) => {
       expect(yield* codeOf(path.join(root, "alias"), true)).toBe("invalid_path");
       expect(yield* codeOf(path.join(root, "..", "elsewhere.md"), false)).toBe("invalid_path");
 
+      yield* write(fs, path, root, ".git/config");
+      yield* write(fs, path, root, ".t3-artifacts/meta.json");
+      yield* fs.symlink("../.git", path.join(root, "inside", "g"));
+      yield* fs.symlink("../.t3-artifacts/meta.json", path.join(root, "inside", "m.json"));
+      yield* fs.symlink("..", path.join(root, "inside", "up"));
+      for (const target of ["inside/g/config", "inside/m.json", "inside/up/inside/real.md"]) {
+        expect({ target, code: yield* codeOf(path.join(root, target), false) }).toEqual({
+          target,
+          code: "invalid_path",
+        });
+      }
+
       const found = yield* scanProjectArtifacts(root);
       assert(
         found.every((item) => !item.path.startsWith("escape") && !item.path.startsWith("alias")),

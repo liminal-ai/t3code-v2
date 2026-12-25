@@ -103,6 +103,7 @@ const GIT_OPTIONS = [
 ];
 
 const REVISION_PATTERN = /^[0-9a-f]{7,40}$/;
+const SYMLINK_MODE = "120000";
 const GITHUB_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 
@@ -188,11 +189,18 @@ export class ArtifactGit extends Context.Service<
       projectDir: string,
       rev: string,
     ) => Effect.Effect<string, ArtifactError>;
+    /** Fails `not_found` when no regular file was at the path, `invalid_path` for a symlink. */
+    readonly checkFileAtRevision: (
+      projectDir: string,
+      repoRelativePath: string,
+      rev: string,
+    ) => Effect.Effect<void, ArtifactError>;
     readonly readFileAtRevision: (
       projectDir: string,
       repoRelativePath: string,
       rev: string,
     ) => Effect.Effect<Uint8Array, ArtifactError>;
+    /** Regular files under the folder at `rev`; symlinks are left out. */
     readonly listFilesAtRevision: (
       projectDir: string,
       dirRelativePath: string,
@@ -414,13 +422,50 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
     return sha;
   });
 
+  /** The blob id of the regular file at `repoRelativePath` in commit `sha`; symlinks fail. */
+  const fileBlobAt = Effect.fn("ArtifactGit.fileBlobAt")(function* (
+    projectDir: string,
+    repoRelativePath: string,
+    sha: string,
+    rev: string,
+  ) {
+    const output = text(yield* git(projectDir, ["ls-tree", "-z", sha, "--", repoRelativePath]));
+    const record = output
+      .split("\u0000")
+      .find((entry) => entry.slice(entry.indexOf("\t") + 1) === repoRelativePath);
+    const [mode = "", type = "", object = ""] =
+      record === undefined ? [] : record.slice(0, record.indexOf("\t")).split(" ");
+    if (mode === SYMLINK_MODE) {
+      return yield* new ArtifactError({
+        code: "invalid_path",
+        message: `${repoRelativePath} was a symbolic link at ${rev}, which T3 will not read.`,
+      });
+    }
+    if (type !== "blob" || object.length === 0) {
+      return yield* new ArtifactError({
+        code: "not_found",
+        message: `${repoRelativePath} did not exist at ${rev}.`,
+      });
+    }
+    return object;
+  });
+
+  const checkFileAtRevision = Effect.fn("ArtifactGit.checkFileAtRevision")(function* (
+    projectDir: string,
+    repoRelativePath: string,
+    rev: string,
+  ) {
+    yield* fileBlobAt(projectDir, repoRelativePath, yield* resolveRevision(projectDir, rev), rev);
+  });
+
   const readFileAtRevision = Effect.fn("ArtifactGit.readFileAtRevision")(function* (
     projectDir: string,
     repoRelativePath: string,
     rev: string,
   ) {
     const sha = yield* resolveRevision(projectDir, rev);
-    const result = yield* run(projectDir, ["cat-file", "blob", `${sha}:${repoRelativePath}`]);
+    const blob = yield* fileBlobAt(projectDir, repoRelativePath, sha, rev);
+    const result = yield* run(projectDir, ["cat-file", "blob", blob]);
     if (result.exitCode !== 0) {
       return yield* new ArtifactError({
         code: "not_found",
@@ -445,9 +490,9 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
       .filter((record) => record.length > 0)
       .flatMap((record) => {
         const tab = record.indexOf("\t");
-        const [, type = "", , size = "0"] = record.slice(0, tab).split(/\s+/);
+        const [mode = "", type = "", , size = "0"] = record.slice(0, tab).split(/\s+/);
         const file = record.slice(tab + 1);
-        return type === "blob" && file.startsWith(prefix)
+        return type === "blob" && mode !== SYMLINK_MODE && file.startsWith(prefix)
           ? [{ relativePath: file.slice(prefix.length), sizeBytes: Number(size) }]
           : [];
       });
@@ -461,16 +506,19 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
     readonly actor: ArtifactActor;
   }) {
     const sha = yield* resolveRevision(input.projectDir, input.rev);
-    const existed = input.isSite
-      ? (yield* listFilesAtRevision(input.projectDir, input.relativePath, sha)).length > 0
-      : (yield* run(input.projectDir, ["cat-file", "-e", `${sha}:${input.relativePath}`]))
-          .exitCode === 0;
-    if (!existed) {
+    // Symlinks in history are never put back on disk.
+    const files = input.isSite
+      ? (yield* listFilesAtRevision(input.projectDir, input.relativePath, sha)).map(
+          (file) => `${input.relativePath}/${file.relativePath}`,
+        )
+      : [input.relativePath];
+    if (input.isSite && files.length === 0) {
       return yield* new ArtifactError({
         code: "not_found",
         message: `${input.relativePath} did not exist at ${input.rev}.`,
       });
     }
+    if (!input.isSite) yield* fileBlobAt(input.projectDir, input.relativePath, sha, input.rev);
     const absolute = path.join(input.projectDir, ...input.relativePath.split("/"));
     yield* fs
       .remove(absolute, { recursive: true, force: true })
@@ -481,7 +529,7 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
       "--staged",
       "--worktree",
       "--",
-      input.relativePath,
+      ...files,
     ]);
     const committed = yield* commit({
       projectDir: input.projectDir,
@@ -659,6 +707,7 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
     latestRevision,
     logForArtifact,
     resolveRevision,
+    checkFileAtRevision,
     readFileAtRevision,
     listFilesAtRevision,
     restoreFromRevision,

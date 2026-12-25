@@ -1228,3 +1228,73 @@ it.effect(
     }).pipe(Effect.provide(layer));
   },
 );
+
+it.effect("refuses links into .git or .t3-artifacts, and symlinks committed to history", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      yield* h.create("notes/secret.md", "TOP-SECRET");
+      yield* h.fs.symlink("../.git", h.onDisk("family", "notes/g"));
+      yield* h.fs.symlink("../.t3-artifacts", h.onDisk("family", "notes/m"));
+      yield* h.fs.symlink("..", h.onDisk("family", "notes/up"));
+      for (const relativePath of [
+        "notes/g/config",
+        "notes/g/HEAD",
+        "notes/m/meta.json",
+        "notes/up/notes/secret.md",
+      ]) {
+        expect({
+          relativePath,
+          get: yield* codeOf(h.service.get({ projectId: FAMILY, key: `path:${relativePath}` })),
+          target: yield* codeOf(h.service.resolveArtifactTarget(FAMILY, relativePath)),
+          bytes: yield* codeOf(h.service.readArtifactFileBytes(FAMILY, relativePath)),
+        }).toEqual({
+          relativePath,
+          get: "invalid_path",
+          target: "invalid_path",
+          bytes: "invalid_path",
+        });
+      }
+      for (const link of ["notes/g", "notes/m", "notes/up"]) {
+        yield* h.fs.remove(h.onDisk("family", link));
+      }
+
+      const commitByHand = (paths: ReadonlyArray<string>) =>
+        Effect.gen(function* () {
+          yield* h.gitText("family", ["add", "--", ...paths]);
+          yield* h.gitText("family", [
+            "-c",
+            "user.name=Hand",
+            "-c",
+            "user.email=hand@t3.local",
+            "commit",
+            "-q",
+            "-m",
+            "by hand",
+          ]);
+          return yield* h.gitText("family", ["rev-parse", "HEAD"]);
+        });
+      yield* h.fs.symlink("secret.md", h.onDisk("family", "notes/link.md"));
+      const linkRev = yield* commitByHand(["notes/link.md"]);
+      yield* h.fs.remove(h.onDisk("family", "notes/link.md"));
+      const link = yield* h.create("notes/link.md", "regular now");
+      expect(
+        yield* codeOf(h.service.get({ projectId: FAMILY, key: link.key, revision: linkRev })),
+      ).toBe("invalid_path");
+      expect(
+        yield* codeOf(
+          h.service.restore({ projectId: FAMILY, key: link.key, revision: linkRev, actor: LEE }),
+        ),
+      ).toBe("invalid_path");
+      expect((yield* h.fs.lstat(h.onDisk("family", "notes/link.md"))).type).toBe("File");
+
+      const trip = yield* h.site("trip", { "index.html": "<p>v1</p>" });
+      yield* h.fs.symlink("../notes/secret.md", h.onDisk("family", "trip/leak.md"));
+      const siteRev = yield* commitByHand(["trip/leak.md"]);
+      const old = yield* h.service.get({ projectId: FAMILY, key: trip.key, revision: siteRev });
+      expect(old.siteFiles?.map((file) => file.relativePath)).toEqual(["index.html"]);
+      yield* h.service.restore({ projectId: FAMILY, key: trip.key, revision: siteRev, actor: LEE });
+      expect(yield* h.fs.readDirectory(h.onDisk("family", "trip"))).toEqual(["index.html"]);
+    }),
+  ),
+);

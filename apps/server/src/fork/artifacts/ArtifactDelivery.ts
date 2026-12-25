@@ -219,7 +219,10 @@ const make = Effect.gen(function* () {
     git.readFileAtRevision(dir, repoPath, revision).pipe(
       Effect.asSome,
       Effect.catchIf(
-        (error) => error.code === "not_found" || error.code === "invalid_input",
+        (error) =>
+          error.code === "not_found" ||
+          error.code === "invalid_input" ||
+          error.code === "invalid_path",
         () => Effect.succeedNone,
       ),
     );
@@ -236,10 +239,13 @@ const make = Effect.gen(function* () {
     target: ArtifactTarget,
     options: ArtifactGrantOptions = {},
   ) {
+    const dir = yield* projectDir(target.projectId);
     const revision =
       options.revision === undefined
         ? undefined
-        : yield* git.resolveRevision(yield* projectDir(target.projectId), options.revision);
+        : yield* git.resolveRevision(dir, options.revision);
+    // A grant to a file the revision never had would only ever answer 404.
+    if (revision !== undefined) yield* git.checkFileAtRevision(dir, target.filePath, revision);
     const expiresAtMs = (yield* Clock.currentTimeMillis) + clampTtl(options.ttlMs);
     const shared = {
       projectId: target.projectId,
@@ -302,9 +308,15 @@ const make = Effect.gen(function* () {
   ) {
     const claims = yield* verifyToken(token);
     if (Option.isNone(claims)) return null;
-    const subpath = decodeDeliverySubpath(rawRelativeSubpath);
-    if (subpath === null) return null;
     const grant = claims.value;
+    // A site folder, or the site itself, serves its index page.
+    const subpath = decodeDeliverySubpath(
+      grant.grantKind === "artifact-site" &&
+        (rawRelativeSubpath === "" || rawRelativeSubpath.endsWith("/"))
+        ? `${rawRelativeSubpath}${SITE_ENTRY}`
+        : rawRelativeSubpath,
+    );
+    if (subpath === null) return null;
     const dir = yield* projectDir(grant.projectId).pipe(Effect.option);
     if (Option.isNone(dir)) return null;
     const download = grant.download === true;
