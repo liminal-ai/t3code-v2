@@ -26,7 +26,6 @@ const LANE_SH = ".agents/skills/verify-limbase/scripts/lane.sh";
 const RESERVED_PORTS = new Set([13977, 13987, 13995]);
 const PROMPT = "Reply with the single word pong. Do not call tools or change files.";
 export const SKILL_PROBE = "poteto-mode";
-const SKILL_SOURCE = `~/.gemini/config/skills/${SKILL_PROBE}/SKILL.md`;
 const FEELEE = {
   label: "feelee",
   via: "lim-builder",
@@ -37,6 +36,8 @@ const FEELEE = {
 };
 const SMOKE_PROVIDERS = ["claudeAgent", "codex", "antigravity"];
 const TURN_TIMEOUT_MS = 240_000;
+const PROBE_WAIT_MS = 30_000;
+const PROBE_POLL_MS = 500;
 const SCOPES = "--scope orchestration:read --scope orchestration:operate --ttl 30m";
 
 export const SAFETY_SETTINGS = {
@@ -67,6 +68,7 @@ export const DRIVERS = {
     ],
   },
   muse: { model: "muse-ember-1.0" },
+  pi: { model: "anthropic/claude-haiku-5-5" },
 };
 
 const isLimbase = (instance) =>
@@ -208,21 +210,14 @@ export function describeRuntime(runtime) {
   return "none";
 }
 
-export const profileSkillPath = (base, instanceId) =>
-  NodePath.posix.join(
-    base,
-    "userdata/providers/antigravity",
-    sha256(instanceId),
-    "config/skills",
-    SKILL_PROBE,
-    "SKILL.md",
-  );
+// A profile's config/skills.json names the user's skill folder, and agy advertises each skill at
+// its path there.
+export const globalSkillPath = (home) =>
+  NodePath.posix.join(home, ".gemini/config/skills", SKILL_PROBE, "SKILL.md");
 
-export function skillProbe(base, text) {
+export function skillProbe(path, text) {
   const marker = /^## +(.+)$/m.exec(text)?.[1].trim();
-  return marker
-    ? { base, marker }
-    : { base, error: `${SKILL_SOURCE} has no "## " heading to ask for` };
+  return marker ? { path, marker } : { path, error: `${path} has no "## " heading to ask for` };
 }
 
 const skillPrompt = (path) =>
@@ -236,7 +231,7 @@ export function addSkillReads(rows, probe) {
           {
             ...row,
             check: "skill-read",
-            prompt: skillPrompt(profileSkillPath(probe.base, row.instance)),
+            prompt: skillPrompt(probe.path),
             expect: probe.marker,
             error: row.error ?? probe.error,
           },
@@ -261,6 +256,32 @@ const JUDGES = {
     return `expected "${row.expect}", got ${JSON.stringify(reply)}`;
   },
 };
+
+// ACP reports "Checking ..." on a ready, installed snapshot while its background check runs.
+export const providerChecking = (provider) =>
+  Boolean(provider.enabled) &&
+  (/^Checking /i.test(provider.message ?? "") ||
+    (provider.status === "warning" &&
+      !provider.installed &&
+      /has not been checked in this session yet/i.test(provider.message ?? "")));
+
+// A probe still pending at the deadline fails its row in the table instead of stopping setup.
+export async function settledProviders(
+  read,
+  { waitMs = PROBE_WAIT_MS, pollMs = PROBE_POLL_MS } = {},
+) {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const providers = await read();
+    const pending = providers.filter(providerChecking);
+    if (pending.length === 0) return providers;
+    if (Date.now() >= deadline) {
+      log(`still checking after ${waitMs} ms: ${pending.map((p) => p.instanceId).join(", ")}`);
+      return providers;
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
 
 export function turnFailure(row, turn) {
   if (turn.status !== "completed")
@@ -899,7 +920,9 @@ async function pre(options) {
       { env },
     );
     const token = issued.trim();
-    const { providers } = await rpc(origin, token, "server.getConfig", {});
+    const providers = await settledProviders(
+      async () => (await rpc(origin, token, "server.getConfig", {})).providers,
+    );
     facts.push(`Enabled by the release: ${enabledIds(providers)}`);
     const releaseRuntimes = await antigravityRuntimes(origin, token, providers, settings);
     for (const [instance, runtime] of releaseRuntimes) {
@@ -908,9 +931,8 @@ async function pre(options) {
         `${instance}: prod runs ${before ? describeRuntime(before) : "(not enabled)"}, the release resolves ${describeRuntime(runtime)}`,
       );
     }
-    const probe = await loadSkillProbe(base, () =>
-      NodeFS.readFileSync(NodePath.join(HOME, SKILL_SOURCE.slice(2)), "utf8"),
-    );
+    const skillPath = globalSkillPath(HOME);
+    const probe = await loadSkillProbe(skillPath, () => NodeFS.readFileSync(skillPath, "utf8"));
     facts.push(probeFact(probe));
     rows.push(...addSkillReads(planRows(expected, providers, settings, models), probe));
     for (const row of rows) {
@@ -981,16 +1003,16 @@ function titler() {
   return (row) => `release-check ${nonce} ${row.instance} ${row.check}`;
 }
 
-async function loadSkillProbe(base, read) {
+async function loadSkillProbe(path, read) {
   try {
-    return skillProbe(base, await read());
+    return skillProbe(path, await read());
   } catch (error) {
-    return { base, error: `cannot read ${SKILL_SOURCE}: ${error.message}` };
+    return { path, error: `cannot read ${path}: ${error.message}` };
   }
 }
 
 const probeFact = (probe) =>
-  `Skill read probe: \`${probe.base}/userdata/providers/antigravity/<sha256(instance)>/config/skills/${SKILL_PROBE}/SKILL.md\`, ${probe.error ?? `expects "${probe.marker}", the first "## " heading of \`${SKILL_SOURCE}\``}`;
+  `Skill read probe: \`${probe.path}\`, ${probe.error ?? `expects "${probe.marker}", its first "## " heading`}`;
 
 async function smoke(host, options) {
   if (!host || !options.run) throw new UsageError("smoke needs <host> and --run");
@@ -1031,8 +1053,8 @@ async function smoke(host, options) {
         row.binaryPath = describeRuntime(runtime);
         if (runtime.source === "none") row.error ??= "the host resolves no Antigravity executable";
       }
-      const hostBase = (await sh(`printf %s ${base}`)).trim();
-      const probe = await loadSkillProbe(hostBase, () => sh(`cat ${onHost(SKILL_SOURCE)}`));
+      const skillPath = globalSkillPath((await sh('printf %s "$HOME"')).trim());
+      const probe = await loadSkillProbe(skillPath, () => sh(`cat ${quote(skillPath)}`));
       facts.push(probeFact(probe));
       rows.push(...addSkillReads(picked, probe));
       const project = (

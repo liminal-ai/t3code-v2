@@ -21,7 +21,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { AgentScope } from "@t3tools/shared/AgentScope";
+import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 import { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
@@ -826,95 +826,349 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
   );
 
   // The Limbase host replaces the CLI inside one query, as an edit's rollback or a view install does.
-  it.effect(
-    "keeps a host query's scope for the CLI that replaced another, until the query closes",
-    () =>
-      Effect.gen(function* () {
-        const cli = fakeClaudeCli("cat > /dev/null");
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => NodeFS.rmSync(NodePath.dirname(cli), { recursive: true, force: true })),
-        );
-        let closing = false;
-        const firstStop = yield* Deferred.make<{
-          readonly unit: string;
-          readonly closing: boolean;
-        }>();
-        const children: NodeChildProcess.ChildProcess[] = [];
-        let replaced: Promise<NodeChildProcess.ChildProcess> = Promise.resolve(children[0]!);
-        const hostQuery = (({ options }: { readonly options: ClaudeSdk.Options }) => {
-          const spawn = () =>
-            options.spawnClaudeCodeProcess!({
-              command: options.pathToClaudeCodeExecutable!,
-              args: [],
-              env: { ...process.env },
-              signal: new AbortController().signal,
-            }) as unknown as NodeChildProcess.ChildProcess;
-          const first = spawn();
-          children.push(first);
-          replaced = new Promise((resolve) =>
-            first.once("exit", () => {
-              const next = spawn();
-              children.push(next);
-              resolve(next);
-            }),
-          );
-          first.kill("SIGTERM");
-          let release = () => {};
-          const closed = new Promise<void>((resolve) => (release = resolve));
-          const query = {
-            next: async () => {
-              await closed;
-              return { done: true, value: undefined };
-            },
-            [Symbol.asyncIterator]: () => query,
-            close: () => {
-              for (const child of children) child.kill("SIGTERM");
-              release();
-            },
-          };
-          return query;
-        }) as unknown as typeof ClaudeSdk.query;
-        const session = yield* Effect.gen(function* () {
-          const runner = yield* ClaudeAgentSdkQueryRunner;
-          return yield* runner.open({
-            threadId: ThreadId.make("thread-host-cli"),
-            providerSessionId: ProviderSessionId.make("session-host-cli"),
-            query: hostQuery,
-            options: {
-              sessionId: "native-session-host-cli",
-              model: "claude-sonnet-4-6",
-              tools: [],
-              permissionMode: "default",
-              pathToClaudeCodeExecutable: cli,
-            },
-          });
-        }).pipe(
-          Effect.provide(
-            realQueryRunner.pipe(
-              Layer.provide(
-                Layer.succeed(AgentScope, {
-                  ...AgentScope.defaultValue(),
-                  wrap: ({ command, args }) =>
-                    Effect.succeed({ command, args, unit: "t3code-claude-host.scope" }),
-                  stop: (unit) =>
-                    Deferred.succeed(firstStop, { unit, closing }).pipe(Effect.asVoid),
-                }),
-              ),
+  const openHostQuery = Effect.fnUntraced(function* (
+    script: string,
+    agentScope: AgentScopeShape,
+    fifos: ReadonlyArray<string> = [],
+  ) {
+    // Each launch numbers itself and reports its marker and argv on its own FIFO.
+    const cli = fakeClaudeCli(
+      [
+        'dir=$(dirname "$0")',
+        "n=1",
+        'while [ -e "$dir/launched$n" ]; do n=$((n + 1)); done',
+        ': > "$dir/launched$n"',
+        'printf \'%s\\n%s\\n\' "$T3CODE_CLAUDE_CLI" "$*" > "$dir/launch$n"',
+        script,
+      ].join("\n"),
+    );
+    const dir = NodePath.dirname(cli);
+    for (const fifo of ["helper-alive", "helper-job", "launch1", "launch2", ...fifos]) {
+      NodeChildProcess.execFileSync("mkfifo", [NodePath.join(dir, fifo)]);
+    }
+    const children: NodeChildProcess.ChildProcess[] = [];
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        for (const child of children) child.kill("SIGKILL");
+        for (const file of NodeFS.readdirSync(dir).filter((name) => name.endsWith(".pid"))) {
+          try {
+            process.kill(Number(NodeFS.readFileSync(NodePath.join(dir, file), "utf8")));
+          } catch {}
+        }
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+      }),
+    );
+    const threadId = ThreadId.make("thread-host-cli");
+    const config = ServerConfig.layerTest(dir, dir);
+    const gateway = yield* Gateway.McpGateway.pipe(
+      Effect.provide(
+        Gateway.layer.pipe(
+          Layer.provide(McpClientOAuth.layer),
+          Layer.provide(ServerSecretStore.layer),
+          Layer.provide(config),
+          Layer.provide(FetchHttpClient.layer),
+        ),
+      ),
+    );
+    const instance = ProviderInstanceId.make("claude");
+    const endpoint = "http://localhost/mcp";
+    const authorizationHeader = "Bearer test-token";
+    yield* gateway.route({
+      enabled: true,
+      threadId,
+      credentialId: "credential",
+      providerInstanceId: instance,
+      endpoint,
+      authorizationHeader,
+      tools: { servers: [], disabledSkills: [], fingerprint: "test" },
+    });
+    const routes = yield* gateway.stdio(threadId, "credential");
+    assert.isDefined(routes);
+    const env = { HOME: dir, PATH: (yield* HostProcess.Environment).PATH };
+    let spawnCli = (): NodeChildProcess.ChildProcess => {
+      throw new Error("the host query has not started");
+    };
+    const hostQuery = (({ options }: { readonly options: ClaudeSdk.Options }) => {
+      spawnCli = () => {
+        const child = options.spawnClaudeCodeProcess!({
+          command: options.pathToClaudeCodeExecutable!,
+          args: ["--input-format", "stream-json"],
+          cwd: dir,
+          env: { ...options.env },
+          signal: new AbortController().signal,
+        }) as unknown as NodeChildProcess.ChildProcess;
+        children.push(child);
+        return child;
+      };
+      spawnCli();
+      let release = () => {};
+      const closed = new Promise<void>((resolve) => (release = resolve));
+      let answered = false;
+      return {
+        initializationResult: async () => ({}),
+        setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
+        next: async () => {
+          if (!answered) {
+            answered = true;
+            return { done: false, value: { type: "result", subtype: "success", result: "pong" } };
+          }
+          await closed;
+          return { done: true, value: undefined };
+        },
+        close: () => {
+          for (const child of children) child.kill("SIGTERM");
+          release();
+        },
+        [Symbol.asyncDispose]: async () => {},
+      } as unknown as ClaudeSdk.Query;
+    }) as unknown as typeof ClaudeSdk.query;
+    const command = "/bin/sh";
+    // The helper's job detaches, so only its marker ties it to the CLI the helper started under.
+    const args = [
+      "-c",
+      `exec 5<>helper-alive
+      read -r line
+      perl -e 'setpgrp(0,0); exec @ARGV' sh -c 'exec 5>&-; sleep 600 > helper-job & echo $! > helper-job.pid'
+      echo '{"id":1,"result":{"capabilities":{}}}'
+      cat >/dev/null`,
+    ];
+    const session = yield* Effect.gen(function* () {
+      const runner = yield* ClaudeAgentSdkQueryRunner;
+      return yield* runner.open({
+        threadId,
+        providerSessionId: ProviderSessionId.make("session-host-cli"),
+        query: hostQuery,
+        mcpSession: {
+          threadId,
+          environmentId: EnvironmentId.make("env"),
+          providerInstanceId: instance,
+          providerSessionId: "credential",
+          endpoint,
+          authorizationHeader,
+          browserToolsAvailable: false,
+          tools: {
+            servers: [{ name: "files", transport: { type: "stdio", command, args, env: [] } }],
+            disabledSkills: [],
+            fingerprint: "test",
+          },
+        },
+        options: {
+          cwd: dir,
+          pathToClaudeCodeExecutable: cli,
+          env,
+          sessionId: "native-session-host-cli",
+          model: "claude-sonnet-4-6",
+          tools: [],
+          permissionMode: "default",
+          mcpServers: { files: { command, args } },
+        },
+      });
+    }).pipe(
+      Effect.provide(
+        realQueryRunner.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(Gateway.McpGateway, gateway),
+              Layer.succeed(AgentScope, agentScope),
+              ServerSettingsService.layerTest(),
+              config,
             ),
           ),
-        );
-        const successor = yield* Effect.promise(() => replaced);
-        assert.isNull(successor.exitCode, "the CLI that replaced the first still runs");
-        const exited = new Promise((resolve) => successor.once("exit", resolve));
-        closing = true;
-        yield* session.close;
-        yield* Effect.promise(() => exited);
-        assert.deepEqual(
-          yield* Deferred.await(firstStop),
-          { unit: "t3code-claude-host.scope", closing: true },
-          "the replaced CLI's exit leaves the scope to its successor, and the query's close stops it",
-        );
+        ),
+      ),
+    );
+    const [route] = routes.values();
+    assert.isDefined(route);
+    return {
+      session,
+      dir,
+      children,
+      spawnCli: () => spawnCli(),
+      launched: (n: number) =>
+        readAll(NodePath.join(dir, `launch${n}`)).pipe(
+          Effect.map((text) => {
+            const [marker = "", argv = ""] = text.split("\n");
+            return { marker, argv };
+          }),
+        ),
+      startHelper: route.handle("POST", undefined, Buffer.from('{"method":"initialize","id":1}')),
+    };
+  });
+
+  const exitOf = (child: NodeChildProcess.ChildProcess) =>
+    Effect.promise(
+      () =>
+        new Promise<void>((resolve) =>
+          child.exitCode !== null || child.signalCode !== null
+            ? resolve()
+            : child.once("exit", () => resolve()),
+        ),
+    );
+  const readAll = (path: string) =>
+    Effect.promise(
+      () =>
+        new Promise<string>((resolve) => {
+          let text = "";
+          NodeFS.createReadStream(path, "utf8")
+            .on("data", (chunk) => (text += chunk))
+            .once("end", () => resolve(text));
+        }),
+    );
+  const readFifo = (path: string) => {
+    const stream = NodeFS.createReadStream(path);
+    const opened = new Promise<void>((resolve) => stream.once("open", () => resolve()));
+    let isClosed = false;
+    const closed = new Promise<void>((resolve) =>
+      stream.once("close", () => {
+        isClosed = true;
+        resolve();
       }),
+    );
+    stream.resume();
+    return {
+      opened: Effect.promise(() => opened),
+      closed: Effect.promise(() => closed),
+      isClosed: () => isClosed,
+    };
+  };
+  const recordingScope = () => {
+    let closing = false;
+    const wrapped: string[] = [];
+    const stops = new Map<string, Deferred.Deferred<{ readonly closing: boolean }>>();
+    const stopOf = (unit: string) => {
+      let stop = stops.get(unit);
+      if (stop === undefined) stops.set(unit, (stop = Deferred.makeUnsafe()));
+      return stop;
+    };
+    const agentScope: AgentScopeShape = {
+      ...AgentScope.defaultValue(),
+      wrap: ({ command }) =>
+        Effect.sync(() => {
+          const unit = `t3code-claude-gen${wrapped.length + 1}.scope`;
+          wrapped.push(unit);
+          return { command, args: [`--unit=${unit}`], unit };
+        }),
+      stop: (unit) => Deferred.succeed(stopOf(unit), { closing }).pipe(Effect.asVoid),
+    };
+    return {
+      agentScope,
+      wrapped,
+      stopped: (unit: string) => Deferred.await(stopOf(unit)),
+      isStopped: (unit: string) => {
+        const stop = stops.get(unit);
+        return stop !== undefined && Deferred.isDoneUnsafe(stop);
+      },
+      startClosing: () => {
+        closing = true;
+      },
+    };
+  };
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "gives each CLI the host starts its own scope, and stops a replaced CLI's scope at its exit",
+    () =>
+      Effect.gen(function* () {
+        const scope = recordingScope();
+        const host = yield* openHostQuery("cat > /dev/null", scope.agentScope);
+        assert.equal(
+          (yield* host.launched(1)).argv,
+          "--unit=t3code-claude-gen1.scope --input-format stream-json",
+        );
+        const first = host.children[0]!;
+        first.kill("SIGTERM");
+        yield* exitOf(first);
+        assert.deepEqual(
+          yield* scope.stopped("t3code-claude-gen1.scope"),
+          { closing: false },
+          "the replaced CLI's scope stops when it exits, before the query closes",
+        );
+        const successor = host.spawnCli();
+        assert.equal(
+          (yield* host.launched(2)).argv,
+          "--unit=t3code-claude-gen2.scope --input-format stream-json",
+          "the CLI that replaced the first runs in the unit its own wrap opened",
+        );
+        assert.deepEqual(scope.wrapped, ["t3code-claude-gen1.scope", "t3code-claude-gen2.scope"]);
+        assert.isNull(successor.exitCode, "the CLI that replaced the first still runs");
+        assert.isFalse(scope.isStopped("t3code-claude-gen2.scope"));
+        scope.startClosing();
+        yield* host.session.close;
+        yield* exitOf(successor);
+        assert.deepEqual(yield* scope.stopped("t3code-claude-gen2.scope"), { closing: true });
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "keeps a replaced CLI's scope while a stdio MCP helper it started still serves, until the query closes",
+    () =>
+      Effect.gen(function* () {
+        const scope = recordingScope();
+        const host = yield* openHostQuery("cat > /dev/null", scope.agentScope);
+        yield* host.launched(1);
+        const helper = readFifo(NodePath.join(host.dir, "helper-alive"));
+        yield* host.startHelper;
+        yield* helper.opened;
+        const first = host.children[0]!;
+        first.kill("SIGTERM");
+        yield* exitOf(first);
+        const successor = host.spawnCli();
+        // A stop the replaced CLI's exit started has long finished once its successor runs.
+        yield* host.launched(2);
+        assert.isFalse(
+          scope.isStopped("t3code-claude-gen1.scope"),
+          "the replaced CLI's scope holds a live helper, so it waits for the query to close",
+        );
+        assert.isFalse(helper.isClosed(), "the helper outlives the CLI that started it");
+        assert.isFalse(host.session.lostStdioRoute?.() ?? true, "the stdio route stays open");
+        scope.startClosing();
+        yield* host.session.close;
+        yield* exitOf(successor);
+        yield* TestClock.adjust("2 seconds");
+        assert.deepEqual(yield* scope.stopped("t3code-claude-gen1.scope"), { closing: true });
+        assert.deepEqual(yield* scope.stopped("t3code-claude-gen2.scope"), { closing: true });
+        yield* helper.closed;
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  // The default AgentScope is what macOS gets: each CLI is found by its own marker, not a scope.
+  it.effect("marks each CLI the host starts, so a replaced CLI's exit leaves its successor", () =>
+    Effect.gen(function* () {
+      const host = yield* openHostQuery(
+        [
+          `perl -e 'setpgrp(0, 0); exec @ARGV' sleep 600 > "$dir/job$n" &`,
+          'echo $! > "$dir/job$n.pid"',
+          "cat > /dev/null",
+        ].join("\n"),
+        AgentScope.defaultValue(),
+        ["job1", "job2"],
+      );
+      const firstJob = readFifo(NodePath.join(host.dir, "job1"));
+      const secondJob = readFifo(NodePath.join(host.dir, "job2"));
+      const firstMarker = (yield* host.launched(1)).marker;
+      yield* firstJob.opened;
+      // The turn's result reads the process table, so the CLI's tracker holds its job.
+      yield* host.session.messages.pipe(Stream.take(1), Stream.runDrain);
+      const first = host.children[0]!;
+      const successor = host.spawnCli();
+      const secondMarker = (yield* host.launched(2)).marker;
+      yield* secondJob.opened;
+      assert.notEqual(firstMarker, secondMarker, "each CLI carries its own T3CODE_CLAUDE_CLI");
+      first.kill("SIGTERM");
+      yield* exitOf(first);
+      yield* firstJob.closed;
+      assert.isNull(successor.exitCode, "the replaced CLI's cleanup leaves its successor running");
+      assert.isFalse(secondJob.isClosed(), "and leaves the successor's job running");
+      assert.isFalse(host.session.lostStdioRoute?.() ?? true, "the stdio route stays open");
+      // A FIFO reader holds a libuv thread, so this one opens once the first job's has closed.
+      const helperJob = readFifo(NodePath.join(host.dir, "helper-job"));
+      yield* host.startHelper;
+      yield* helperJob.opened;
+      yield* host.session.close;
+      yield* exitOf(successor);
+      yield* TestClock.adjust("2 seconds");
+      yield* secondJob.closed;
+      yield* helperJob.closed;
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   // The default AgentScope is what macOS gets: no systemd scope to catch a job outside the CLI's group.

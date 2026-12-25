@@ -110,7 +110,7 @@ import {
   MCP_APP_OUTPUT_KEY,
   mcpAppToolResourceUri,
 } from "@t3tools/shared/mcpApp";
-import { AgentScope, createScopeStopper } from "@t3tools/shared/AgentScope";
+import { AgentScope, type AgentScopeCommand, createScopeStopper } from "@t3tools/shared/AgentScope";
 import * as LaunchedChild from "../../process/launchedChild.ts";
 import * as ProviderProcesses from "../../process/providerProcesses.ts";
 import * as SpawnWorker from "../../process/SpawnWorker.ts";
@@ -1677,6 +1677,35 @@ export const makeClaudeQueryRunner = (
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     // On Linux the server's spawner is the process launcher, so the CLI never forks the server.
     const launchChild = platform === "linux" ? LaunchedChild.makeLaunch(spawner) : undefined;
+    // The SDK's spawn hook returns the child at once, so a scope opened as the CLI spawns is
+    // opened in the launcher's fiber. It wraps the CLI's command, which with its arguments ends
+    // the group's argv, and leaves the group's watch shell outside, as a wrapped binary does.
+    const launchInScope = (
+      cli: ClaudeSpawnOptions,
+      wrap: Effect.Effect<AgentScopeCommand>,
+    ): LaunchedChild.Spawn =>
+      LaunchedChild.makeLaunch(
+        ChildProcessSpawner.make((command) => {
+          if (command._tag !== "StandardCommand") return spawner.spawn(command);
+          const at = command.args.length - cli.args.length - 1;
+          return wrap.pipe(
+            Effect.flatMap((wrapped) =>
+              spawner.spawn(
+                ChildProcess.make(
+                  command.command,
+                  [
+                    ...command.args.slice(0, at),
+                    wrapped.command,
+                    ...wrapped.args,
+                    ...command.args.slice(at + 1),
+                  ],
+                  command.options,
+                ),
+              ),
+            ),
+          );
+        }),
+      );
     const hostEnvironment = yield* HostProcess.Environment;
     const portDiscovery = yield* PortScanner.PortDiscovery;
     const processRunner = yield* ProcessRunner.make();
@@ -1884,8 +1913,19 @@ export const makeClaudeQueryRunner = (
       };
       // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
       const binaryPath = queryOptions.pathToClaudeCodeExecutable;
+      // The Limbase host replaces the CLI inside one query, for an edit or a view install. Outside
+      // Windows, whose one job holds every CLI, each CLI gets its own scope or marker as it
+      // spawns, so a replaced CLI's held scope never blocks its successor's unit, and the
+      // replaced CLI's cleanup never reaches its successor.
+      const hostReplacesCli = input.query !== undefined;
+      const scopesEachCli =
+        hostReplacesCli &&
+        platform !== "win32" &&
+        queryOptions.spawnClaudeCodeProcess === undefined;
       const launch =
-        binaryPath === undefined || CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
+        scopesEachCli ||
+        binaryPath === undefined ||
+        CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
           ? undefined
           : yield* agentScope.wrap({
               command: binaryPath,
@@ -1905,9 +1945,8 @@ export const makeClaudeQueryRunner = (
       const unit = launch?.unit;
       let startedStdio = false;
       const stopper = createScopeStopper(agentScope, unit);
-      // The Limbase host replaces the CLI inside one query under this same scope, for an edit
-      // or a view install, so its scope stops when the query closes, not when one CLI exits.
-      const hostReplacesCli = input.query !== undefined;
+      // Where the host's CLIs share the query's scope, as in Windows' one job, it stops when
+      // the query closes.
       let scopeOutlivesCli = hostReplacesCli;
       const stopScope =
         unit === undefined
@@ -1930,9 +1969,113 @@ export const makeClaudeQueryRunner = (
       };
       let descendants: ReturnType<typeof trackDescendants> | undefined;
       const cliId = NodeCrypto.randomUUID();
+      // The host's latest CLI. A stdio MCP helper started now takes its scope and marker, and its
+      // cleanup stops the helper's leftovers.
+      let hostCli:
+        | {
+            readonly marker: string;
+            unit: string | undefined;
+            descendants: ReturnType<typeof trackDescendants> | undefined;
+            startedStdio: boolean;
+          }
+        | undefined;
+      const hostStoppers = new Set<ReturnType<typeof createScopeStopper>>();
+      // A replaced CLI's scope or tracker that holds a live stdio MCP helper waits for the query
+      // to close, because its successor connects to the same routes.
+      const stopsAtClose: Array<Effect.Effect<void>> = [];
+      let hostClosing = false;
+      const beginHostTeardown = () => {
+        hostClosing = true;
+        for (const hostStopper of hostStoppers) hostStopper.beginTeardown();
+      };
+      const stopAtClose = (stop: Effect.Effect<void>) => {
+        if (hostClosing) runFork(stop);
+        else stopsAtClose.push(stop);
+      };
+      const runStopsAtClose = Effect.sync(() => {
+        hostClosing = true;
+        for (const stop of stopsAtClose.splice(0)) runFork(stop);
+      });
+      const spawnHostCli = (spawnOptions: ClaudeSpawnOptions) => {
+        const cli: NonNullable<typeof hostCli> = {
+          marker: NodeCrypto.randomUUID(),
+          unit: undefined,
+          descendants: undefined,
+          startedStdio: false,
+        };
+        hostCli = cli;
+        descendants = undefined;
+        let cliStopper: ReturnType<typeof createScopeStopper> | undefined;
+        const wrap = agentScope
+          .wrap({
+            command: spawnOptions.command,
+            args: [],
+            name: "claude",
+            threadId: input.untracked ? undefined : input.threadId,
+            env: spawnOptions.env,
+          })
+          .pipe(
+            Effect.tap(({ unit }) =>
+              Effect.sync(() => {
+                if (unit === undefined) return;
+                cli.unit = unit;
+                cliStopper = createScopeStopper(agentScope, unit);
+                hostStoppers.add(cliStopper);
+                if (hostClosing) cliStopper.beginTeardown();
+              }),
+            ),
+            // A launch cancelled after the wrap still exits, and that exit stops the unit.
+            Effect.uninterruptible,
+          );
+        let stderrDone = () => {};
+        stderrClosed = new Promise((resolve) => (stderrDone = resolve));
+        const child = spawnClaudeProcessGroup(
+          { ...spawnOptions, env: { ...spawnOptions.env, [CLAUDE_CLI_MARKER_ENV]: cli.marker } },
+          (sigkill) => {
+            const stopDelay = cli.startedStdio ? "2 seconds" : undefined;
+            const end = (stop: Effect.Effect<void>) =>
+              cli.startedStdio ? stopAtClose(stop) : runFork(stop);
+            if (cliStopper !== undefined) end(cliStopper.stop(sigkill, stopDelay));
+            if (cli.descendants !== undefined) {
+              cli.descendants.retire();
+              end(
+                stopDelay === undefined
+                  ? cli.descendants.stop
+                  : Effect.delay(cli.descendants.stop, stopDelay),
+              );
+            }
+          },
+          appendStderr,
+          stderrDone,
+          providerProcesses.register,
+          launchChild !== undefined &&
+            binaryPath !== undefined &&
+            !CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
+            ? launchInScope(spawnOptions, wrap)
+            : launchChild,
+        );
+        const started = (pid: number) => {
+          if (cli.unit !== undefined) {
+            runFork(agentScope.hold(cli.unit, pid));
+            return;
+          }
+          const unregister = agentScope.processes?.register(
+            pid,
+            "claude",
+            input.untracked ? undefined : input.threadId,
+          );
+          if (unregister) child.once("exit", unregister);
+          cli.descendants = trackDescendants(pid, `${CLAUDE_CLI_MARKER_ENV}=${cli.marker}`);
+          descendants = cli.descendants;
+        };
+        if (child.pid !== undefined) started(child.pid);
+        else child.once("spawn", () => child.pid !== undefined && started(child.pid));
+        return child;
+      };
       const spawnProcess =
         options.spawnClaudeCodeProcess ??
         ((spawnOptions: ClaudeSpawnOptions) => {
+          if (scopesEachCli) return spawnHostCli(spawnOptions);
           if (platform !== "win32") {
             // Node can report "exit" before it has read the stderr the CLI wrote.
             let stderrDone = () => {};
@@ -2007,18 +2150,25 @@ export const makeClaudeQueryRunner = (
           ? yield* prepareClaudeStdio({
               session,
               options: { ...queryOptions, mcpServers: originalServers },
-              cliMarker: platform !== "win32" ? cliId : undefined,
+              cliMarker: scopesEachCli
+                ? () => hostCli?.marker
+                : platform !== "win32"
+                  ? cliId
+                  : undefined,
               routes,
               directory: catalogDirectory,
-              unit,
+              unit: scopesEachCli ? () => hostCli?.unit : unit,
               spawn: launchChild,
               track: (pid) => {
                 startedStdio = true;
+                if (hostCli) hostCli.startedStdio = true;
                 if (unit && platform === "win32") runFork(agentScope.hold(unit, pid));
                 const unregister = agentScope.processes?.register(pid, "claude", input.threadId);
-                descendants?.commands.add(pid);
+                // The CLI the helper started under may be replaced before the helper exits.
+                const tracker = descendants;
+                tracker?.commands.add(pid);
                 return () => {
-                  descendants?.commands.delete(pid);
+                  tracker?.commands.delete(pid);
                   unregister?.();
                 };
               },
@@ -2026,6 +2176,14 @@ export const makeClaudeQueryRunner = (
               unscoped: (pid) => {
                 const cli = cliPid();
                 if (!cli || processExited) return;
+                // A helper outside its host CLI's scope is tracked with that CLI's own leftovers.
+                if (hostCli && hostCli.descendants === undefined) {
+                  hostCli.descendants = trackDescendants(
+                    cli,
+                    `${CLAUDE_CLI_MARKER_ENV}=${hostCli.marker}`,
+                  );
+                  descendants = hostCli.descendants;
+                }
                 const tracker = (descendants ??= trackDescendants(
                   cli,
                   `${CLAUDE_CLI_MARKER_ENV}=${cliId}`,
@@ -2052,7 +2210,7 @@ export const makeClaudeQueryRunner = (
       const spawnClaudeCodeProcess = (spawnOptions: ClaudeSpawnOptions) => {
         const child = spawnProcess(spawnOptions);
         spawnedProcess = child;
-        if (stdio) {
+        if (stdio && !hostReplacesCli) {
           child.once("error", stdio.close);
         }
         // A spawn that fails emits only "error".
@@ -2069,7 +2227,8 @@ export const makeClaudeQueryRunner = (
         // Keep exit cleanup in one listener so the SDK's own exit listeners stay within Node's default limit.
         child.once("exit", () => {
           try {
-            if (descendants) {
+            // A host CLI stops its own tree, never its successor's.
+            if (descendants && !scopesEachCli) {
               // Stop polling the dead CLI's pid immediately, but give MCP helpers time to exit.
               descendants.retire();
               const stop = descendants.stop;
@@ -2085,7 +2244,8 @@ export const makeClaudeQueryRunner = (
             releaseAgent();
           } catch {}
           if (resolveProcessExit) {
-            processExited = true;
+            // A replaced CLI that exits after its successor started must not mark it exited.
+            if (spawnedProcess === child) processExited = true;
             resolveProcessExit();
           }
         });
@@ -2184,6 +2344,7 @@ export const makeClaudeQueryRunner = (
             ).pipe(
               Effect.onError(() =>
                 Effect.sync(stopper.beginTeardown).pipe(
+                  Effect.andThen(Effect.sync(beginHostTeardown)),
                   Effect.andThen(Queue.shutdown(promptQueue)),
                   // SDK disposal can return before process exit; await the owned child's exit before retrying.
                   Effect.andThen(
@@ -2208,7 +2369,7 @@ export const makeClaudeQueryRunner = (
               ),
             ),
           ),
-          Effect.onError(() => closeStdio),
+          Effect.onError(() => closeStdio.pipe(Effect.andThen(runStopsAtClose))),
         ),
       );
 
@@ -2539,6 +2700,7 @@ export const makeClaudeQueryRunner = (
         // A job started since the last poll is recorded before the CLI is told to exit.
         close: Effect.suspend(() => {
           stopper.beginTeardown();
+          beginHostTeardown();
           // A Stop waits for its own CLI, and a forced Stop gives it up. The first close decides,
           // because the SDK then rejects every interrupt.
           if (processExit && sessionId && !stopped && !closed) noteClosing(sessionId, processExit);
@@ -2551,6 +2713,7 @@ export const makeClaudeQueryRunner = (
         }).pipe(
           Effect.andThen(Queue.shutdown(promptQueue)),
           Effect.andThen(closeStdio),
+          Effect.andThen(runStopsAtClose),
           Effect.andThen(closeClaudeQuery(queryRuntime)),
           Effect.tap(() =>
             logProtocolEvent({

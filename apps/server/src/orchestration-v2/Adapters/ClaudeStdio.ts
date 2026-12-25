@@ -142,14 +142,15 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
     options: ClaudeAgentSdkQueryOptions;
     routes: StdioRoutes;
     directory: string;
-    unit: string | undefined;
-    cliMarker?: string | undefined;
+    /** Getters name the scope and marker of the CLI running when a helper starts. */
+    unit: string | undefined | (() => string | undefined);
+    cliMarker?: string | undefined | (() => string | undefined);
     spawn: LaunchedChild.Spawn | undefined;
     pid: () => number | undefined;
     track?: (pid: number) => void | (() => void);
     unscoped?: (pid: number) => void | (() => void);
   }) {
-    const { session, options, routes, directory, unit } = input;
+    const { session, options, routes, directory } = input;
     const { cwd, env, settings = {}, mcpServers } = options;
     if (
       !cwd ||
@@ -199,17 +200,20 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
         ...source.environment,
         CLAUDE_CODE_SESSION_ID: options.sessionId ?? options.resume,
         ...mcpServerVariableRecord(transport.env),
-        ...(input.cliMarker && { T3CODE_CLAUDE_CLI: input.cliMarker }),
+        ...(typeof input.cliMarker === "string" && { T3CODE_CLAUDE_CLI: input.cliMarker }),
       };
       const command = yield* resolveSpawnCommand(transport.command, transport.args, {
         env: environment,
       });
       const connect = (push: Parameters<typeof connectStdio>[1]) => {
+        const unit = typeof input.unit === "function" ? input.unit() : input.unit;
+        const cliMarker = typeof input.cliMarker === "function" ? input.cliMarker() : undefined;
+        const env = cliMarker ? { ...environment, T3CODE_CLAUDE_CLI: cliMarker } : environment;
         const child =
           platform === "win32"
             ? SpawnWorker.spawnPiped(command.command, command.args, {
                 cwd,
-                env: environment,
+                env,
                 shell: command.shell,
                 windowsHide: true,
               })
@@ -228,7 +232,7 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
                   : command.args,
                 {
                   cwd,
-                  env: environment,
+                  env,
                   detached: true,
                   stdio: ["pipe", "pipe", unit ? "pipe" : "ignore"],
                 },

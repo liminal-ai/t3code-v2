@@ -13,17 +13,20 @@ import {
   copyProblems,
   copySettings,
   describeRuntime,
+  DRIVERS,
+  globalSkillPath,
   hostEntry,
   parseEnvFile,
   parseModels,
   passed,
   pickPort,
   planRows,
+  providerChecking,
   renderTable,
   runTurns,
   SAFETY_SETTINGS,
   serverEnv,
-  profileSkillPath,
+  settledProviders,
   signedOut,
   SKILL_PROBE,
   skillProbe,
@@ -344,6 +347,69 @@ NodeTest.test("rows come from what the release enables, plus every instance prod
   NodeAssert.equal(rows.find((r) => r.instance === "claudeAgent").binaryPath, "(managed)");
 });
 
+NodeTest.test("a Pi instance gets a proof model without --model", () => {
+  NodeAssert.equal(DRIVERS.pi.model, "anthropic/claude-haiku-5-5");
+  const [row] = planRows([provider("pi", "pi")], [provider("pi", "pi")], prod);
+  NodeAssert.deepEqual([row.model, row.error], ["anthropic/claude-haiku-5-5", undefined]);
+});
+
+const status = (driver, probe, enabled = true) => ({
+  instanceId: driver,
+  driver,
+  enabled,
+  installed: false,
+  status: "warning",
+  ...probe,
+});
+
+NodeTest.test("an enabled instance whose first status probe is pending counts as checking", () => {
+  const pending = [
+    status("claudeAgent", {
+      message: "Claude provider status has not been checked in this session yet.",
+    }),
+    status("codex", { message: "Codex provider status has not been checked in this session yet." }),
+    status("antigravity", { message: "Checking Antigravity availability." }),
+    status("pi", { message: "Checking Pi CLI availability..." }),
+    status("acpRegistry", { message: "Checking ACP Registry agent readiness..." }),
+    status("acpRegistry", {
+      installed: true,
+      status: "ready",
+      message: "Checking ACP authentication, models, and commands in the background...",
+    }),
+  ];
+  for (const snapshot of pending) NodeAssert.ok(providerChecking(snapshot), snapshot.driver);
+  const settled = [
+    status("claudeAgent", { installed: true, status: "ready", message: "Ready" }),
+    status("codex", { status: "error", message: "Codex CLI not found." }),
+    status("antigravity", { message: "Antigravity is disabled in T3 Code settings." }, false),
+    status("pi", { message: "Checking Pi CLI availability..." }, false),
+    status("codex", {
+      installed: true,
+      status: "ready",
+      message: "Codex provider status has not been checked in this session yet.",
+    }),
+    status("muse", { message: "Sign in to Muse Code." }),
+  ];
+  for (const snapshot of settled) NodeAssert.ok(!providerChecking(snapshot), snapshot.driver);
+});
+
+NodeTest.test(
+  "setup waits for pending probes, and goes on with the last read when one sticks",
+  async () => {
+    const checking = status("pi", { message: "Checking Pi CLI availability..." });
+    const ready = { ...checking, installed: true, status: "ready", message: "Ready" };
+    const reads = [[checking], [checking], [ready]];
+    NodeAssert.deepEqual(
+      await settledProviders(async () => reads.shift(), { waitMs: 1_000, pollMs: 1 }),
+      [ready],
+    );
+    NodeAssert.deepEqual(
+      await settledProviders(async () => [checking], { waitMs: 20, pollMs: 5 }),
+      [checking],
+    );
+  },
+);
+
 NodeTest.test("an instance the release drops, or one with no proof model, is a failure row", () => {
   const rows = planRows(
     [provider("cursor", "cursor"), provider("old", "muse", false)],
@@ -610,9 +676,36 @@ NodeTest.test("T3 still resolves Antigravity the way antigravityRuntime reads it
 });
 
 NodeTest.test(
-  "every Antigravity row gets a separate skill-read check of its profile's skill",
+  "T3 still points an Antigravity profile's skills.json at the user's skill folder",
   () => {
-    const probe = skillProbe("/b", "---\nname: p\n---\n# Title\n## Non-negotiables\n## Later\n");
+    const read = (file) =>
+      NodeFS.readFileSync(NodePath.join(REPO, "apps/server/src/provider", file), "utf8");
+    const auth = read("antigravityAuthSupport.ts");
+    const sync = auth.slice(auth.indexOf("const syncAntigravityUserSkillsConfig"));
+    NodeAssert.match(
+      sync,
+      /path\.join\(input\.profileDirectory, "config", "skills\.json"\)/,
+      "syncAntigravityUserSkillsConfig no longer writes the profile's config/skills.json",
+    );
+    NodeAssert.match(
+      sync,
+      /antigravityUserSkillDirectories\(path, userGemini\)[\s\S]*entries\.push\(\{ path: directory \}\)/,
+      "the profile's skills.json no longer lists the user's skill folders",
+    );
+    NodeAssert.match(
+      read("Drivers/AntigravitySkills.ts"),
+      /path\.join\(geminiHome, "config", "skills"\)/,
+      "the user's skill folders no longer include ~/.gemini/config/skills",
+    );
+  },
+);
+
+NodeTest.test(
+  "every Antigravity row gets a separate skill-read check of the user's global skill",
+  () => {
+    const path = globalSkillPath("/home/u");
+    NodeAssert.equal(path, `/home/u/.gemini/config/skills/${SKILL_PROBE}/SKILL.md`);
+    const probe = skillProbe(path, "---\nname: p\n---\n# Title\n## Non-negotiables\n## Later\n");
     NodeAssert.equal(probe.marker, "Non-negotiables");
     const rows = addSkillReads(
       [
@@ -632,20 +725,14 @@ NodeTest.test(
         ["agy2", "skill-read", "not enabled"],
       ],
     );
-    const profile =
-      "/b/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32";
-    NodeAssert.equal(
-      profileSkillPath("/b", "antigravity"),
-      `${profile}/config/skills/${SKILL_PROBE}/SKILL.md`,
-    );
     NodeAssert.ok(
       rows[2].prompt.includes(
-        `read_file tool to read the file ${profile}/config/skills/poteto-mode/SKILL.md.`,
+        "read_file tool to read the file /home/u/.gemini/config/skills/poteto-mode/SKILL.md.",
       ),
     );
     const missing = addSkillReads(
       [{ instance: "a", driver: "antigravity" }],
-      skillProbe("/b", "# only\n"),
+      skillProbe(path, "# only\n"),
     );
     NodeAssert.match(missing[1].error, /has no "## " heading/);
   },
