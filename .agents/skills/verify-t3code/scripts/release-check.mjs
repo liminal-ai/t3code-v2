@@ -481,6 +481,7 @@ async function rpc(origin, token, tag, payload, { until, timeoutMs = 30_000 } = 
 export async function runTurns(rows, startTurn) {
   const turnOn = async (row) => {
     log(`turn on ${row.instance} ${row.check} with ${row.model}`);
+    row.started = true;
     const result = await startTurn(row);
     try {
       const turn = lastJson(result.stdout);
@@ -490,9 +491,11 @@ export async function runTurns(rows, startTurn) {
       row.error =
         turn !== undefined
           ? turnFailure(row, turn)
-          : result.error?.killed
-            ? `no reply within ${TURN_TIMEOUT_MS / 1000} s`
-            : (result.stderr || result.stdout).trim().slice(-300) || `exit ${result.code}`;
+          : result.error?.code === "ABORT_ERR"
+            ? "stopped by a signal before it replied"
+            : result.error?.killed
+              ? `no reply within ${TURN_TIMEOUT_MS / 1000} s`
+              : (result.stderr || result.stdout).trim().slice(-300) || `exit ${result.code}`;
       row.pass = row.error === undefined;
     } catch (error) {
       row.pass = false;
@@ -509,33 +512,107 @@ const archiver = (origin, token) => (threadId) =>
     threadId,
   });
 
-export async function archiveOwn(rows, { title, archive, show, list }) {
+const familyReader = (origin, token) => async (threadId) =>
+  (await rpc(origin, token, "orchestration.getThreadFamily", { threadId })).threads;
+
+// A family holds the root's whole tree, so only threads whose parent chain reaches rootId are ours.
+function descendantIds(family, rootId) {
+  const owned = new Set([rootId]);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const thread of family) {
+      if (!owned.has(thread.id) && owned.has(thread.lineage.parentThreadId)) {
+        owned.add(thread.id);
+        grew = true;
+      }
+    }
+  }
+  owned.delete(rootId);
+  return [...owned];
+}
+
+async function archiveTree(row, { archive, show, family }) {
+  row.children = family ? descendantIds(await family(row.threadId), row.threadId) : [];
+  for (const id of [...row.children, row.threadId]) await archive(id);
+  const visible = [];
+  if ((await show(row.threadId))?.thread?.archived !== true) visible.push(row.threadId);
+  if (family) {
+    const after = await family(row.threadId);
+    const owned = new Set([...row.children, ...descendantIds(after, row.threadId)]);
+    visible.push(...after.filter((t) => owned.has(t.id)).map((t) => t.id));
+  }
+  return [...new Set(visible)];
+}
+
+export async function archiveOwn(rows, { title, archive, show, list, family }) {
   let listed = [];
+  let listFailed = false;
   try {
     listed = await list();
   } catch (error) {
+    listFailed = true;
     rows.push({ instance: "(thread list)", error: error.message });
   }
   for (const row of rows.filter((r) => !r.threadId))
     row.threadId = listed.find((t) => t.title === title(row))?.threadId;
+  if (listFailed) {
+    for (const row of rows.filter((r) => r.started && !r.threadId)) {
+      row.archived = false;
+      row.error =
+        `${row.error ?? ""} (not archived: thread list failed, so its thread "${title(row)}" was not found)`.trim();
+    }
+  }
   for (const row of rows.filter((r) => r.threadId)) {
     try {
-      await archive(row.threadId);
-      row.archived = (await show(row.threadId))?.thread?.archived === true;
-      if (!row.archived) row.error = `${row.error ?? ""} (archive did not stick)`.trim();
+      const visible = await archiveTree(row, { archive, show, family });
+      row.archived = visible.length === 0;
+      if (!row.archived)
+        row.error =
+          `${row.error ?? ""} (still visible after archive: ${visible.join(", ")})`.trim();
     } catch (error) {
       row.archived = false;
       row.error = `${row.error ?? row.reply ?? ""} (archive failed: ${error.message})`.trim();
     }
   }
   const leftovers = listed.filter(
-    (t) => !t.archived && !rows.some((r) => r.threadId === t.threadId),
+    (t) =>
+      !t.archived &&
+      !rows.some((r) => r.threadId === t.threadId || r.children?.includes(t.threadId)),
   );
   return leftovers.length === 0
     ? []
     : [
         `Left alone ${leftovers.length} unarchived threads this run did not start: ${leftovers.map((t) => t.threadId).join(", ")}`,
       ];
+}
+
+const STOP_SIGNALS = ["SIGINT", "SIGTERM"];
+
+// A listener replaces Node's default exit on these signals, so an interrupted run still archives,
+// revokes its session, tears down and writes its report.
+export async function runAndArchive(rows, facts, startTurn, archiveOptions) {
+  const controller = new AbortController();
+  const stop = (signal) => {
+    if (controller.signal.aborted) return;
+    log(`${signal}: stopping turns, then archiving this run's threads`);
+    rows.push({ instance: "(interrupted)", error: `${signal} stopped the run` });
+    controller.abort();
+  };
+  for (const signal of STOP_SIGNALS) process.on(signal, stop);
+  try {
+    await runTurns(rows, (row) => startTurn(row, controller.signal));
+  } finally {
+    try {
+      facts.push(...(await archiveOwn(rows, archiveOptions)));
+      const hidden = rows.flatMap((r) => (r.archived ? [r.threadId, ...r.children] : []));
+      if (hidden.length > 0)
+        facts.push(
+          `Archived ${hidden.length} threads this run started, hidden from the inbox and not deleted: ${hidden.join(", ")}`,
+        );
+    } finally {
+      for (const signal of STOP_SIGNALS) process.off(signal, stop);
+    }
+  }
 }
 
 function writeReport(file, title, facts, rows) {
@@ -982,27 +1059,29 @@ async function pre(options) {
       if (runtime.source === "none") row.error ??= "the release resolves no Antigravity executable";
     }
     await must(t3, ["project", "add", "--base-dir", base, project], { cwd: project, env });
-    await runTurns(rows, (row) =>
-      t3Run(
-        [
-          ..."thread start --wait --json --base-dir".split(" "),
-          base,
-          "--title",
-          title(row),
-          "--provider",
-          row.instance,
-          "--model",
-          row.model,
-          ".",
-          row.prompt,
-        ],
-        { timeout: TURN_TIMEOUT_MS },
-      ),
-    );
-    facts.push(
-      ...(await archiveOwn(rows, {
+    await runAndArchive(
+      rows,
+      facts,
+      (row, signal) =>
+        t3Run(
+          [
+            ..."thread start --wait --json --base-dir".split(" "),
+            base,
+            "--title",
+            title(row),
+            "--provider",
+            row.instance,
+            "--model",
+            row.model,
+            ".",
+            row.prompt,
+          ],
+          { timeout: TURN_TIMEOUT_MS, signal },
+        ),
+      {
         title,
         archive: archiver(origin, token),
+        family: familyReader(origin, token),
         show: async (id) =>
           lastJson((await t3Run(["thread", "show", "--base-dir", base, "--json", id])).stdout),
         list: async () =>
@@ -1012,7 +1091,7 @@ async function pre(options) {
               env,
             }),
           ),
-      })),
+      },
     );
   } catch (error) {
     rows.push({ instance: "(setup)", error: error.message });
@@ -1101,16 +1180,18 @@ async function smoke(host, options) {
       ).trim();
       facts.push(`Scratch project \`${project}\` on the host`);
       const onBox = (command, options) => run(LIM_THREAD, [via, "sh", command], options);
-      await runTurns(rows, (row) =>
-        onBox(
-          `${t3} thread start --base-dir ${base} --title ${quote(title(row))} --wait --json --provider ${quote(row.instance)} --model ${quote(row.model)} ${quote(project)} -`,
-          { input: row.prompt, timeout: TURN_TIMEOUT_MS },
-        ),
-      );
-      facts.push(
-        ...(await archiveOwn(rows, {
+      await runAndArchive(
+        rows,
+        facts,
+        (row, signal) =>
+          onBox(
+            `${t3} thread start --base-dir ${base} --title ${quote(title(row))} --wait --json --provider ${quote(row.instance)} --model ${quote(row.model)} ${quote(project)} -`,
+            { input: row.prompt, timeout: TURN_TIMEOUT_MS, signal },
+          ),
+        {
           title,
           archive: archiver(url, token),
+          family: familyReader(url, token),
           show: async (id) =>
             lastJson(
               (await onBox(`${t3} thread show --base-dir ${base} --json ${quote(id)}`)).stdout,
@@ -1119,7 +1200,7 @@ async function smoke(host, options) {
             JSON.parse(
               await sh(`${t3} thread list --base-dir ${base} --project ${quote(project)} --json`),
             ),
-        })),
+        },
       );
     });
   } catch (error) {
