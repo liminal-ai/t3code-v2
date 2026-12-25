@@ -389,6 +389,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
               <Button
                 size="xs"
                 variant="outline"
+                className="min-w-0 shrink"
                 onClick={() => {
                   attachArtifact(thread.key, selected.id);
                   notify(`Attached to ${thread.title}`, selected.title);
@@ -485,7 +486,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
           <Button
             size="xs"
             variant="ghost"
-            className="shrink-0"
+            className="min-w-0 shrink max-sm:shrink-0"
             aria-label={thread ? `Back to ${thread.title}` : "Close"}
             onClick={closeArtifacts}
           >

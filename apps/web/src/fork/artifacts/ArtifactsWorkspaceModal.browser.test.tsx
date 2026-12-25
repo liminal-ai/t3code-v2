@@ -5,7 +5,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import { ArtifactsWorkspaceModal } from "./ArtifactsWorkspaceModal";
-import { openArtifacts, useArtifactsStore } from "./artifactsStore";
+import { closeArtifacts, openArtifacts, useArtifactsStore } from "./artifactsStore";
 import { ArtifactsFootRow } from "./ThreadArtifactsRow";
 
 const family = { key: "env:family", name: "Family" };
@@ -260,8 +260,8 @@ describe("artifact kinds", () => {
   });
 });
 
-describe("at phone width", () => {
-  it("keeps the close button on screen and working", async () => {
+describe("narrow screens", () => {
+  it("keeps the close button on screen and working at phone width", async () => {
     using _library = await freshLibrary();
     await page.viewport(390, 844);
     await using _screen = await render(<ChatWithLibrary />);
@@ -278,6 +278,25 @@ describe("at phone width", () => {
 
     await close.click();
     await expect.element(dialog()).not.toBeInTheDocument();
+  });
+
+  it("keeps the whole close button inside the dialog when a long thread title fills the bar", async () => {
+    using _library = await freshLibrary();
+    await using _screen = await render(<ArtifactsWorkspaceModal />);
+    const thread = { key: "env:t-long", title: "Florida trip planning with Patrick" };
+    for (const width of [360, 640, 720]) {
+      for (const artifactId of ["hotels", "packing-checklist"]) {
+        await page.viewport(width, 800);
+        openArtifacts({ project: family, thread, projectThreads: [], artifactId });
+        const close = page.getByRole("button", { name: `Back to ${thread.title}` });
+        await expect.element(close).toBeVisible();
+        const box = close.element().getBoundingClientRect();
+        const bounds = dialog().element().getBoundingClientRect();
+        expect(box.right, `${width}px, ${artifactId}`).toBeLessThanOrEqual(bounds.right);
+        closeArtifacts();
+        await expect.element(dialog()).not.toBeInTheDocument();
+      }
+    }
   });
 });
 
