@@ -17,6 +17,7 @@ import {
 import type { ArtifactsHome } from "./ArtifactsHome";
 import { ArtifactsWorkspaceModal } from "./ArtifactsWorkspaceModal";
 import {
+  handleArtifactEvent,
   openArtifacts,
   presentArtifact,
   provideArtifactsClient,
@@ -108,6 +109,7 @@ async function setup(seeds = LIBRARY, width = 1400, height = 900) {
   const wrap = (ui: ReactNode) => <RegistryContext value={registry}>{ui}</RegistryContext>;
   return {
     fake,
+    registry,
     wrap,
     [Symbol.dispose]: () => {
       client[Symbol.dispose]();
@@ -395,6 +397,64 @@ describe("editing", () => {
     await page.getByRole("button", { name: "Reload" }).click();
     await expect.element(task("Bread")).toBeVisible();
     expect(task("Milk").elements()).toHaveLength(0);
+  });
+
+  it("keeps a truncated Markdown preview read only", async () => {
+    using env = await setup([
+      { path: "travel/packing.md", content: "- [ ] Sunscreen\n", truncated: true },
+    ]);
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_packing_md");
+    await expect.element(page.getByText(/Showing the first part of a large file/)).toBeVisible();
+    await expect.element(task("Sunscreen")).toBeDisabled();
+    expect(page.getByRole("button", { name: "Edit" }).elements()).toHaveLength(0);
+    await task("Sunscreen").click({ force: true });
+    await expect.element(task("Sunscreen")).not.toBeChecked();
+    expect(env.fake.callsTo("update")).toHaveLength(0);
+  });
+
+  it("saves a draft against the revision it was opened at, after a live update", async () => {
+    using env = await setup([
+      {
+        path: "travel/cabin/notes.txt",
+        title: "Cabin notes",
+        content: "Bring firewood.",
+        revision: "rev-1",
+        updatedAt: "2026-12-10T00:00:00.000Z",
+      },
+    ]);
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_cabin_notes_txt");
+    await expect.element(page.getByText("Bring firewood.")).toBeVisible();
+    await page.getByRole("button", { name: "Edit" }).click();
+    const editor = page.getByRole("textbox", { name: "Edit Cabin notes" });
+    await userEvent.fill(editor, "Bring firewood and matches.");
+
+    const gets = env.fake.callsTo("get").length;
+    const agent = env.fake.editElsewhere("art_travel_cabin_notes_txt", "Bring firewood and a saw.");
+    handleArtifactEvent(env.registry, TEST_ENVIRONMENT_ID, {
+      type: "changed",
+      projectId: TEST_PROJECT_ID,
+      reason: "updated",
+    });
+    await expect.element(page.getByText("Updated just now")).toBeVisible();
+    await expect.poll(() => env.fake.callsTo("get").length).toBeGreaterThan(gets);
+    await expect.element(editor).toHaveValue("Bring firewood and matches.");
+
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(() => env.fake.callsTo("update")).toHaveLength(1);
+    expect(env.fake.callsTo("update")[0]!.input).toMatchObject({
+      content: "Bring firewood and matches.",
+      expectedRevision: "rev-1",
+    });
+    await expect
+      .element(page.getByRole("alert").filter({ hasText: "This changed while you were editing." }))
+      .toBeVisible();
+    expect(env.fake.summary("art_travel_cabin_notes_txt").revision).toBe(agent.revision);
+
+    await page.getByRole("button", { name: "Reload" }).click();
+    await expect.element(page.getByText("Bring firewood and a saw.")).toBeVisible();
+    expect(page.getByRole("textbox", { name: "Edit Cabin notes" }).elements()).toHaveLength(0);
   });
 
   it("edits text in place and saves it", async () => {

@@ -217,6 +217,13 @@ interface Conflict {
   readonly currentRevision: string | undefined;
 }
 
+/** Live updates refresh `read` under an open draft, so the draft keeps the revision it started from. */
+interface Draft {
+  readonly text: string;
+  readonly baseText: string;
+  readonly baseRevision: string;
+}
+
 export interface ArtifactDocumentProps {
   readonly artifact: ArtifactSummary;
   readonly read: ArtifactReadResult;
@@ -241,7 +248,7 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
   const stored = textOf(read);
   const current = props.viewingRevision === null;
   const editable = current && isEditableKind(kind) && stored !== null && read.truncated !== true;
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
   const [conflict, setConflict] = useState<Conflict | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
@@ -271,7 +278,12 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
   };
 
   const toggleTask =
-    current && kind === "markdown" && text !== null && conflict === null && draft === null
+    current &&
+    kind === "markdown" &&
+    text !== null &&
+    read.truncated !== true &&
+    conflict === null &&
+    draft === null
       ? (markerOffset: number, checked: boolean) => {
           const next = setMarkdownTaskChecked(text, markerOffset, checked);
           setOptimistic({ text: next, revision: read.revision });
@@ -291,8 +303,8 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
           aria-label={`Edit ${artifact.title}`}
           className="min-h-[420px] w-full flex-1 resize-y rounded-xl border border-input bg-background p-4 font-mono text-sm leading-6 text-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           spellCheck={kind === "markdown" || kind === "text"}
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
+          value={draft.text}
+          onChange={(event) => setDraft({ ...draft, text: event.target.value })}
         />
       );
     }
@@ -430,20 +442,35 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
           ) : null}
           <span className="flex-1" />
           {editable && draft === null ? (
-            <Button size="micro" variant="outline" onClick={() => setDraft(text ?? "")}>
+            <Button
+              size="micro"
+              variant="outline"
+              onClick={() =>
+                setDraft({ text: text ?? "", baseText: text ?? "", baseRevision: read.revision })
+              }
+            >
               <PencilIcon />
               Edit
             </Button>
           ) : null}
           {draft !== null ? (
             <>
-              <Button size="micro" variant="ghost" disabled={saving} onClick={() => setDraft(null)}>
+              <Button
+                size="micro"
+                variant="ghost"
+                disabled={saving}
+                onClick={() => {
+                  setDraft(null);
+                  setConflict(null);
+                  setFailure(null);
+                }}
+              >
                 Cancel
               </Button>
               <Button
                 size="micro"
-                disabled={saving || draft === stored}
-                onClick={() => void save(draft, read.revision)}
+                disabled={saving || draft.text === draft.baseText}
+                onClick={() => void save(draft.text, draft.baseRevision)}
               >
                 {saving ? "Saving…" : "Save"}
               </Button>

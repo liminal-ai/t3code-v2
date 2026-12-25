@@ -39,12 +39,15 @@ export interface FakeArtifactSeed {
   readonly revision?: string;
   /** Untracked artifacts are keyed by `path:<path>` until a change tracks them. */
   readonly untracked?: boolean;
+  /** Reads answer as a preview of a file too large to send whole. */
+  readonly truncated?: boolean;
 }
 
 interface Stored {
   summary: ArtifactSummary;
   content: string | undefined;
   siteFiles: Readonly<Record<string, string>> | undefined;
+  truncated: boolean;
   history: ArtifactHistoryEntry[];
   versions: Map<string, string | undefined>;
 }
@@ -115,6 +118,7 @@ export function createFakeArtifactsClient(
       summary,
       content: seed.content,
       siteFiles: seed.siteFiles,
+      truncated: seed.truncated ?? false,
       history: [
         {
           sha: revision,
@@ -199,7 +203,7 @@ export function createFakeArtifactsClient(
           ...(entry.siteFiles ? { siteFiles: siteEntries(entry) } : {}),
           ...(input.includeContent === false || content === undefined
             ? {}
-            : { content, encoding: "utf8" as const, truncated: false }),
+            : { content, encoding: "utf8" as const, truncated: entry.truncated }),
         };
       }),
     history: (input) => record("history", input, () => find(input.key).history),
