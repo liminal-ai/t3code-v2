@@ -502,7 +502,11 @@ export async function runTurns(rows, startTurn) {
       row.error = `unreadable turn output: ${error.message}`;
     }
   };
-  await Promise.all(rows.filter((r) => !r.error).map(turnOn));
+  const thrown = [];
+  await Promise.all(
+    rows.filter((r) => !r.error).map((row) => turnOn(row).catch((error) => thrown.push(error))),
+  );
+  if (thrown.length > 0) throw thrown[0];
 }
 
 const archiver = (origin, token) => (threadId) =>
@@ -512,27 +516,38 @@ const archiver = (origin, token) => (threadId) =>
     threadId,
   });
 
-const familyReader = (origin, token) => async (threadId) =>
+const activeFamilyReader = (origin, token) => async (threadId) =>
   (await rpc(origin, token, "orchestration.getThreadFamily", { threadId })).threads;
 
-// A family holds the root's whole tree, so only threads whose parent chain reaches rootId are ours.
-function descendantIds(family, rootId) {
-  const owned = new Set([rootId]);
-  for (let grew = true; grew;) {
-    grew = false;
-    for (const thread of family) {
-      if (!owned.has(thread.id) && owned.has(thread.lineage.parentThreadId)) {
-        owned.add(thread.id);
-        grew = true;
+async function descendants(active, rootId, parentOf) {
+  const byId = new Map(active.map((t) => [t.id, t]));
+  const owned = [];
+  const unresolved = [];
+  for (const thread of active) {
+    if (thread.id === rootId) continue;
+    const seen = new Set([thread.id]);
+    let depth = 1;
+    let id = thread.lineage.parentThreadId;
+    try {
+      while (id !== null && id !== rootId && !seen.has(id)) {
+        seen.add(id);
+        id = byId.has(id) ? byId.get(id).lineage.parentThreadId : await parentOf(id);
+        depth += 1;
       }
+    } catch (error) {
+      unresolved.push(`${thread.id}: parent ${id} unreadable: ${error.message}`);
+      continue;
     }
+    if (id === rootId) owned.push({ id: thread.id, depth });
   }
-  owned.delete(rootId);
-  return [...owned];
+  return { ids: owned.sort((a, b) => a.depth - b.depth).map((t) => t.id), unresolved };
 }
 
-async function archiveTree(row, { archive, show, family }) {
-  row.children = family ? descendantIds(await family(row.threadId), row.threadId) : [];
+async function archiveTree(row, { archive, show, family, parentOf }) {
+  const found = family
+    ? await descendants(await family(row.threadId), row.threadId, parentOf)
+    : { ids: [], unresolved: [] };
+  row.children = found.ids;
   const failures = [];
   for (const id of [...row.children].reverse().concat(row.threadId)) {
     try {
@@ -542,16 +557,31 @@ async function archiveTree(row, { archive, show, family }) {
     }
   }
   const visible = [];
+  const unresolved = [...found.unresolved];
   if ((await show(row.threadId))?.thread?.archived !== true) visible.push(row.threadId);
   if (family) {
     const after = await family(row.threadId);
-    const owned = new Set([...row.children, ...descendantIds(after, row.threadId)]);
+    const left = await descendants(after, row.threadId, parentOf);
+    const owned = new Set([...row.children, ...left.ids]);
     visible.push(...after.filter((t) => owned.has(t.id)).map((t) => t.id));
+    unresolved.push(...left.unresolved);
   }
-  return { visible: [...new Set(visible)], failures };
+  return { visible: [...new Set(visible)], failures, unresolved: [...new Set(unresolved)] };
 }
 
 export async function archiveOwn(rows, { title, archive, show, list, family }) {
+  const parents = new Map();
+  const parentOf = (id) => {
+    if (!parents.has(id))
+      parents.set(
+        id,
+        show(id).then((shown) => {
+          if (shown?.thread === undefined) throw new Error("thread show returned no thread");
+          return shown.thread.parentThreadId ?? shown.thread.lineage?.parentThreadId ?? null;
+        }),
+      );
+    return parents.get(id);
+  };
   let listed = [];
   let listFailed = false;
   try {
@@ -571,13 +601,20 @@ export async function archiveOwn(rows, { title, archive, show, list, family }) {
   }
   for (const row of rows.filter((r) => r.threadId)) {
     try {
-      const { visible, failures } = await archiveTree(row, { archive, show, family });
-      row.archived = visible.length === 0;
+      const { visible, failures, unresolved } = await archiveTree(row, {
+        archive,
+        show,
+        family,
+        parentOf,
+      });
+      const problems = [
+        failures.length > 0 && `archive failed: ${failures.join("; ")}`,
+        unresolved.length > 0 && `ancestry unresolved: ${unresolved.join("; ")}`,
+        visible.length > 0 && `still visible after archive: ${visible.join(", ")}`,
+      ].filter(Boolean);
+      row.archived = problems.length === 0;
       if (!row.archived)
-        row.error =
-          failures.length > 0
-            ? `${row.error ?? row.reply ?? ""} (archive failed: ${failures.join("; ")})`.trim()
-            : `${row.error ?? ""} (still visible after archive: ${visible.join(", ")})`.trim();
+        row.error = `${row.error ?? row.reply ?? ""} (${problems.join("; ")})`.trim();
     } catch (error) {
       row.archived = false;
       row.error = `${row.error ?? row.reply ?? ""} (archive failed: ${error.message})`.trim();
@@ -609,7 +646,12 @@ export async function runAndArchive(rows, facts, startTurn, archiveOptions) {
   };
   for (const signal of STOP_SIGNALS) process.on(signal, stop);
   try {
-    await runTurns(rows, (row) => startTurn(row, controller.signal));
+    await runTurns(rows, (row) =>
+      startTurn(row, controller.signal).catch((error) => {
+        controller.abort();
+        throw error;
+      }),
+    );
   } finally {
     try {
       facts.push(...(await archiveOwn(rows, archiveOptions)));
@@ -1090,7 +1132,7 @@ async function pre(options) {
       {
         title,
         archive: archiver(origin, token),
-        family: familyReader(origin, token),
+        family: activeFamilyReader(origin, token),
         show: async (id) =>
           lastJson((await t3Run(["thread", "show", "--base-dir", base, "--json", id])).stdout),
         list: async () =>
@@ -1200,7 +1242,7 @@ async function smoke(host, options) {
         {
           title,
           archive: archiver(url, token),
-          family: familyReader(url, token),
+          family: activeFamilyReader(url, token),
           show: async (id) =>
             lastJson(
               (await onBox(`${t3} thread show --base-dir ${base} --json ${quote(id)}`)).stdout,
