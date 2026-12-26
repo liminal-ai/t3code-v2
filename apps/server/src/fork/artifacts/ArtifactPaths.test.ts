@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import {
+  artifactProjectDir,
   assertContainedNoSymlinkEscape,
   deriveTitle,
   findSiteAncestor,
@@ -74,14 +75,80 @@ describe("normalizeArtifactRelativePath", () => {
   });
 });
 
+const UUID = "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b";
+
 describe("safeProjectSegment", () => {
-  it("allows only plain id characters", () => {
-    expect(safeProjectSegment("family")).toBe("family");
-    expect(safeProjectSegment("proj_1.2-x")).toBe("proj_1.2-x");
-    for (const id of ["", ".", "..", "a/b", "a\\b", "a\u0000b", "with space", "../x"]) {
-      expect(safeProjectSegment(id), id).toBeNull();
+  it("keeps plain ids as they are, so existing libraries stay in their folders", () => {
+    for (const id of ["family", "proj_1.2-x", UUID, "x".repeat(255)]) {
+      expect(safeProjectSegment(id)).toBe(id);
     }
   });
+
+  it("percent-encodes every other byte, so mcp:<uuid> ids get a folder", () => {
+    expect(safeProjectSegment(`mcp:${UUID}`)).toBe(`mcp%3A${UUID}`);
+    const hash = "ab".repeat(32);
+    expect(safeProjectSegment(`mcp:launch:${hash}`)).toBe(`mcp%3Alaunch%3A${hash}`);
+    expect(safeProjectSegment("100%")).toBe("100%25");
+    expect(safeProjectSegment("é")).toBe("%C3%A9");
+  });
+
+  it("never gives two ids the same folder, and adds no case-insensitive clash of its own", () => {
+    const ids = [
+      `mcp:${UUID}`,
+      `mcp_${UUID}`,
+      `mcp-${UUID}`,
+      `mcp%3A${UUID}`,
+      `mcp%3a${UUID}`,
+      `mcp%253A${UUID}`,
+    ];
+    const segments = ids.map((id) => safeProjectSegment(id));
+    expect(segments).not.toContain(null);
+    expect(new Set(segments).size).toBe(ids.length);
+    // Ids that differ only in ASCII case clash on a case-insensitive disk, as plain ids always have.
+    const lower = (values: ReadonlyArray<string | null>) =>
+      new Set(values.map((value) => value?.toLowerCase())).size;
+    expect(lower(segments)).toBe(lower(ids));
+    expect(lower(segments)).toBe(ids.length - 1);
+    expect(lower([safeProjectSegment("É"), safeProjectSegment("é")])).toBe(2);
+  });
+
+  it("refuses ids whose folder name would pass 255 bytes", () => {
+    expect(safeProjectSegment("x".repeat(256))).toBeNull();
+    expect(safeProjectSegment(":".repeat(85))).toBe("%3A".repeat(85));
+    expect(safeProjectSegment(":".repeat(86))).toBeNull();
+  });
+
+  it("refuses empty ids, dot ids, separators, whitespace, and control characters", () => {
+    for (const id of [
+      "",
+      ".",
+      "..",
+      "a/b",
+      "a\\b",
+      "a\u0000b",
+      "with space",
+      "../x",
+      "\t",
+      "\n",
+      "a\u007fb",
+    ]) {
+      expect(safeProjectSegment(id), JSON.stringify(id)).toBeNull();
+    }
+  });
+});
+
+describe("artifactProjectDir", () => {
+  const dirOf = (projectId: string) =>
+    artifactProjectDir("/srv/t3/artifacts", projectId).pipe(Effect.provide(NodeServices.layer));
+
+  it.effect("puts an mcp:<uuid> project in its encoded folder and a uuid project in its own", () =>
+    Effect.gen(function* () {
+      expect(yield* dirOf(`mcp:${UUID}`)).toBe(`/srv/t3/artifacts/projects/mcp%3A${UUID}`);
+      expect(yield* dirOf(UUID)).toBe(`/srv/t3/artifacts/projects/${UUID}`);
+      const refused = yield* dirOf("../escape").pipe(Effect.flip);
+      expect(refused).toMatchObject({ code: "invalid_input" });
+    }),
+  );
 });
 
 describe("kinds, MIME types, and titles", () => {

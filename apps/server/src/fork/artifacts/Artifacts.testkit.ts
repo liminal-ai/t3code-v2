@@ -27,6 +27,7 @@ import * as ProcessRunner from "../../processRunner.ts";
 import * as ArtifactConfigStore from "./ArtifactConfigStore.ts";
 import * as ArtifactDelivery from "./ArtifactDelivery.ts";
 import * as ArtifactGit from "./ArtifactGit.ts";
+import { safeProjectSegment } from "./ArtifactPaths.ts";
 import * as ArtifactService from "./ArtifactService.ts";
 import * as ArtifactSigner from "./ArtifactSigner.ts";
 
@@ -261,7 +262,7 @@ export const seedTripLibrary = Effect.fn("Artifacts.seedTripLibrary")(function* 
   yield* file("media/diagram.svg", SVG_TEXT);
   yield* file("media/readme.md", "# Readme\n");
 
-  const projectDir = path.join(config.artifactsDir, "projects", projectId);
+  const projectDir = path.join(config.artifactsDir, "projects", safeProjectSegment(projectId)!);
   yield* fs.symlink(
     "../sibling-secret.md",
     path.join(projectDir, "trips", "florida", "trip-companion", "leak.md"),

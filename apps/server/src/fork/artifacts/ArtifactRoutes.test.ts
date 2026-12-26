@@ -1129,4 +1129,107 @@ describe("artifact HTTP routes", () => {
       }),
     ),
   );
+
+  it.effect("serves, redirects, zips, and uploads for a project whose id is mcp:<uuid>", () => {
+    const uuid = "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b";
+    const mcpProject = ProjectId.make(`mcp:${uuid}`);
+    const mcpThread = ThreadId.make("thread-mcp");
+    const shells: Record<string, Pick<OrchestrationV2ThreadShell, "projectId" | "deletedAt">> = {
+      [mcpThread]: { projectId: mcpProject, deletedAt: null },
+      [OTHER_THREAD]: { projectId: WORKSHOP, deletedAt: null },
+    };
+    // The route reads only getThreadShell.
+    const threads = {
+      getThreadShell: (threadId: ThreadId) => Effect.succeed(shells[threadId] ?? null),
+    } as unknown as ThreadManagementService.ThreadManagementService["Service"];
+    return run(
+      Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const fs = yield* FileSystem.FileSystem;
+        const { client } = yield* serveForTest(ArtifactRoutes.layer);
+        const library = yield* seedTripLibrary(mcpProject);
+        expect(library.projectDir.endsWith(`/projects/mcp%3A${uuid}`)).toBe(true);
+        const session = yield* auth.issueSession({
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        });
+        const headers = { authorization: `Bearer ${session.token}` };
+        const get = (url: string, token: boolean = true) =>
+          client.execute(HttpClientRequest.get(url, token ? { headers } : {}));
+
+        const site = library.tripSite;
+        expect(site.directPath).toBe(
+          `/api/artifacts/direct/mcp%3A${uuid}/trips/florida/trip-companion?id=${site.artifactId}`,
+        );
+        for (const prefix of [
+          `/api/artifacts/direct/mcp%3A${uuid}`,
+          `/api/artifacts/direct/mcp:${uuid}`,
+        ]) {
+          const readme = yield* get(`${prefix}/media/readme.md`);
+          expect([readme.status, yield* readme.text], prefix).toEqual([200, "# Readme\n"]);
+          const zip = yield* get(`${prefix}/trips/florida/trip-companion?format=zip`);
+          expect(zip.headers["content-type"], prefix).toBe("application/zip");
+          const zipped = yield* extractZipEntries(new Uint8Array(yield* zip.arrayBuffer));
+          expect(zipped.map((entry) => entry.relativePath).toSorted(), prefix).toEqual(
+            Object.keys(TRIP_SITE_FILES)
+              .map((name) => `trip-companion/${name}`)
+              .toSorted(),
+          );
+        }
+
+        const redirect = yield* get(site.directPath);
+        expect(redirect.status).toBe(302);
+        const location = redirect.headers.location;
+        assert(location !== undefined);
+        expect(location).toMatch(/^\/api\/artifacts\/serve\/[^/]+\/index\.html$/);
+        const base = location.slice(0, location.lastIndexOf("/"));
+        const page = yield* get(location, false);
+        expect(page.status).toBe(200);
+        expect(page.headers["content-security-policy"]).toBe(DOCUMENT_CSP);
+        expect(yield* page.text).toContain("<title>Trip Companion</title>");
+        for (const asset of ["app.js", "lib/format.js", "data/stops.json", "styles.css"]) {
+          const served = yield* get(`${base}/${asset}`, false);
+          expect([served.status, yield* served.text], asset).toEqual([200, TRIP_SITE_FILES[asset]]);
+        }
+        expect((yield* get(`${base}/../sibling-secret.md`, false)).status).not.toBe(200);
+        expect((yield* get(`${base}/leak.md`, false)).status).toBe(404);
+
+        const delivery = yield* ArtifactDelivery;
+        const zipGrant = yield* delivery.issueGrant({
+          projectId: mcpProject,
+          key: site.key,
+          download: true,
+        });
+        const zipResponse = yield* get(zipGrant.relativeUrl, false);
+        expect([zipResponse.status, zipResponse.headers["content-type"]]).toEqual([
+          200,
+          "application/zip",
+        ]);
+
+        const upload = (query: string) =>
+          client.execute(
+            HttpClientRequest.post(`/api/artifacts/upload?${query}`, {
+              headers,
+              body: HttpBody.uint8Array(PNG_BYTES, "application/octet-stream"),
+            }),
+          );
+        const encodedId = encodeURIComponent(mcpProject);
+        const created = yield* upload(
+          `projectId=${encodedId}&path=uploads/photo.png&threadId=${mcpThread}`,
+        );
+        expect(created.status).toBe(201);
+        expect(yield* created.json.pipe(Effect.flatMap(decodeSummary))).toMatchObject({
+          projectId: mcpProject,
+          path: "uploads/photo.png",
+          createdByThreadId: mcpThread,
+        });
+        const photo = yield* get(`/api/artifacts/direct/${encodedId}/uploads/photo.png`);
+        expect(new Uint8Array(yield* photo.arrayBuffer)).toEqual(PNG_BYTES);
+        const cross = yield* upload(
+          `projectId=${encodedId}&path=uploads/cross.png&threadId=${OTHER_THREAD}`,
+        );
+        expect(cross.status).toBe(400);
+        expect(yield* fs.exists(`${library.projectDir}/uploads/cross.png`)).toBe(false);
+      }).pipe(Effect.provideService(ThreadManagementService.ThreadManagementService, threads)),
+    );
+  });
 });
