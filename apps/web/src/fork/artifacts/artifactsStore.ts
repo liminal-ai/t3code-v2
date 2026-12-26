@@ -18,6 +18,12 @@ export interface ArtifactsTarget {
   readonly artifactKey: string | null;
   /** The agent that put the artifact on screen, when one did rather than the user. */
   readonly presentedBy: string | null;
+  readonly openMode?: "focused" | "browse";
+}
+
+export function initialLibraryOpen(target: ArtifactsTarget, narrow: boolean): boolean {
+  const mode = target.openMode ?? (target.artifactKey === null ? "browse" : "focused");
+  return !narrow && mode === "browse";
 }
 
 interface ArtifactsState {
@@ -94,6 +100,7 @@ export function presentArtifact(
     threadTitle: readThreadShell(scopeThreadRef(environmentId, event.threadId))?.title ?? null,
     artifactKey: event.artifactKey,
     presentedBy: event.presentedBy.label,
+    openMode: "focused",
   });
   return true;
 }

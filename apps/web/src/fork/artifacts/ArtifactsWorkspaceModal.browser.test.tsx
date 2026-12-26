@@ -94,9 +94,16 @@ const position = () => page.getByLabelText("Position in list");
 const task = (label: string) =>
   page.getByRole("listitem").filter({ hasText: label }).getByRole("checkbox");
 const moreActions = () => page.getByRole("button", { name: "More actions" });
+const library = () => page.getByRole("complementary", { name: "Artifact library" });
+const showLibrary = () => page.getByRole("button", { name: "Show library" });
+const hideLibrary = () => page.getByRole("button", { name: "Hide library" });
 
 function openLibrary(artifactKey: string | null = null, threadTitle = "Patrick") {
   openArtifacts({ ...home, threadTitle, artifactKey, presentedBy: null });
+}
+
+function browseLibrary(artifactKey: string) {
+  openArtifacts({ ...home, artifactKey, presentedBy: null, openMode: "browse" });
 }
 
 async function setup(seeds = LIBRARY, width = 1400, height = 900) {
@@ -144,6 +151,8 @@ describe("opening the project library", () => {
     await row.click();
     await expect.element(dialog()).toBeVisible();
     await expect.element(page.getByRole("button", { name: "Back to Patrick" })).toBeVisible();
+    await expect.element(library()).toBeVisible();
+    await expect.element(hideLibrary()).toHaveAttribute("aria-pressed", "true");
     await expect.element(page.getByText("8 artifacts")).toBeVisible();
 
     await userEvent.keyboard("{Escape}");
@@ -253,16 +262,102 @@ describe("navigating the library", () => {
       .toBeVisible();
   });
 
+  it("keeps the unsaved edit while the library opens and closes", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_cabin_notes_txt");
+    await expect.element(heading("Cabin notes")).toBeVisible();
+    await page.getByRole("button", { name: "Edit" }).click();
+    const editor = page.getByLabelText("Edit Cabin notes");
+    await userEvent.fill(editor, "Bring firewood and matches.");
+    await showLibrary().click();
+    await expect.element(library()).toBeVisible();
+    await expect.element(editor).toHaveValue("Bring firewood and matches.");
+    await hideLibrary().click();
+    await expect.element(library()).not.toBeInTheDocument();
+    await expect.element(editor).toHaveValue("Bring firewood and matches.");
+  });
+
   it("marks an artifact whose files changed on disk", async () => {
     using env = await setup();
     await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
-    openLibrary("art_files_route_gpx");
+    browseLibrary("art_files_route_gpx");
     await expect.element(heading("Route.gpx")).toBeVisible();
     await expect.element(page.getByText("Edited on disk")).toBeVisible();
     await expect.element(page.getByRole("button", { name: "Download" })).toBeVisible();
     await page.getByRole("button", { name: "Grocery list" }).click();
     await expect.element(heading("Grocery list")).toBeVisible();
     expect(page.getByText("Edited on disk").elements()).toHaveLength(0);
+  });
+});
+
+describe("reading position", () => {
+  const prose =
+    "The coast road bends past salt marsh and shuttered fruit stands, and the light goes " +
+    "copper over the water long before anyone thinks to stop for dinner. ";
+  const LONG_READ: readonly FakeArtifactSeed[] = [
+    {
+      path: "travel/long-read.md",
+      title: "Long read",
+      content: `# Long read\n\n${Array.from(
+        { length: 24 },
+        (_, index) => `## Leg ${index + 1}\n\n${prose.repeat(4)}\n\n${prose.repeat(3)}\n`,
+      ).join("\n")}`,
+    },
+  ];
+  const stage = () => page.getByRole("main", { name: "Long read" }).element() as HTMLElement;
+  const offsetOf = (name: string) =>
+    page.getByRole("heading", { level: 2, name }).element().getBoundingClientRect().top -
+    stage().getBoundingClientRect().top;
+  const scrollTo = async (name: string, below: number) => {
+    const popup = dialog().element() as HTMLElement;
+    await expect
+      .poll(() => Math.abs(popup.getBoundingClientRect().height - popup.offsetHeight), {
+        message: "the dialog finished opening",
+      })
+      .toBeLessThan(1);
+    stage().scrollTop += offsetOf(name) + below;
+  };
+
+  it("keeps the same line on screen when the library opens and closes", async () => {
+    using env = await setup(LONG_READ, 1400, 900);
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_long_read_md");
+    await expect.element(heading("Long read")).toBeVisible();
+    await scrollTo("Leg 12", 6);
+    const scrollTop = stage().scrollTop;
+    const offset = offsetOf("Leg 12");
+    expect(scrollTop).toBeGreaterThan(0);
+
+    await showLibrary().click();
+    await expect.element(library()).toBeVisible();
+    expect(stage().scrollTop).toBe(scrollTop);
+    expect(offsetOf("Leg 12")).toBeCloseTo(offset, 0);
+
+    await hideLibrary().click();
+    await expect.element(library()).not.toBeInTheDocument();
+    expect(stage().scrollTop).toBe(scrollTop);
+    expect(offsetOf("Leg 12")).toBeCloseTo(offset, 0);
+  });
+
+  it("keeps the heading at the top when the library rewraps the text", async () => {
+    using env = await setup(LONG_READ, 860, 700);
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_long_read_md");
+    await expect.element(heading("Long read")).toBeVisible();
+    // Chromium's own scroll anchoring would hide a regression; Safari has none.
+    stage().style.overflowAnchor = "none";
+    await scrollTo("Leg 9", 0);
+    const height = stage().scrollHeight;
+
+    await showLibrary().click();
+    await expect.element(library()).toBeVisible();
+    expect(stage().scrollHeight, "the text rewrapped").toBeGreaterThan(height + 100);
+    expect(Math.abs(offsetOf("Leg 9"))).toBeLessThanOrEqual(24);
+
+    await hideLibrary().click();
+    await expect.element(library()).not.toBeInTheDocument();
+    expect(Math.abs(offsetOf("Leg 9"))).toBeLessThanOrEqual(24);
   });
 });
 
@@ -303,7 +398,7 @@ describe("files edited on disk outside T3", () => {
   it("keeps switching between artifacts cached while the library stays open", async () => {
     using env = await setup();
     await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
-    openLibrary("art_travel_florida_budget_csv");
+    browseLibrary("art_travel_florida_budget_csv");
     await page.getByRole("button", { name: "Recent" }).click();
     await expect.element(heading("Trip budget")).toBeVisible();
     await page.getByRole("button", { name: "Next artifact" }).click();
@@ -323,7 +418,7 @@ describe("a link to an artifact that is gone", () => {
   it("says so calmly and shows the most recent artifact instead", async () => {
     using env = await setup();
     await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
-    openLibrary("art_deleted_long_ago");
+    browseLibrary("art_deleted_long_ago");
     await expect
       .element(page.getByText("That artifact is no longer in Family. Showing the most recent one."))
       .toBeVisible();
@@ -583,7 +678,7 @@ describe("adding and changing artifacts", () => {
   it("writes a new Markdown note in the selected folder", async () => {
     using env = await setup();
     await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
-    openLibrary("art_travel_florida_drive_md");
+    browseLibrary("art_travel_florida_drive_md");
     await expect.element(heading("The drive to Florida")).toBeVisible();
     await page.getByRole("button", { name: "New or upload" }).click();
     await userEvent.fill(page.getByLabelText("File name"), "packing");
@@ -656,7 +751,7 @@ describe("adding and changing artifacts", () => {
   it("deletes from the project after a plain confirmation", async () => {
     using env = await setup();
     await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
-    openLibrary("art_travel_cabin_notes_txt");
+    browseLibrary("art_travel_cabin_notes_txt");
     await expect.element(heading("Cabin notes")).toBeVisible();
     await moreActions().click();
     await page.getByRole("menuitem", { name: "Delete from project…" }).click();
@@ -757,6 +852,10 @@ describe("artifact_show", () => {
     expect(presentArtifact(TEST_ENVIRONMENT_ID, event)).toBe(true);
     await expect.element(heading("The drive to Florida")).toBeVisible();
     await expect.element(page.getByText("Shown by Patrick")).toBeVisible();
+    expect(library().elements()).toHaveLength(0);
+    await expect.element(showLibrary()).toHaveAttribute("aria-pressed", "false");
+    await showLibrary().click();
+    await expect.element(library()).toBeVisible();
     await page.getByRole("button", { name: "Grocery list" }).click();
     await expect.element(heading("Grocery list")).toBeVisible();
     expect(page.getByText("Shown by Patrick").elements()).toHaveLength(0);

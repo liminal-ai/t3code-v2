@@ -8,6 +8,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import ChatMarkdown from "~/components/ChatMarkdown";
+import { ToastProvider } from "~/components/ui/toast";
 import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
 import { render } from "../../../test/render";
 import {
@@ -36,6 +37,8 @@ const REPLY =
 
 const dialog = () => page.getByRole("dialog", { name: "Artifacts" });
 const heading = (name: string) => page.getByRole("heading", { level: 1, name });
+const library = () => page.getByRole("complementary", { name: "Artifact library" });
+const showLibrary = () => page.getByRole("button", { name: "Show library" });
 
 async function setup() {
   await page.viewport(1300, 900);
@@ -95,6 +98,21 @@ describe("t3-artifact links in chat", () => {
     await expect.element(chip).toHaveFocus();
   });
 
+  it("opens focused on the artifact, marked as an artifact and not a project file", async () => {
+    using env = await setup();
+    await using _screen = await render(<Thread registry={env.registry} />);
+    const chip = page.getByRole("button", { name: "Artifact, Packing checklist" });
+    await userEvent.hover(chip);
+    await expect.element(page.getByText("Artifact in Family · travel/packing.md")).toBeVisible();
+
+    await chip.click();
+    await expect.element(heading("Packing")).toBeVisible();
+    expect(library().elements()).toHaveLength(0);
+    await expect.element(showLibrary()).toHaveAttribute("aria-pressed", "false");
+    await expect.element(page.getByText("Artifact · Family / travel")).toBeVisible();
+    await expect.element(page.getByText("travel/packing.md", { exact: true })).toBeVisible();
+  });
+
   it("decodes percent-encoded path keys", async () => {
     using env = await setup();
     await using _screen = await render(<Thread registry={env.registry} />);
@@ -131,9 +149,13 @@ describe("t3-artifact links in chat", () => {
 });
 
 describe("Save to Artifacts", () => {
-  it("promotes a chat attachment into the project library", async () => {
+  it("promotes a chat attachment into the project library and opens it focused", async () => {
     using env = await setup();
-    await using _screen = await render(<Thread registry={env.registry} />);
+    await using _screen = await render(
+      <ToastProvider>
+        <Thread registry={env.registry} />
+      </ToastProvider>,
+    );
     await page.getByRole("button", { name: "Save Menu page to Artifacts" }).click();
     await expect.poll(() => env.fake.callsTo("promote")).toHaveLength(1);
     expect(env.fake.callsTo("promote")[0]!.input).toMatchObject({
@@ -143,5 +165,9 @@ describe("Save to Artifacts", () => {
       title: "Menu page",
       actor: { kind: "user", threadId: PATRICK },
     });
+    await page.getByRole("button", { name: "Open", exact: true }).click();
+    await expect.element(heading("Menu page")).toBeVisible();
+    expect(library().elements()).toHaveLength(0);
+    await expect.element(showLibrary()).toHaveAttribute("aria-pressed", "false");
   });
 });
