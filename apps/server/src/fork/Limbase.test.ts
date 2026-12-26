@@ -11,6 +11,7 @@ import { ForkSettingsError, type LimbaseCompaction } from "@t3tools/contracts/fo
 import type { OrchestrationV2ProviderThread } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ClaudeSettings } from "@t3tools/contracts/settings";
+import hostPackage from "@limbase/host-agent-sdk/package.json" with { type: "json" };
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -541,6 +542,40 @@ it.layer(NodeServices.layer)("Limbase", (it) => {
     }),
   );
 
+  it.effect("runs the host that vendor/limbase/pin.json names, with its standard profile", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const pin = JSON.parse(
+        yield* fileSystem.readFileString(
+          yield* path.fromFileUrl(new URL("../../../../vendor/limbase/pin.json", import.meta.url)),
+        ),
+      ) as { readonly version: string; readonly sourceSha: string };
+      assert.deepEqual(
+        { version: hostPackage.version, commit: hostPackage.limbase.commit },
+        { version: pin.version, commit: pin.sourceSha },
+      );
+      // The standard trigger is past a 200k window, so Limbase compacts at its hard limit and T3 still applies it.
+      const resolved = Limbase.resolveCompaction({
+        thread: {},
+        instance: {},
+        model: "claude-sonnet-4-5",
+        contextWindow: 200_000,
+      });
+      assert.deepEqual(resolved.policy, { trigger: 400_000, target: 120_000 });
+      assert.deepEqual(
+        resolved.problems.map(({ severity, message }) => ({ severity, message })),
+        [
+          {
+            severity: "warning",
+            message:
+              "400k is past the model's 200k window, so Limbase compacts at its hard limit, 184k.",
+          },
+        ],
+      );
+    }),
+  );
+
   it.effect("gives a new Limbase thread the policy its settings resolve to", () =>
     Effect.gen(function* () {
       const settings = decodeSettings({ limbaseHome: yield* limbaseHome });
@@ -560,7 +595,7 @@ it.layer(NodeServices.layer)("Limbase", (it) => {
         yield* createdWith(
           compaction({ model: "claude-sonnet-4-5", contextWindow: () => 200_000 }),
         ),
-        { trigger: 140_000, target: 70_000 },
+        { trigger: 400_000, target: 120_000 },
       );
       assert.deepEqual(
         yield* createdWith(compaction({ model: "claude-haiku-4-5", contextWindow: () => 200_000 })),
@@ -640,7 +675,7 @@ it.layer(NodeServices.layer)("Limbase", (it) => {
       });
       yield* Effect.promise(() =>
         vi.waitFor(() =>
-          assert.deepEqual(setsOn("th_window"), [{ trigger: 140_000, target: 70_000 }]),
+          assert.deepEqual(setsOn("th_window"), [{ trigger: 400_000, target: 120_000 }]),
         ),
       );
     }),

@@ -14,11 +14,27 @@ these threads. A thread can therefore run for millions of tokens. The agent gets
    the service's socket. The Limbase repository's `docs/runbooks/local-install.md` shows how to install
    and start it.
    The commit in `vendor/limbase/pin.json` is the service version that T3 Code's bundled Limbase
-   host expects. Upgrade the Limbase service to that commit first, then T3 Code. A host and a service
-   on different contract versions fail every step on a Limbase thread, and the error names both. An
-   older service can speak the same contract version and still miss the attachment details that the
-   host sends, or refuse the rebuild that `/compact` asks for. That `/compact` then fails with `this
-   Limbase service is too old to rebuild the view for /compact`.
+   host expects. Upgrade in this order:
+
+   1. Deploy the Convex schema of that commit. The change only adds fields, such as `anyClose` on
+      `ledger:liveChain`.
+   2. Upgrade the Limbase service to that commit.
+   3. Upgrade T3 Code.
+
+   To roll back, roll back T3 Code and the service, and keep the new Convex schema. Never roll the
+   schema back after a receipt holds `openStepExcessTokens`.
+
+   A host and a service on different contract versions fail every step on a Limbase thread, and the
+   error names both. The same contract version does not prove that the two match. Limbase
+   `636eeb90` and `f4c88dad` both speak version 2, but only `f4c88dad` keeps an answer's unread tool
+   results whole through a compaction. An older service drops the `answerId` that this host sends.
+   On that service, or with an older T3 Code on the new service, a compaction can still lose an
+   earlier tool result of an answer whose results came between its calls. Turns captured before the
+   upgrade have no `answerId` and keep that risk, because nothing repairs or backfills them. An
+   older service can also miss the attachment details that the host sends, or refuse the rebuild
+   that `/compact` asks for. That `/compact` then fails with `this Limbase service is too old to
+   rebuild the view for /compact`.
+
 2. Install the Claude Code version that the bundled Limbase host is tested on, in a folder of its
    own, so that it never updates itself:
 
@@ -78,6 +94,12 @@ A Limbase thread compacts when its context passes **Compact at**, and the compac
 - **A refused value.** When a guard or Limbase refuses a value, the field keeps it with the reason
   under it, and the row's values turn red. Closing the popover keeps both, so the row stays red
   until you clear the field or save a value that is accepted. Moving to another thread drops it.
+
+When neither the thread nor the instance sets a value, Limbase's default for the model applies:
+400k → 120k on a 200k model, 85k → 42k on Haiku, and 700k → 120k on a 1M model. A 400k trigger is
+past a 200k window, so Limbase compacts at its hard limit, the window less 8% (184k on a 200k
+window), and the row shows that warning. A value saved on the thread or the instance replaces the
+default.
 
 **Down to** is at least 24k and below **Compact at**, and a **Compact at** set on a thread must fit
 the model's window. A **Down to** of 300k or more turns Limbase's cold return off. Until Claude
