@@ -98,10 +98,14 @@ const MetaEntry = Schema.Struct({
   createdAt: Schema.String,
   createdByThreadId: Schema.optionalKey(ThreadId),
   archived: Schema.optionalKey(ArchiveRecord),
+  grantVersion: Schema.optionalKey(Schema.Finite),
 });
 type MetaEntry = typeof MetaEntry.Type;
 
 const storagePathOf = (entry: MetaEntry) => entry.archived?.storagePath ?? entry.path;
+
+/** Archive and restore bump it, so no delivery grant made before either keeps serving. */
+const grantVersionOf = (entry: MetaEntry) => entry.grantVersion ?? 0;
 
 const ArtifactMeta = Schema.Struct({
   version: Schema.Literal(1),
@@ -131,7 +135,7 @@ type FileIdentity = typeof FileIdentity.Type;
 
 /** What must still sit at a path for a working-tree link to keep answering for it. */
 export const ArtifactIdentity = Schema.Union([
-  Schema.Struct({ artifactId: Schema.String }),
+  Schema.Struct({ artifactId: Schema.String, grantVersion: Schema.optionalKey(Schema.Finite) }),
   Schema.Struct({
     untracked: Schema.Literal(true),
     fileIdentity: Schema.optionalKey(FileIdentity),
@@ -209,11 +213,15 @@ export class ArtifactService extends Context.Service<
     ) => Result<{ readonly defaultGithubOrg: string | null }>;
     /** The file a link reaches; with an artifact id it follows that artifact and nothing else. */
     readonly resolveArtifactTarget: (input: ArtifactTargetInput) => Result<ArtifactTarget>;
-    /** Whether `identity` still sits at `artifactPath` in the working tree. */
+    /**
+     * Whether a grant made for `identity` still holds: a tracked artifact not archived, restored,
+     * or deleted since, and for a working-tree grant still at `artifactPath`.
+     */
     readonly holdsIdentity: (
       projectId: ProjectId,
       artifactPath: string,
       identity: ArtifactIdentity,
+      options?: { readonly revision?: boolean },
     ) => Result<boolean>;
     readonly readArtifactFileBytes: (
       projectId: ProjectId,
@@ -628,17 +636,24 @@ const make = Effect.gen(function* () {
   const lstatType = (absolute: string) =>
     lstatInfo(absolute).pipe(Effect.map(Option.map((info) => info.type)));
 
-  const statOrFail = Effect.fn("ArtifactService.statOrFail")(function* (
+  const statActive = Effect.fn("ArtifactService.statActive")(function* (
     ctx: ProjectContext,
     relativePath: string,
-    missing: string,
   ) {
     yield* assertContainedNoSymlinkEscape(ctx.dir, absoluteOf(ctx, relativePath));
     const site = yield* findSiteAncestor(ctx.dir, relativePath);
     if (Option.isSome(site)) {
       return yield* invalidPath(`${relativePath} is part of the site ${site.value}; use the site.`);
     }
-    const scanned = yield* statArtifact(ctx.dir, relativePath);
+    return yield* statArtifact(ctx.dir, relativePath);
+  });
+
+  const statOrFail = Effect.fn("ArtifactService.statOrFail")(function* (
+    ctx: ProjectContext,
+    relativePath: string,
+    missing: string,
+  ) {
+    const scanned = yield* statActive(ctx, relativePath);
     if (Option.isNone(scanned)) return yield* notFound(missing);
     return scanned.value;
   });
@@ -685,18 +700,34 @@ const make = Effect.gen(function* () {
   ) {
     if (isArtifactId(key)) return yield* resolveId(ctx, meta, key);
     const relativePath = yield* parseKeyPath(key);
-    const archivedId = latestArchivedIdForPath(meta.artifacts, relativePath);
-    const pathIsFree = Option.isNone(yield* lstatType(absoluteOf(ctx, relativePath)));
-    if (pathIsFree && archivedId !== undefined) return yield* resolveId(ctx, meta, archivedId);
-    const scanned = yield* statOrFail(ctx, relativePath, `No artifact at ${relativePath}.`);
+    const active = yield* statActive(ctx, relativePath);
+    if (Option.isNone(active)) {
+      const archivedId = latestArchivedIdForPath(meta.artifacts, relativePath);
+      if (archivedId === undefined) return yield* notFound(`No artifact at ${relativePath}.`);
+      return yield* resolveId(ctx, meta, archivedId);
+    }
     const artifactId = idForPath(meta.artifacts, relativePath);
     return {
-      scanned,
+      scanned: active.value,
       logicalPath: relativePath,
       storagePath: relativePath,
       artifactId,
       entry: artifactId === null ? undefined : meta.artifacts[artifactId],
     } satisfies Resolved;
+  });
+
+  /** The folder a path key names when no artifact is there, archived ones aside. */
+  const plainFolderAt = Effect.fn("ArtifactService.plainFolderAt")(function* (
+    ctx: ProjectContext,
+    key: string,
+  ) {
+    if (isArtifactId(key)) return Option.none<string>();
+    const relativePath = yield* parseKeyPath(key);
+    if (Option.isSome(yield* statActive(ctx, relativePath))) return Option.none<string>();
+    const type = yield* lstatType(absoluteOf(ctx, relativePath));
+    return Option.getOrUndefined(type) === "Directory"
+      ? Option.some(relativePath)
+      : Option.none<string>();
   });
 
   const resolveForRead = Effect.fn("ArtifactService.resolveForRead")(function* (
@@ -1092,6 +1123,38 @@ const make = Effect.gen(function* () {
     } satisfies ArtifactReadResult;
   });
 
+  /**
+   * The commits naming `artifactId`, plus commits made outside T3 after its creation that touch
+   * the path it was stored at when they were made, wherever it has lived since.
+   */
+  const trackedCommits = Effect.fn("ArtifactService.trackedCommits")(function* (
+    ctx: ProjectContext,
+    all: ReadonlyArray<ArtifactGit.ArtifactCommit>,
+    artifactId: string,
+    storagePath: string,
+  ) {
+    const own = (commit: ArtifactGit.ArtifactCommit) => commit.artifactIds.includes(artifactId);
+    const touches = (commit: ArtifactGit.ArtifactCommit, path: string) =>
+      commit.files.some((file) => isSameOrInside(file, path));
+    const created = all.findLastIndex(own);
+    const outside = all.filter(
+      (commit, index) => commit.artifactIds.length === 0 && (created === -1 || index < created),
+    );
+    if (outside.length === 0) return all.filter(own);
+    const pathsHeld = new Set([storagePath]);
+    for (const commit of all.filter(own)) {
+      const entry = (yield* metaAtRevision(ctx, commit.sha)).artifacts[artifactId];
+      if (entry !== undefined) pathsHeld.add(storagePathOf(entry));
+    }
+    const kept = new Set<string>();
+    for (const commit of outside) {
+      if (![...pathsHeld].some((path) => touches(commit, path))) continue;
+      const entry = (yield* metaAtRevision(ctx, commit.sha)).artifacts[artifactId];
+      if (entry !== undefined && touches(commit, storagePathOf(entry))) kept.add(commit.sha);
+    }
+    return all.filter((commit) => own(commit) || kept.has(commit.sha));
+  });
+
   const history = Effect.fn("ArtifactService.history")(function* (input: ArtifactHistoryInput) {
     const ctx = yield* projectContext(input.projectId);
     const meta = yield* readMeta(ctx);
@@ -1104,9 +1167,12 @@ const make = Effect.gen(function* () {
           Effect.map(parseKeyPath(input.key), (keyPath) => ({ artifactId: null, path: keyPath })),
       ),
     );
-    return ArtifactGit.artifactCommits(yield* git.readHistory(ctx.dir), ref)
-      .slice(0, limit)
-      .map(ArtifactGit.toHistoryEntry);
+    const all = yield* git.readHistory(ctx.dir);
+    const commits =
+      ref.artifactId === null
+        ? ArtifactGit.artifactCommits(all, ref)
+        : yield* trackedCommits(ctx, all, ref.artifactId, ref.path);
+    return commits.slice(0, limit).map(ArtifactGit.toHistoryEntry);
   });
 
   const create = (input: ArtifactCreateInput) =>
@@ -1204,23 +1270,13 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const meta = yield* readMeta(ctx);
         const toPath = yield* requireArtifactPath(input.toPath);
-        const source = yield* resolveKey(ctx, meta, input.key).pipe(
-          Effect.tap((resolved) => requireActive(resolved, "move")),
-          Effect.map((resolved) => ({ path: resolved.storagePath, resolved })),
-          Effect.catchIf(
-            (error) => error.code === "not_found" && !isArtifactId(input.key),
-            () =>
-              Effect.gen(function* () {
-                const folder = yield* parseKeyPath(input.key);
-                yield* assertContainedNoSymlinkEscape(ctx.dir, absoluteOf(ctx, folder));
-                const type = yield* lstatType(absoluteOf(ctx, folder));
-                if (Option.getOrUndefined(type) !== "Directory") {
-                  return yield* notFound(`Nothing to move at ${folder}.`);
-                }
-                return { path: folder, resolved: undefined };
-              }),
-          ),
-        );
+        const folder = yield* plainFolderAt(ctx, input.key);
+        const source = Option.isSome(folder)
+          ? { path: folder.value, resolved: undefined }
+          : yield* resolveKey(ctx, meta, input.key).pipe(
+              Effect.tap((resolved) => requireActive(resolved, "move")),
+              Effect.map((resolved) => ({ path: resolved.storagePath, resolved })),
+            );
         const fromPath = source.path;
         if (isSameOrInside(toPath, fromPath)) {
           return yield* invalidPath(`Cannot move ${fromPath} into itself.`);
@@ -1373,19 +1429,13 @@ const make = Effect.gen(function* () {
     mutate(input.projectId, (ctx) =>
       Effect.gen(function* () {
         const meta = yield* readMeta(ctx);
-        const resolved = yield* resolveKey(ctx, meta, input.key).pipe(
-          Effect.catchIf(
-            (error) => error.code === "not_found" && !isArtifactId(input.key),
-            (error) =>
-              Effect.gen(function* () {
-                const folder = yield* parseKeyPath(input.key);
-                const type = yield* lstatType(absoluteOf(ctx, folder));
-                return yield* Option.getOrUndefined(type) === "Directory"
-                  ? invalidInput(`${folder} is a folder; archive the artifacts in it one by one.`)
-                  : error;
-              }),
-          ),
-        );
+        const folder = yield* plainFolderAt(ctx, input.key);
+        if (Option.isSome(folder)) {
+          return yield* invalidInput(
+            `${folder.value} is a folder; archive the artifacts in it one by one.`,
+          );
+        }
+        const resolved = yield* resolveKey(ctx, meta, input.key);
         if (resolved.entry?.archived !== undefined) {
           return yield* invalidInput(`${resolved.logicalPath} is already archived.`);
         }
@@ -1406,7 +1456,11 @@ const make = Effect.gen(function* () {
         const base = resolved.entry ?? (yield* newEntry(activePath, input.actor.threadId));
         yield* writeMeta(ctx, {
           ...meta.artifacts,
-          [artifactId]: { ...base, archived: { archivedAt: yield* nowIso, storagePath } },
+          [artifactId]: {
+            ...base,
+            archived: { archivedAt: yield* nowIso, storagePath },
+            grantVersion: grantVersionOf(base) + 1,
+          },
         });
         yield* commitChange(ctx, {
           paths: [activePath, storagePath],
@@ -1466,7 +1520,11 @@ const make = Effect.gen(function* () {
         const artifacts = { ...meta.artifacts };
         dropStaleClaims(artifacts, targetPath);
         const { archived: _archived, ...entry } = archived.entry;
-        artifacts[archived.artifactId] = { ...entry, path: targetPath };
+        artifacts[archived.artifactId] = {
+          ...entry,
+          path: targetPath,
+          grantVersion: grantVersionOf(entry) + 1,
+        };
         yield* writeMeta(ctx, artifacts);
         yield* commitChange(ctx, {
           paths: [archived.storagePath, targetPath],
@@ -1808,6 +1866,16 @@ const make = Effect.gen(function* () {
       isSite: located.isSite,
       isSiteRoot: located.isSite && located.subpath === undefined,
     };
+    const trackedEntry =
+      located.artifactId === null ? undefined : meta.artifacts[located.artifactId];
+    const trackedIdentity =
+      located.artifactId === null || trackedEntry === undefined
+        ? undefined
+        : { artifactId: located.artifactId, grantVersion: grantVersionOf(trackedEntry) };
+    const untrackedIdentity = Effect.map(lstatInfo(absoluteOf(ctx, located.root)), (rootInfo) => {
+      const fileIdentity = Option.isNone(rootInfo) ? undefined : fileIdentityOf(rootInfo.value);
+      return { untracked: true as const, ...(fileIdentity === undefined ? {} : { fileIdentity }) };
+    });
 
     if (input.revision !== undefined) {
       const at = yield* sourceAtRevision(
@@ -1822,8 +1890,7 @@ const make = Effect.gen(function* () {
         artifactPath: at.path,
         filePath,
         mimeType: inferMimeType(filePath),
-        identity:
-          located.artifactId === null ? { untracked: true } : { artifactId: located.artifactId },
+        identity: trackedIdentity ?? (yield* untrackedIdentity),
         source: { type: "revision", revision: at.revision },
       } satisfies ArtifactTarget;
     }
@@ -1838,19 +1905,12 @@ const make = Effect.gen(function* () {
     if (Option.isNone(info) || info.value.type !== "File") {
       return yield* notFound(`No file at ${filePath}.`);
     }
-    const rootInfo = located.isSite
-      ? Option.getOrUndefined(yield* lstatInfo(absoluteOf(ctx, located.root)))
-      : info.value;
-    const fileIdentity = rootInfo === undefined ? undefined : fileIdentityOf(rootInfo);
     return {
       ...shared,
       artifactPath: located.root,
       filePath,
       mimeType: inferMimeType(filePath),
-      identity:
-        located.artifactId === null
-          ? { untracked: true, ...(fileIdentity === undefined ? {} : { fileIdentity }) }
-          : { artifactId: located.artifactId },
+      identity: trackedIdentity ?? (yield* untrackedIdentity),
       source: { type: "working", absolutePath, sizeBytes: Number(info.value.size) },
     } satisfies ArtifactTarget;
   });
@@ -1859,16 +1919,23 @@ const make = Effect.gen(function* () {
     projectId: ProjectId,
     artifactPath: string,
     identity: ArtifactIdentity,
+    options?: { readonly revision?: boolean },
   ) {
     const ctx = yield* projectContext(projectId);
     const meta = yield* readMeta(ctx);
+    const atRevision = options?.revision === true;
     if ("artifactId" in identity) {
       const entry = meta.artifacts[identity.artifactId];
-      return entry !== undefined && storagePathOf(entry) === artifactPath;
+      return (
+        entry !== undefined &&
+        grantVersionOf(entry) === (identity.grantVersion ?? 0) &&
+        (atRevision || storagePathOf(entry) === artifactPath)
+      );
     }
     if (idForPath(meta.artifacts, artifactPath) !== null) return false;
-    if (identity.fileIdentity === undefined) return true;
     const info = yield* lstatInfo(absoluteOf(ctx, artifactPath));
+    if (atRevision && Option.isNone(info)) return false;
+    if (identity.fileIdentity === undefined) return true;
     const current = Option.isNone(info) ? undefined : fileIdentityOf(info.value);
     return (
       current !== undefined &&

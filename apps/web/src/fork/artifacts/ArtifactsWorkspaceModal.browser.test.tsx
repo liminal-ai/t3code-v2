@@ -1096,10 +1096,31 @@ describe("archiving", () => {
     await expect.element(page.getByText("No archived artifacts.")).toBeVisible();
     await expect.element(page.getByText("0 archived")).toBeVisible();
     expect(rows()).not.toContain("Grocery list");
-    await page.getByRole("button", { name: "Active library" }).click();
+    await expect.element(page.getByText("Nothing archived")).toBeVisible();
+    expect(page.getByRole("heading", { level: 1 }).elements()).toHaveLength(0);
+    expect(page.getByRole("button", { name: "Edit" }).elements()).toHaveLength(0);
+    await page.getByRole("button", { name: "Back to active library" }).click();
     await expect.element(page.getByText("7 artifacts")).toBeVisible();
+    await expect.element(page.getByRole("heading", { level: 1 })).toBeVisible();
+    expect(page.getByText(/Read only/).elements()).toHaveLength(0);
     expect(rows()).not.toContain("Grocery list");
     expect(archivedRow().elements()).toHaveLength(0);
+  });
+
+  it("never shows an archived artifact in an empty active library", async () => {
+    using env = await setup(LIBRARY.filter((seed) => seed.path === "groceries.md"));
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    browseLibrary(GROCERIES);
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await moreActions().click();
+    await page.getByRole("menuitem", { name: "Archive", exact: true }).click();
+    await expect.poll(() => env.fake.callsTo("archive")).toHaveLength(1);
+    await expect.element(page.getByText("Archived just now · Read only")).toBeVisible();
+
+    await page.getByRole("button", { name: "Active library" }).click();
+    await expect.element(page.getByText("Nothing here yet")).toBeVisible();
+    expect(heading("Grocery list").elements()).toHaveLength(0);
+    expect(page.getByText(/Read only/).elements()).toHaveLength(0);
   });
 });
 

@@ -390,12 +390,10 @@ const make = Effect.gen(function* () {
     const download = grant.download === true;
     const artifactPath =
       grant.grantKind === "artifact-file" ? grant.relativePath : grant.siteRootRelativePath;
-    if (
-      grant.revision === undefined &&
-      !(yield* service.holdsIdentity(grant.projectId, artifactPath, grant.identity))
-    ) {
-      return null;
-    }
+    const holds = yield* service.holdsIdentity(grant.projectId, artifactPath, grant.identity, {
+      revision: grant.revision !== undefined,
+    });
+    if (!holds) return null;
 
     if (grant.grantKind === "artifact-file") {
       if (subpath !== grant.entryFileName) return null;

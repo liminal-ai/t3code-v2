@@ -77,6 +77,23 @@ const harness = Effect.gen(function* () {
     runner
       .run({ command: "git", args, cwd: projectDir(projectId) })
       .pipe(Effect.map((result) => decoder.decode(result.stdout).trim()));
+  /** Writes `file` and commits it with plain Git, as an edit made outside T3 would be. */
+  const commitByHand = (file: string, text: string) =>
+    Effect.gen(function* () {
+      yield* writeOutOfBand(file, text);
+      yield* gitText("family", ["add", "-f", "--", file]);
+      yield* gitText("family", [
+        "-c",
+        "user.name=Hand",
+        "-c",
+        "user.email=hand@t3.local",
+        "commit",
+        "-q",
+        "-m",
+        `by hand: ${file}`,
+      ]);
+      return yield* gitText("family", ["rev-parse", "HEAD"]);
+    });
   return {
     service,
     config,
@@ -90,6 +107,7 @@ const harness = Effect.gen(function* () {
     paths,
     writeOutOfBand,
     gitText,
+    commitByHand,
   };
 });
 
@@ -306,7 +324,7 @@ it.effect(
           true,
           true,
           "text/html",
-          { artifactId: created.artifactId },
+          { artifactId: created.artifactId, grantVersion: 0 },
         ]);
         const asset = yield* h.service.resolveArtifactTarget({
           projectId: FAMILY,
@@ -2075,8 +2093,11 @@ it.effect(
           revision: v1.revision,
         });
         expect(oldTarget.artifactPath).toBe("travel/drive.md");
+        const archivedIdentity = { artifactId: v1.artifactId, grantVersion: 1 };
+        expect(fileTarget.identity).toEqual(archivedIdentity);
+        expect(yield* h.service.holdsIdentity(FAMILY, storage, archivedIdentity)).toBe(true);
         expect(yield* h.service.holdsIdentity(FAMILY, storage, { artifactId: v1.artifactId })).toBe(
-          true,
+          false,
         );
         expect(
           yield* h.service.holdsIdentity(FAMILY, "travel/drive.md", { artifactId: v1.artifactId }),
@@ -2217,7 +2238,7 @@ it.effect(
           projectId: FAMILY,
           path: "travel/drive.md",
         });
-        expect(occupant.identity).toEqual({ artifactId: second.artifactId });
+        expect(occupant.identity).toEqual({ artifactId: second.artifactId, grantVersion: 0 });
 
         const collision = yield* h.service
           .unarchive({ projectId: FAMILY, key: first.key, actor: LEE })
@@ -2402,27 +2423,11 @@ it.effect(
         const plan = yield* h.create("notes/plan.md", "# Plan\n");
         assert(plan.artifactId !== null);
         yield* h.service.archive({ projectId: FAMILY, key: plan.key, actor: LEE });
-        const commitByHand = (file: string, text: string) =>
-          Effect.gen(function* () {
-            yield* h.writeOutOfBand(file, text);
-            yield* h.gitText("family", ["add", "-f", "--", file]);
-            yield* h.gitText("family", [
-              "-c",
-              "user.name=Hand",
-              "-c",
-              "user.email=hand@t3.local",
-              "commit",
-              "-q",
-              "-m",
-              `by hand: ${file}`,
-            ]);
-            return yield* h.gitText("family", ["rev-parse", "HEAD"]);
-          });
-        const archivedEdit = yield* commitByHand(
+        const archivedEdit = yield* h.commitByHand(
           `${archiveFolderOf(plan.artifactId)}/plan.md`,
           "# Plan\n\nedited in the archive\n",
         );
-        const replacement = yield* commitByHand("notes/plan.md", "# Someone else's plan\n");
+        const replacement = yield* h.commitByHand("notes/plan.md", "# Someone else's plan\n");
 
         const shas = yield* shasOf(h.service, plan.key);
         expect(shas[0]).toBe(archivedEdit);
@@ -2432,4 +2437,149 @@ it.effect(
         );
       }),
     ),
+);
+
+it.effect(
+  "history follows an artifact through every path it was stored at, and no later occupant",
+  () =>
+    withService(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const packing = yield* h.create("trip/packing.md", "# Packing\n");
+        assert(packing.artifactId !== null);
+        yield* h.service.update({
+          projectId: FAMILY,
+          key: packing.key,
+          content: "# Packing\n\n- hat\n",
+          actor: LEE,
+        });
+        const preArchive = yield* h.commitByHand("trip/packing.md", "# Packing\n\n- hat\n- sun\n");
+        expect((yield* shasOf(h.service, packing.key))[0]).toBe(preArchive);
+
+        yield* h.service.archive({ projectId: FAMILY, key: packing.key, actor: LEE });
+        expect(yield* shasOf(h.service, packing.key)).toContain(preArchive);
+        expect(
+          (yield* h.service.get({ projectId: FAMILY, key: packing.key, revision: preArchive }))
+            .content,
+        ).toBe("# Packing\n\n- hat\n- sun\n");
+        const whileArchived = yield* h.commitByHand(
+          `${archiveFolderOf(packing.artifactId)}/packing.md`,
+          "# Packing\n\nedited in the archive\n",
+        );
+        expect((yield* shasOf(h.service, packing.key))[0]).toBe(whileArchived);
+
+        const replacement = yield* h.create("trip/packing.md", "# Other\n");
+        const replacementEdit = yield* h.commitByHand("trip/packing.md", "# Other\n\nmore\n");
+        expect(yield* shasOf(h.service, packing.key)).not.toContain(replacementEdit);
+        expect((yield* shasOf(h.service, replacement.key))[0]).toBe(replacementEdit);
+
+        yield* h.service.unarchive({
+          projectId: FAMILY,
+          key: packing.key,
+          toPath: "trip/packing-restored.md",
+          actor: LEE,
+        });
+        const postRestore = yield* h.commitByHand(
+          "trip/packing-restored.md",
+          "# Packing\n\nback\n",
+        );
+        const shas = yield* shasOf(h.service, packing.key);
+        expect(shas[0]).toBe(postRestore);
+        expect(shas).toEqual(expect.arrayContaining([preArchive, whileArchived, postRestore]));
+        expect(shas).not.toContain(replacementEdit);
+        expect((yield* h.service.get({ projectId: FAMILY, key: packing.key })).revision).toBe(
+          postRestore,
+        );
+      }),
+    ),
+);
+
+it.effect("a plain folder at an archived artifact's old path leaves path keys to the archive", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const plan = yield* h.create("day-plan.md", "# Day plan\n");
+      yield* h.service.archive({ projectId: FAMILY, key: plan.key, actor: LEE });
+      yield* h.create("day-plan.md/notes.md", "# Notes\n");
+
+      for (const key of ["day-plan.md", "path:day-plan.md"]) {
+        const read = yield* h.service.get({ projectId: FAMILY, key });
+        expect({ key, found: read.artifact.key, content: read.content }).toEqual({
+          key,
+          found: plan.key,
+          content: "# Day plan\n",
+        });
+        const history = yield* h.service.history({ projectId: FAMILY, key });
+        expect(history[0]?.message).toBe("Archive day-plan.md");
+      }
+      expect(
+        yield* codeOf(h.service.unarchive({ projectId: FAMILY, key: "day-plan.md", actor: LEE })),
+      ).toBe("already_exists");
+      const refusal = yield* h.service
+        .archive({ projectId: FAMILY, key: "day-plan.md", actor: LEE })
+        .pipe(Effect.flip);
+      expect([refusal.code, refusal.message]).toEqual([
+        "invalid_input",
+        "day-plan.md is a folder; archive the artifacts in it one by one.",
+      ]);
+
+      const moved = yield* h.service.move({
+        projectId: FAMILY,
+        key: "day-plan.md",
+        toPath: "day-plans",
+        actor: LEE,
+      });
+      expect([moved.fromPath, moved.toPath, moved.moved.map((item) => item.toPath)]).toEqual([
+        "day-plan.md",
+        "day-plans",
+        ["day-plans/notes.md"],
+      ]);
+      const stillArchived = yield* h.service.get({ projectId: FAMILY, key: plan.key });
+      expect([stillArchived.artifact.path, stillArchived.artifact.archivedAt]).toEqual([
+        "day-plan.md",
+        expect.any(String),
+      ]);
+      yield* h.create("day-plan.md/again.md", "# Again\n");
+      const restored = yield* h.service.unarchive({
+        projectId: FAMILY,
+        key: "day-plan.md",
+        toPath: "day-plan-restored.md",
+        actor: LEE,
+      });
+      expect([restored.key, restored.path]).toEqual([plan.key, "day-plan-restored.md"]);
+    }),
+  ),
+);
+
+it.effect("never lets an archived artifact link to the manifest, Git, or another archive", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const plain = yield* h.create("plain.md", "plain");
+      const other = yield* h.create("other.md", "other");
+      assert(plain.artifactId !== null && other.artifactId !== null);
+      yield* h.service.archive({ projectId: FAMILY, key: plain.key, actor: LEE });
+      yield* h.service.archive({ projectId: FAMILY, key: other.key, actor: LEE });
+      const storage = h.onDisk("family", `${archiveFolderOf(plain.artifactId)}/plain.md`);
+      for (const link of [
+        "../../meta.json",
+        "../../../.git/HEAD",
+        `../${other.artifactId}/other.md`,
+      ]) {
+        yield* h.fs.remove(storage);
+        yield* h.fs.symlink(link, storage);
+        expect({
+          link,
+          get: yield* codeOf(h.service.get({ projectId: FAMILY, key: plain.key })),
+          target: yield* codeOf(
+            h.service.resolveArtifactTarget({
+              projectId: FAMILY,
+              path: "plain.md",
+              artifactId: plain.artifactId,
+            }),
+          ),
+        }).toEqual({ link, get: "invalid_path", target: "invalid_path" });
+      }
+    }),
+  ),
 );

@@ -254,7 +254,7 @@ describe("artifact HTTP routes", () => {
             actor: PATRICK,
           });
           expect((yield* h.request("GET", current.relativeUrl)).status).toBe(404);
-          expect(yield* zipNames(yield* h.request("GET", old.relativeUrl))).toEqual(allFiles);
+          expect((yield* h.request("GET", old.relativeUrl)).status).toBe(404);
         }),
       ),
   );
@@ -1320,5 +1320,188 @@ describe("archived artifact links", () => {
         expect((yield* h.request("GET", `${base}/index.html`)).status).toBe(404);
       }),
     ),
+  );
+});
+
+describe("grants across archive, restore, and delete", () => {
+  it.effect("archive and restore revoke every earlier file grant, even back at the same path", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const service = yield* ArtifactService;
+        const delivery = yield* ArtifactDelivery;
+        const note = yield* service.create({
+          projectId: FAMILY,
+          path: "notes/cycle.md",
+          content: "# Cycle\n",
+          actor: PATRICK,
+        });
+        const grants = (label: string) =>
+          Effect.gen(function* () {
+            const working = yield* delivery.issueGrant({ projectId: FAMILY, key: note.key });
+            const revision = yield* delivery.issueGrant({
+              projectId: FAMILY,
+              key: note.key,
+              revision: note.revision,
+            });
+            return [
+              { label: `${label} working`, url: working.relativeUrl },
+              { label: `${label} revision`, url: revision.relativeUrl },
+            ];
+          });
+        const statuses = (all: ReadonlyArray<{ label: string; url: string }>) =>
+          Effect.forEach(all, ({ label, url }) =>
+            Effect.map(h.read(url), ([status]) => ({ label, status })),
+          );
+        const allAt = (all: ReadonlyArray<{ label: string }>, status: number) =>
+          all.map(({ label }) => ({ label, status }));
+
+        const active = yield* grants("active");
+        expect(yield* statuses(active)).toEqual(allAt(active, 200));
+        yield* service.archive({ projectId: FAMILY, key: note.key, actor: PATRICK });
+        expect(yield* statuses(active)).toEqual(allAt(active, 404));
+        const archived = yield* grants("archived");
+        expect(yield* statuses(archived)).toEqual(allAt(archived, 200));
+
+        const restored = yield* service.unarchive({
+          projectId: FAMILY,
+          key: note.key,
+          actor: PATRICK,
+        });
+        expect(restored.path).toBe("notes/cycle.md");
+        expect(yield* statuses([...active, ...archived])).toEqual(
+          allAt([...active, ...archived], 404),
+        );
+        const fresh = yield* grants("restored");
+        expect(yield* statuses(fresh)).toEqual(allAt(fresh, 200));
+
+        yield* service.delete({ projectId: FAMILY, key: note.key, actor: PATRICK });
+        expect(yield* statuses(fresh)).toEqual(allAt(fresh, 404));
+      }),
+    ),
+  );
+
+  it.effect("archive and restore revoke a site's frame, zip, and revision grants", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const service = yield* ArtifactService;
+        const delivery = yield* ArtifactDelivery;
+        const trip = h.library.tripSite;
+        const grants = Effect.gen(function* () {
+          const frame = yield* delivery.issueGrant({ projectId: FAMILY, key: trip.key });
+          const zip = yield* delivery.issueGrant({
+            projectId: FAMILY,
+            key: trip.key,
+            download: true,
+          });
+          const revision = yield* delivery.issueGrant({
+            projectId: FAMILY,
+            key: trip.key,
+            revision: trip.revision,
+          });
+          return [
+            `${h.grantBase(frame.relativeUrl)}/styles.css`,
+            zip.relativeUrl,
+            `${h.grantBase(revision.relativeUrl)}/index.html`,
+          ];
+        });
+        const statuses = (urls: ReadonlyArray<string>) =>
+          Effect.forEach(urls, (url) => Effect.map(h.request("GET", url), (r) => r.status));
+
+        const active = yield* grants;
+        expect(yield* statuses(active)).toEqual([200, 200, 200]);
+        yield* service.archive({ projectId: FAMILY, key: trip.key, actor: PATRICK });
+        expect(yield* statuses(active)).toEqual([404, 404, 404]);
+        const archived = yield* grants;
+        expect(yield* statuses(archived)).toEqual([200, 200, 200]);
+        yield* service.unarchive({ projectId: FAMILY, key: trip.key, actor: PATRICK });
+        expect(yield* statuses([...active, ...archived])).toEqual([404, 404, 404, 404, 404, 404]);
+        expect(yield* statuses(yield* grants)).toEqual([200, 200, 200]);
+      }),
+    ),
+  );
+
+  it.effect("deleting an archived artifact revokes its file and revision grants", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const service = yield* ArtifactService;
+        const delivery = yield* ArtifactDelivery;
+        const note = yield* service.create({
+          projectId: FAMILY,
+          path: "notes/gone.md",
+          content: "# Gone\n",
+          actor: PATRICK,
+        });
+        yield* service.archive({ projectId: FAMILY, key: note.key, actor: PATRICK });
+        const urls = [
+          (yield* delivery.issueGrant({ projectId: FAMILY, key: note.key })).relativeUrl,
+          (yield* delivery.issueGrant({
+            projectId: FAMILY,
+            key: note.key,
+            revision: note.revision,
+          })).relativeUrl,
+        ];
+        for (const url of urls) expect((yield* h.read(url))[0]).toBe(200);
+        yield* service.delete({ projectId: FAMILY, key: note.key, actor: PATRICK });
+        for (const url of urls) expect((yield* h.read(url))[0]).toBe(404);
+      }),
+    ),
+  );
+
+  it.effect(
+    "an archived artifact's grants never follow a link to the manifest, Git, or another archive",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const h = yield* harness;
+          const service = yield* ArtifactService;
+          const delivery = yield* ArtifactDelivery;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const create = (file: string) =>
+            service.create({
+              projectId: FAMILY,
+              path: file,
+              content: `# ${file}\n`,
+              actor: PATRICK,
+            });
+          const plain = yield* create("notes/plain.md");
+          const other = yield* create("notes/other.md");
+          assert(plain.artifactId !== null && other.artifactId !== null);
+          yield* service.archive({ projectId: FAMILY, key: plain.key, actor: PATRICK });
+          yield* service.archive({ projectId: FAMILY, key: other.key, actor: PATRICK });
+          const trip = h.library.tripSite;
+          assert(trip.artifactId !== null);
+          yield* service.archive({ projectId: FAMILY, key: trip.key, actor: PATRICK });
+          const fileGrant = (yield* delivery.issueGrant({ projectId: FAMILY, key: plain.key }))
+            .relativeUrl;
+          const siteBase = h.grantBase(
+            (yield* delivery.issueGrant({ projectId: FAMILY, key: trip.key })).relativeUrl,
+          );
+          expect((yield* h.read(fileGrant))[0]).toBe(200);
+          const archiveDir = (id: string) =>
+            path.join(h.library.projectDir, ".t3-artifacts", "archive", id);
+          const storage = path.join(archiveDir(plain.artifactId), "plain.md");
+          const siteDir = path.join(archiveDir(trip.artifactId), "trip-companion");
+          const targets = [
+            ["meta", path.join(h.library.projectDir, ".t3-artifacts", "meta.json")],
+            ["git", path.join(h.library.projectDir, ".git", "HEAD")],
+            ["sibling", path.join(archiveDir(other.artifactId), "other.md")],
+          ] as const;
+          for (const [name, target] of targets) {
+            yield* fs.remove(storage);
+            yield* fs.symlink(target, storage);
+            yield* fs.symlink(target, path.join(siteDir, `${name}.txt`));
+            expect({
+              name,
+              file: (yield* h.read(fileGrant))[0],
+              siteFile: (yield* h.read(`${siteBase}/${name}.txt`))[0],
+              direct: (yield* h.direct("notes/plain.md", `?id=${plain.artifactId}`)).status,
+            }).toEqual({ name, file: 404, siteFile: 404, direct: 400 });
+          }
+        }),
+      ),
   );
 });

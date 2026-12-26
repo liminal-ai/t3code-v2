@@ -397,10 +397,9 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
       : byRecent(filtered);
   const selected = resolving
     ? null
-    : (chosen ??
-      (section === "archived" ? byArchivedRecent(archivedItems)[0] : undefined) ??
-      byRecent(items)[0] ??
-      null);
+    : section === "archived"
+      ? (archivedChosen ?? byArchivedRecent(archivedItems)[0] ?? null)
+      : (activeChosen ?? byRecent(items)[0] ?? null);
   const linkedMissing =
     listed !== null &&
     !resolving &&
@@ -599,6 +598,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
     await client.delete({ projectId: target.projectId, key: artifact.key, actor });
     setDialog(null);
     if (next && next.key !== artifact.key) selectKey(next.key);
+    else setSelectedKey(null);
     refresh();
     notify(`Deleted ${artifact.title}`, `Removed from ${target.projectName}.`);
   };
@@ -912,10 +912,26 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
                       </Button>
                     </div>
                   </div>
-                ) : loading || resolving ? (
+                ) : loading || resolving || (section === "archived" && archivedLoading) ? (
                   <p className="p-8 text-sm text-muted-foreground" role="status">
                     Loading {target.projectName} artifacts…
                   </p>
+                ) : section === "archived" ? (
+                  <div className="grid h-full place-items-center p-8 text-center">
+                    <div>
+                      <p className="font-serif text-2xl">Nothing archived</p>
+                      <p className="mt-2 text-sm text-muted-foreground">
+                        Archived artifacts from {target.projectName} will appear here.
+                      </p>
+                      <Button
+                        className="mt-4"
+                        variant="outline"
+                        onClick={() => showSection("active")}
+                      >
+                        Back to active library
+                      </Button>
+                    </div>
+                  </div>
                 ) : (
                   <div className="grid h-full place-items-center p-8 text-center">
                     <div>
