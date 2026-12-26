@@ -65,7 +65,7 @@ import { useCopyToClipboard } from "./useCopyToClipboard";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
 import { canTurnThreadIntoProject, useThreadActions } from "./useThreadActions";
-import { isAgentThread } from "../fork/agentThreads";
+import { isAgentThread } from "@t3tools/client-runtime/fork/thread-agents";
 import { useAgentPin } from "../fork/useAgentPin";
 
 function failureToast(title: string, error: unknown, m: M) {

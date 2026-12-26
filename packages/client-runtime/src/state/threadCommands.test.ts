@@ -562,6 +562,47 @@ const waitFor = <A>(
   });
 
 // regression: #24532 settle and snooze while the thread's machine is offline
+describe("thread tags", () => {
+  const withTags = (tags: ReadonlyArray<string>) => ({
+    ...SNAPSHOT,
+    threads: [{ ...SNAPSHOT.threads[0]!, tags }],
+  });
+
+  it.effect.each([
+    ["adds a tag only once", ["work", "agent"], "agent", true, ["work", "agent"]],
+    ["adds a tag to a thread with none", undefined, "agent", true, ["agent"]],
+    ["removes only that tag", ["agent", "work"], "agent", false, ["work"]],
+  ] as const)(
+    "%s before the remote reply, and rolls back a rejection",
+    ([, before, tag, tagged, shown]) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const initial = before === undefined ? SNAPSHOT : withTags(before);
+        h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), initial);
+        const result = yield* Effect.forkChild(
+          Effect.exit(
+            h.commands.setTag.run(h.registry, {
+              environmentId: ENVIRONMENT_ID,
+              input: { threadId: THREAD_ID, tag, tagged },
+            }),
+          ),
+          { startImmediately: true },
+        );
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.tags).toEqual(shown);
+        const request = yield* Queue.take(h.requests);
+        expect(request.command).toMatchObject({
+          type: "thread.tag.set",
+          threadId: THREAD_ID,
+          tag,
+          tagged,
+        });
+        yield* Deferred.fail(request.reply, new Error("Remote rejected the tag"));
+        expect((yield* Fiber.join(result))._tag).toBe("Failure");
+        expect(h.registry.get(h.visibleAtom)).toBe(initial);
+      }),
+  );
+});
+
 describe("settle and snooze while the environment is offline", () => {
   type Harness = Effect.Success<ReturnType<typeof makeHarness>>;
   const target = { environmentId: ENVIRONMENT_ID, input: { threadId: THREAD_ID } };

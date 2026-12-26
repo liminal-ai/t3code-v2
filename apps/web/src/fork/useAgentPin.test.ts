@@ -1,4 +1,5 @@
 // oxlint-disable t3code/no-mock-soup-in-tests -- fork suite written before upstream banned mocks in new tests (#53201), like the suites upstream allowlists.
+import { AGENT_THREAD_TAG } from "@t3tools/client-runtime/fork/thread-agents";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -7,7 +8,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { useThreadActions } from "../hooks/useThreadActions";
 import { useThreadUndoNotice } from "../hooks/showThreadUndoNotice";
 import { threadEnvironment } from "../state/threads";
-import { AGENT_THREAD_TAG } from "./agentThreads";
 import { useAgentPin } from "./useAgentPin";
 
 const commands = vi.hoisted(() => ({

@@ -1,5 +1,5 @@
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
+import type { EnvironmentThreadShell } from "../../state/models.ts";
+import { resolveThreadActivityTimestamp } from "../../state/threadSort.ts";
 
 export const AGENT_THREAD_TAG = "agent";
 
@@ -64,5 +64,3 @@ export function separateAgentThreads<
     settledThreads: others(partition.settledThreads),
   };
 }
-
-export const AGENTS_SHELF_EXPANDED_KEY = "t3code:sidebar:agents-expanded";
