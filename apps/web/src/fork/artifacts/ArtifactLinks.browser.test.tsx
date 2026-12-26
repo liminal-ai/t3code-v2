@@ -344,6 +344,39 @@ describe("t3-artifact links whose list could not be read", () => {
     await expect.element(heading("Hotel")).toBeVisible();
   });
 
+  it("opens what a path link names now, not the id a failed read cached", async () => {
+    using env = await setup();
+    await using _screen = await render(
+      <Thread
+        registry={env.registry}
+        text="See [packing](t3-artifact://path%3Atravel%2Fpacking.md)."
+      />,
+    );
+    await expect.element(chip("packing")).toBeVisible();
+    expect(env.fake.callsTo("list")).toHaveLength(1);
+
+    await env.fake.client.move({
+      projectId: TEST_PROJECT_ID,
+      key: "art_travel_packing_md",
+      toPath: "travel/moved-packing.md",
+      actor: { kind: "user", label: "User" },
+    });
+    env.fake.add({
+      path: "travel/packing.md",
+      title: "Replacement packing",
+      content: "# Replacement packing\n",
+    });
+    env.fake.failLists("active", true);
+    forkArtifactsEnvironment.refreshProject(env.registry, TEST_ENVIRONMENT_ID, TEST_PROJECT_ID);
+    await expect.poll(() => env.fake.callsTo("list")).toHaveLength(2);
+    await expect.element(chip("packing")).toBeVisible();
+
+    env.fake.failLists("active", false);
+    await chip("packing").click();
+    await expect.element(heading("Replacement packing")).toBeVisible();
+    expect(heading("Packing").elements()).toHaveLength(0);
+  });
+
   it("keeps a link live when the archived list fails, and opens it once it reads", async () => {
     using env = await setup();
     env.fake.failLists("archived", true);

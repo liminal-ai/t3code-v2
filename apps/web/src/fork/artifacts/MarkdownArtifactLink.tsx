@@ -107,7 +107,13 @@ export function MarkdownArtifactLink(props: {
           render={<button type="button" />}
           aria-label={`${noun}, ${title}`}
           data-markdown-copy={copyMarkdown}
-          onClick={() => openArtifactFromHome(home, artifact?.key ?? link.key)}
+          // A failed read's cached id can be stale, so the link's own key resolves on open.
+          onClick={() =>
+            openArtifactFromHome(
+              home,
+              activeFailed || archivedFailed ? link.key : (artifact?.key ?? link.key),
+            )
+          }
         >
           <ChipIcon aria-hidden />
           <ContextChipLabel>{title}</ContextChipLabel>
