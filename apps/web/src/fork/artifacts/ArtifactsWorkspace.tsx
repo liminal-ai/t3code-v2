@@ -28,6 +28,7 @@ import {
   ExternalLinkIcon,
   FolderCodeIcon,
   HistoryIcon,
+  LibraryBigIcon,
   Link2Icon,
   Maximize2Icon,
   Minimize2Icon,
@@ -44,6 +45,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { flushSync } from "react-dom";
 
 import { Button } from "~/components/ui/button";
 import { DialogPopup } from "~/components/ui/dialog";
@@ -76,11 +78,13 @@ import { ArtifactsHomeContext } from "./ArtifactsHome";
 import { ArtifactsNav, type LibraryView } from "./ArtifactsNav";
 import {
   closeArtifacts,
+  initialLibraryOpen,
   projectScope,
   rememberSelection,
   useArtifactsStore,
   type ArtifactsTarget,
 } from "./artifactsStore";
+import { captureReadingPosition, restoreReadingPosition } from "./readingPosition";
 import { SiteFilesPanel } from "./SiteArtifact";
 
 const EMPTY_LIBRARY: readonly ArtifactSummary[] = [];
@@ -304,7 +308,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
   const [nowMs] = useState(Date.now);
   const [query, setQuery] = useState("");
   const [view, setView] = useState<LibraryView>("folders");
-  const [navOpen, setNavOpen] = useState(!narrow);
+  const [navOpen, setNavOpen] = useState(() => initialLibraryOpen(target, narrow));
   const [fullWidth, setFullWidth] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string | null>(
     () => target.artifactKey ?? useArtifactsStore.getState().selection[scope] ?? null,
@@ -316,6 +320,13 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
   const [siteFilesOpen, setSiteFilesOpen] = useState(false);
   const [dialog, setDialog] = useState<DialogName | null>(null);
   const stageRef = useRef<HTMLElement>(null);
+
+  const keepReadingPosition = (relayout: () => void) => {
+    const stage = stageRef.current;
+    const anchor = stage ? captureReadingPosition(stage) : null;
+    flushSync(relayout);
+    if (stage && anchor) restoreReadingPosition(stage, anchor);
+  };
 
   const filtered = items.filter((artifact) => matchesQuery(artifact, query));
   const tree = view === "folders" ? buildFolderTree(filtered) : null;
@@ -576,15 +587,14 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
             <IconButton
               label={navOpen ? "Hide library" : "Show library"}
               aria-pressed={navOpen}
-              onClick={() => setNavOpen((open) => !open)}
+              onClick={() => keepReadingPosition(() => setNavOpen((open) => !open))}
             >
               <PanelLeftIcon />
             </IconButton>
-            <h2 className="ms-1 shrink-0 text-sm font-semibold">Artifacts</h2>
-            <span className="hidden min-w-0 truncate text-xs text-muted-foreground md:block">
-              {[target.projectName, ...(selected?.folder ? selected.folder.split("/") : [])].join(
-                " / ",
-              )}
+            <LibraryBigIcon aria-hidden className="ms-1 size-3.5 shrink-0 text-primary" />
+            <h2 className="shrink-0 text-sm font-semibold">Artifacts</h2>
+            <span className="hidden min-w-0 truncate text-xs text-muted-foreground sm:block">
+              {target.projectName}
             </span>
             <span className="min-w-2 flex-1" />
             {selected ? (
@@ -678,7 +688,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
               label={fullWidth ? "Exit full width" : "Full width"}
               aria-pressed={fullWidth}
               className="max-md:hidden"
-              onClick={() => setFullWidth((full) => !full)}
+              onClick={() => keepReadingPosition(() => setFullWidth((full) => !full))}
             >
               {fullWidth ? <Minimize2Icon /> : <Maximize2Icon />}
             </IconButton>

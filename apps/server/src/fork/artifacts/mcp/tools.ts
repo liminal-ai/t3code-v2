@@ -67,7 +67,7 @@ const ArtifactListItem = Schema.Struct({
 export const ArtifactListTool = Tool.make("artifact_list", {
   ...shared,
   description:
-    "List the project's artifacts: saved docs, pages, sites and files. query matches title, path or description. Page with cursor.",
+    "List project artifacts (stored outside the repo). query matches title, path or description. Page with cursor.",
   parameters: Schema.Struct({
     ...target,
     folder: Schema.optionalKey(Schema.String),
@@ -89,7 +89,7 @@ export const ArtifactListTool = Tool.make("artifact_list", {
 export const ArtifactReadTool = Tool.make("artifact_read", {
   ...shared,
   description:
-    "Read one of the project's artifacts by key or path. revision: an older commit. siteFile: one file of a site. includeHistory: its commits.",
+    "Read artifacts by key or path. revision: older commit. siteFile: one site file. includeHistory: its commits.",
   parameters: Schema.Struct({
     ...target,
     key: Schema.String,
@@ -123,7 +123,7 @@ const clearable = Schema.optionalKey(Schema.NullOr(Schema.String)).annotateKey({
 export const ArtifactWriteTool = Tool.make("artifact_write", {
   ...shared,
   description:
-    "Save to the project's artifacts. create: path, plus content (encoding base64 for binary), siteFiles or siteZipBase64; a site needs index.html. update: key, plus any of title, description (null clears), content; expectedRevision guards. promote: attachmentId of a chat attachment or html_render. Does not show it.",
+    "Publish user-facing deliverables to artifacts, outside the repo; cite sources where useful, never auto-copy WIP files. create: path + content (encoding base64 for binary), siteFiles or siteZipBase64 (needs index.html). update: key + title/description (null clears)/content; expectedRevision guards. promote: attachmentId (chat attachment or html_render). Doesn't show it.",
   parameters: Schema.Struct({
     action: Schema.Literals(["create", "update", "promote"]),
     ...target,
@@ -144,7 +144,7 @@ export const ArtifactWriteTool = Tool.make("artifact_write", {
 export const ArtifactManageTool = Tool.make("artifact_manage", {
   ...shared,
   description:
-    "move one of the project's artifacts or a folder (key) to toPath, delete it, or restore it to revision as a new commit.",
+    "Move artifacts or a folder (key) to toPath, delete it, or restore it to revision as a new commit.",
   parameters: Schema.Struct({
     action: Schema.Literals(["move", "delete", "restore"]),
     ...target,
@@ -173,7 +173,7 @@ export const ArtifactManageTool = Tool.make("artifact_manage", {
 export const ArtifactShowTool = Tool.make("artifact_show", {
   ...shared,
   description:
-    "Show one of the project's artifacts, existing or new, to the user in this thread, only when asked or delivering a finished result. Put the returned markdownLink in your reply.",
+    "Open one of the artifacts focused in this thread, only when asked or handing over finished deliverables. Always put the returned markdownLink in your reply.",
   parameters: Schema.Struct({ key: Schema.String }),
   success: Schema.Struct({
     ...ArtifactRef.fields,

@@ -35,5 +35,10 @@ export function useThreadArtifactsHome(threadRef: ScopedThreadRef | null): Artif
 }
 
 export function openArtifactFromHome(home: ArtifactsHome, artifactKey: string | null): void {
-  openArtifacts({ ...home, artifactKey, presentedBy: null });
+  openArtifacts({
+    ...home,
+    artifactKey,
+    presentedBy: null,
+    openMode: artifactKey === null ? "browse" : "focused",
+  });
 }
