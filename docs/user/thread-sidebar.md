@@ -86,22 +86,36 @@ Here an agent is a thread you keep open for a long time to run other work, such 
 thread that delegates tasks. It is not a provider or a subagent.
 
 On web and desktop, choose **Pin as agent** from a thread's menu, beside **Pin** in the sidebar
-menu and **Pin thread** in the thread's title menu. The
-thread moves into the **Agents** group directly above **Working**, one line per thread. The
-thread that had activity most recently comes first, and each row shows the thread's status in
-place of its time. With **Group threads by project** on, **Agents** sits above **Snoozed** and
-**Settled**. Click the **Agents** header to collapse or expand the group. It starts expanded, and
-each device keeps its own choice.
+menu and **Pin thread** in the thread's title menu. The thread leaves the thread list and joins
+**Agents**.
+
+The two buttons at the start of the search row switch the sidebar between **Inbox** and
+**Agents**. **Inbox** is the thread list described above, without agent threads. **Agents** lists
+every agent thread from every project in one line each, in an order that changes only when you
+change it. Drag a row up or down, or focus it and press Alt+Up or Alt+Down. An agent you have not
+placed yet goes at the end. A small spinner shows that an agent is working, and a status icon in
+the same place shows that it needs you: an approval, an answer, a failed run or a usage limit. A
+dot means it finished a turn you have not opened. The button you are not on shows a small dot
+when its threads need you, or a ring when some are only working; hover it to see the counts.
+
+Each device remembers the last view, starting with **Inbox**, and a width for each: **Agents**
+starts narrower than **Inbox**. Dragging the sidebar edge or double-clicking it changes only the
+view you are on. **Agents** ignores the project filter, so the filter button is hidden there,
+search in **Agents** looks through every project, and **New thread** there opens the project
+picker when you have more than one project, as it does with no filter. Shift+click still starts in
+the open thread's project. The filter stays set for **Inbox**. Switching views clears the search.
+Opening a link to a thread never switches the view; the thread is highlighted once you switch to
+the view that lists it.
 
 An agent thread stays pinned, so it does not settle automatically and stays in **Agents** after a
 reload even when it is old. Its menu has no **Pin**, **Settle**, **Snooze** or thread group items,
-its row has no hover actions, and the pin shortcut does nothing on it. You can still drag its row
-onto the composer to mention it, but not within the sidebar or onto a project folder, and no thread
-can be dropped into the group. An agent thread never shows under a thread group's heading, and
-group actions on several selected threads leave agent threads out.
+its row has no hover actions, and the pin shortcut does nothing on it. Dragging its row sideways
+out of the sidebar onto the composer still mentions it. An agent thread never shows under a thread
+group's heading, and group actions on several selected threads leave agent threads out.
 
 The thread details pane shows **Pinned as agent** in one row at its foot. To return the thread to
-the active list, choose **Unpin agent** from its menu, or click **Unpin** on that row.
+**Inbox**, choose **Unpin agent** from its menu, or click **Unpin** on that row. Pinning it as an
+agent again places it at the end of **Agents**.
 
 **Pin as agent** pins the thread and then tags it. **Unpin agent** removes the tag and then
 unpins it. If the second step fails, you see an error and the thread stays in **Pinned**. Choose
@@ -115,7 +129,7 @@ with the tag. In the command palette, agent threads also appear like any other t
 
 T3 Code has no settings screen for hidden thread tags. They are two keys in the server's
 `settings.json` in its `userdata` directory. When `hideTaggedThreads` is `true` and
-`hiddenThreadTags` includes `agent`, every agent thread is hidden, along with its Agents row.
+`hiddenThreadTags` includes `agent`, every agent thread is hidden, and **Agents** is empty.
 With either one unset, agent threads show.
 
 ## Settle, snooze, and archive

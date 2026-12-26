@@ -4,6 +4,7 @@ import {
   pinThreadAsAgent,
   unpinAgentThread,
 } from "@t3tools/client-runtime/fork/agent-pin";
+import { agentRosterKey } from "@t3tools/client-runtime/fork/agent-roster";
 import {
   type AtomCommandResult,
   isAtomCommandInterrupted,
@@ -16,6 +17,7 @@ import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { threadEnvironment } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
+import { forgetAgentOrder } from "./sidebarMode";
 
 function reportFailure(failureTitle: string, result: AtomCommandResult<unknown, unknown>) {
   if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
@@ -42,8 +44,14 @@ export function useAgentPin() {
   };
   const pinAsAgent = async (ref: ScopedThreadRef) =>
     reportFailure("Failed to pin as agent", await pinThreadAsAgent(ref, commands));
-  const unpinAgent = async (ref: ScopedThreadRef) =>
-    reportFailure("Failed to unpin agent", await unpinAgentThread(ref, commands));
+  const unpinAgent = async (ref: ScopedThreadRef) => {
+    const result = await unpinAgentThread(ref, commands);
+    // Promoting it again then places it last, as a new agent.
+    if (result._tag === "Success") {
+      forgetAgentOrder(agentRosterKey({ environmentId: ref.environmentId, id: ref.threadId }));
+    }
+    reportFailure("Failed to unpin agent", result);
+  };
   const handleAgentMenuAction = (action: ThreadActionMenuId, ref: ScopedThreadRef) => {
     if (action === "agent-pin") {
       void pinAsAgent(ref);

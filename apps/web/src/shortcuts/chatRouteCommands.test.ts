@@ -15,6 +15,8 @@ import * as Atom from "effect/reactivity/Atom";
 import type { Project } from "../types";
 import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
+import { SidebarModeSchema } from "@t3tools/client-runtime/fork/sidebar-mode";
+import { SIDEBAR_MODE_STORAGE_KEY } from "../fork/sidebarMode";
 import { installChatRouteCommands } from "./chatRouteCommands";
 import * as dispatcher from "./dispatcher";
 
@@ -125,5 +127,50 @@ describe("new thread commands", () => {
       environmentId: "studio",
       projectId: "remote",
     });
+  });
+
+  it("ignores the Inbox project scope while the sidebar shows Agents", () => {
+    using _settings = vi
+      .spyOn(settings, "getClientSettings")
+      .mockReturnValue(DEFAULT_CLIENT_SETTINGS);
+    using _projects = vi
+      .spyOn(entities, "readProjects")
+      .mockReturnValue([project("active"), project("idle")]);
+    using openPicker = vi.spyOn(commandPalette, "openCommandPalette").mockImplementation(() => {});
+    const handleNewThread = vi.fn(async () => {});
+    using _handler = vi
+      .spyOn(newThread, "createNewThreadHandler")
+      .mockReturnValue(handleNewThread as never);
+    using register = vi.spyOn(dispatcher, "registerCommands").mockReturnValue(() => {});
+    const router = { state: { matches: [] } } as unknown as AnyRouter;
+    using stack = new DisposableStack();
+    stack.defer(installChatRouteCommands(router));
+    const idleKey = buildSidebarProjectSnapshots({
+      projects: [project("idle")],
+      groupScratchProjects: true,
+      settings: selectProjectGroupingSettings(DEFAULT_CLIENT_SETTINGS),
+      primaryEnvironmentId: null,
+      resolveEnvironmentLabel: () => null,
+    })[0]!.projectKey;
+    const previous = useUiStateStore.getState();
+    stack.defer(() => useUiStateStore.setState(previous, true));
+    useUiStateStore.setState({ sidebarProjectScopeKeys: [idleKey] });
+    stack.defer(() => storage.removeLocalStorageItem(SIDEBAR_MODE_STORAGE_KEY));
+    storage.setLocalStorageItem(SIDEBAR_MODE_STORAGE_KEY, "agents", SidebarModeSchema);
+
+    const start = () =>
+      register.mock.calls[0]![0]["chat.new"]!({
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      } as unknown as KeyboardEvent);
+
+    start();
+    expect(handleNewThread).not.toHaveBeenCalled();
+    expect(openPicker).toHaveBeenCalledWith({ open: "new-thread-in" });
+
+    storage.setLocalStorageItem(SIDEBAR_MODE_STORAGE_KEY, "inbox", SidebarModeSchema);
+    start();
+    expect(handleNewThread).toHaveBeenCalledWith({ environmentId: "local", projectId: "idle" });
+    expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual([idleKey]);
   });
 });

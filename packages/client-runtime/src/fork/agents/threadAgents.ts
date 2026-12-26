@@ -1,5 +1,4 @@
 import type { EnvironmentThreadShell } from "../../state/models.ts";
-import { resolveThreadActivityTimestamp } from "../../state/threadSort.ts";
 
 export const AGENT_THREAD_TAG = "agent";
 
@@ -11,54 +10,23 @@ export function isAgentThread(thread: AgentThreadCandidate): boolean {
   return thread.pinnedAt != null && (thread.source.tags?.includes(AGENT_THREAD_TAG) ?? false);
 }
 
-type AgentSortable = Pick<
-  EnvironmentThreadShell,
-  "id" | "latestUserMessageAt" | "latestRun" | "updatedAt"
->;
-
-function activityMs(thread: AgentSortable): number {
-  const timestamp = resolveThreadActivityTimestamp(thread);
-  return timestamp === null ? 0 : Date.parse(timestamp);
-}
-
-function sortAgentThreads<T extends AgentSortable>(threads: readonly T[]): T[] {
-  return threads
-    .map((thread) => ({ thread, ms: activityMs(thread) }))
-    .sort(
-      (left, right) =>
-        right.ms - left.ms ||
-        (left.thread.id < right.thread.id ? -1 : left.thread.id > right.thread.id ? 1 : 0),
-    )
-    .map(({ thread }) => thread);
-}
-
-export function splitAgentThreads<T extends AgentThreadCandidate & AgentSortable>(
-  threads: readonly T[],
-): { readonly agents: readonly T[]; readonly others: readonly T[] } {
-  if (!threads.some(isAgentThread)) return { agents: [], others: threads };
-  const agents: T[] = [];
-  const others: T[] = [];
-  for (const thread of threads) (isAgentThread(thread) ? agents : others).push(thread);
-  return { agents: sortAgentThreads(agents), others };
-}
-
-interface AgentPartition<T> {
-  readonly visibleThreads: readonly T[];
+interface InboxPartition<T> {
   readonly pinnedThreads: readonly T[];
   readonly snoozedThreads: readonly T[];
   readonly settledThreads: readonly T[];
 }
 
-export function separateAgentThreads<
-  T extends AgentThreadCandidate & AgentSortable,
-  P extends AgentPartition<T>,
->(partition: P & AgentPartition<T>): P & { readonly agentThreads: readonly T[] } {
-  const { agents } = splitAgentThreads(partition.visibleThreads);
-  if (agents.length === 0) return { ...partition, agentThreads: agents };
-  const others = (threads: readonly T[]) => threads.filter((thread) => !isAgentThread(thread));
+/**
+ * Takes agent threads out of the Inbox sections they could land in. An agent is pinned, so it is
+ * never Active or Working; settling or snoozing it from a client without the fork leaves the pin.
+ */
+export function excludeAgentThreads<T extends AgentThreadCandidate, P extends InboxPartition<T>>(
+  partition: P & InboxPartition<T>,
+): P {
+  const others = (threads: readonly T[]) =>
+    threads.some(isAgentThread) ? threads.filter((thread) => !isAgentThread(thread)) : threads;
   return {
     ...partition,
-    agentThreads: agents,
     pinnedThreads: others(partition.pinnedThreads),
     snoozedThreads: others(partition.snoozedThreads),
     settledThreads: others(partition.settledThreads),

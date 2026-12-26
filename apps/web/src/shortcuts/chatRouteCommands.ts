@@ -44,6 +44,8 @@ import { useThreadSelectionStore } from "../threadSelectionStore";
 import { resolveThreadRouteTarget } from "../threadRoutes";
 import { useUiStateStore } from "../uiStateStore";
 import { type CommandHandler, registerCommands } from "./dispatcher";
+import { sidebarModeFollowsProjectScope } from "@t3tools/client-runtime/fork/sidebar-mode";
+import { readSidebarMode } from "../fork/sidebarMode";
 
 const CHAT_ROUTE_ID = "/_chat";
 
@@ -176,7 +178,7 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
           scopedProjectGroups:
             hasEnvironmentFilter && visibleGroups.length === 1
               ? visibleGroups
-              : settings.boringSidebarEnabled
+              : settings.boringSidebarEnabled || !sidebarModeFollowsProjectScope(readSidebarMode())
                 ? []
                 : visibleGroups.filter((group) => scopeKeys.includes(group.projectKey)),
           viewed: activeThread ?? activeDraftThread,
