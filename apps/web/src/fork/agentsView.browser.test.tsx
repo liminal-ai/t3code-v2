@@ -1,0 +1,670 @@
+// oxlint-disable t3code/no-mock-soup-in-tests -- fork suite written before upstream banned mocks in new tests (#53201), like the suites upstream allowlists.
+import "~/index.css";
+
+import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
+import { agentRosterKey } from "@t3tools/client-runtime/fork/agent-roster";
+import { AGENT_THREAD_TAG } from "@t3tools/client-runtime/fork/thread-agents";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { useSyncExternalStore } from "react";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import { act, render } from "../../test/render";
+import Sidebar from "../components/Sidebar";
+import { SidebarThreadHeader } from "../components/sidebar/SidebarThreadHeader";
+import { SidebarProvider } from "../components/ui/sidebar";
+import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
+import { readLocalApi } from "../localApi";
+import {
+  readEnvironmentServerConfigLoaded,
+  useProjects,
+  useQuietThreadShells,
+  useServerConfigEnvironmentIds,
+  useServerConfigs,
+  useThreadShell,
+} from "../state/entities";
+import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
+import { threadEnvironment } from "../state/threads";
+import { useOrchestrationCommand } from "../state/use-orchestration-command";
+import { makeThreadFixture } from "../test-fixtures";
+import type { Project } from "../types";
+import { createSearchHighlight } from "../components/sidebar/SidebarSearchResults";
+import { AGENT_ORDER_STORAGE_KEY, SIDEBAR_MODE_STORAGE_KEY } from "./sidebarMode";
+import { SidebarModeSwitch } from "./SidebarModeSwitch";
+import { ThreadAgentRow } from "./ThreadAgentRow";
+
+vi.mock("../state/entities", { spy: true });
+vi.mock("../hooks/useHandleNewThread", { spy: true });
+vi.mock("../hooks/useThreadRouteTarget", { spy: true });
+vi.mock("../state/session", { spy: true });
+vi.mock("../state/use-orchestration-command", { spy: true });
+vi.mock("../localApi", { spy: true });
+vi.mock("../components/sidebar/SidebarChrome", () => ({
+  SidebarChromeHeader: () => null,
+  SidebarChromeFooter: () => null,
+}));
+
+const environmentId = EnvironmentId.make("local");
+const projectA = ProjectId.make("project-a");
+const projectB = ProjectId.make("project-b");
+const project = (id: ProjectId): Project => ({
+  id,
+  environmentId,
+  title: id,
+  workspaceRoot: `/projects/${id}`,
+  repositoryIdentity: null,
+  defaultModelSelection: null,
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  scripts: [],
+});
+
+const running = {
+  status: "running" as const,
+  activeRunId: null,
+  providerInstanceId: ProviderInstanceId.make("codex"),
+  providerName: "Codex",
+  lastError: null,
+  updatedAt: "2026-01-05T00:00:00.000Z",
+};
+
+function shell(
+  id: string,
+  agent: boolean,
+  overrides: Partial<EnvironmentThreadShell> = {},
+): EnvironmentThreadShell {
+  const base = makeThreadFixture({
+    environmentId,
+    projectId: projectA,
+    id: ThreadId.make(id),
+    title: id,
+  });
+  return {
+    ...base,
+    ...(agent
+      ? {
+          pinnedAt: "2026-01-02T00:00:00.000Z",
+          source: { ...base.source, tags: [AGENT_THREAD_TAG] },
+        }
+      : {}),
+    ...overrides,
+  };
+}
+
+const keyOf = (id: string) => agentRosterKey({ environmentId, id: ThreadId.make(id) });
+
+type CommandName = "pin" | "unpin" | "setTag";
+type SentCommand = {
+  readonly command: CommandName;
+  readonly threadId: ThreadId;
+  readonly tagged?: boolean;
+};
+
+function fakeServer(initial: EnvironmentThreadShell[]) {
+  let threads = initial;
+  const listeners = new Set<() => void>();
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const snapshot = () => threads;
+  const useThreads = () => useSyncExternalStore(subscribe, snapshot);
+  const sent: SentCommand[] = [];
+  const update = (
+    threadId: string,
+    change: (thread: EnvironmentThreadShell) => EnvironmentThreadShell,
+  ) => {
+    threads = threads.map((thread) => (thread.id === threadId ? change(thread) : thread));
+    for (const listener of listeners) listener();
+  };
+  const handlers: Record<CommandName, (input: { threadId: ThreadId; tagged?: boolean }) => void> = {
+    pin: ({ threadId }) =>
+      update(threadId, (thread) => ({ ...thread, pinnedAt: "2026-01-03T00:00:00.000Z" })),
+    unpin: ({ threadId }) => update(threadId, (thread) => ({ ...thread, pinnedAt: null })),
+    setTag: ({ threadId, tagged }) =>
+      update(threadId, (thread) => ({
+        ...thread,
+        source: { ...thread.source, tags: tagged ? [AGENT_THREAD_TAG] : [] },
+      })),
+  };
+  const spies = new Map<unknown, CommandName>([
+    [threadEnvironment.pin, "pin"],
+    [threadEnvironment.unpin, "unpin"],
+    [threadEnvironment.setTag, "setTag"],
+  ]);
+  vi.mocked(useQuietThreadShells).mockImplementation(useThreads);
+  vi.mocked(useThreadShell).mockImplementation(
+    (ref) => useThreads().find((thread) => thread.id === ref?.threadId) ?? null,
+  );
+  vi.mocked(readEnvironmentServerConfigLoaded).mockReturnValue(true);
+  vi.mocked(useOrchestrationCommand).mockImplementation(((command: unknown) => {
+    const name = spies.get(command);
+    return async (call: { input: { threadId: ThreadId; tagged?: boolean } }) => {
+      if (name !== undefined) {
+        sent.push({
+          command: name,
+          threadId: call.input.threadId,
+          ...(call.input.tagged === undefined ? {} : { tagged: call.input.tagged }),
+        });
+        handlers[name](call.input);
+      }
+      return { _tag: "Success", value: { sequence: 1 } };
+    };
+  }) as never);
+  return { sent, update };
+}
+
+const showMenu = vi.fn();
+
+function mockApp(
+  threads: EnvironmentThreadShell[],
+  options: { readonly routeThreadId?: string } = {},
+) {
+  vi.mocked(readEnvironmentScope).mockReturnValue(true);
+  vi.mocked(useEnvironmentScope).mockReturnValue(true);
+  vi.mocked(useProjects).mockReturnValue([project(projectA), project(projectB)]);
+  const routeThreadRef =
+    options.routeThreadId === undefined
+      ? null
+      : { environmentId, threadId: ThreadId.make(options.routeThreadId) };
+  vi.mocked(useThreadRouteTarget).mockReturnValue(
+    routeThreadRef === null ? null : { kind: "server", threadRef: routeThreadRef },
+  );
+  vi.mocked(useHandleNewThread).mockReturnValue({
+    activeDraftThread: null,
+    activeThread: null,
+    defaultProjectRef: { environmentId, projectId: projectA },
+    defaultProjectFallbackReady: true,
+    handleNewThread: vi.fn().mockResolvedValue(null),
+    routeDraftId: null,
+    routeThreadRef,
+  });
+  vi.mocked(useServerConfigs).mockReturnValue(
+    new Map([
+      [
+        environmentId,
+        {
+          scratchWorkspaceRoot: null,
+          shellThreadFamilies: false,
+          environment: { capabilities: {} },
+        } as unknown as EnvironmentServerConfig,
+      ],
+    ]),
+  );
+  vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([environmentId]));
+  showMenu.mockReset().mockResolvedValue(null);
+  vi.mocked(readLocalApi).mockReturnValue({
+    contextMenu: { show: showMenu, close: vi.fn() },
+  } as never);
+  return fakeServer(threads);
+}
+
+const sidebar = (
+  <SidebarProvider>
+    <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+  </SidebarProvider>
+);
+
+/** The sidebar's stored view and agent order, cleared when the test ends. */
+function sidebarStorage() {
+  return {
+    set: (key: string, value: string) => localStorage.setItem(key, value),
+    [Symbol.dispose]: () => {
+      localStorage.removeItem(SIDEBAR_MODE_STORAGE_KEY);
+      localStorage.removeItem(AGENT_ORDER_STORAGE_KEY);
+    },
+  };
+}
+
+function rowOf(container: HTMLElement, title: string) {
+  return [...container.querySelectorAll<HTMLElement>("[data-sidebar-row]")].find(
+    (row) => row.getAttribute("aria-label")?.split(",")[0] === title,
+  );
+}
+
+function rowTitles(container: HTMLElement) {
+  return [...container.querySelectorAll<HTMLElement>("[data-sidebar-row]")].map(
+    (row) => row.getAttribute("aria-label")?.split(",")[0] ?? "",
+  );
+}
+
+function segment(container: HTMLElement, mode: "inbox" | "agents") {
+  return container.querySelector<HTMLButtonElement>(`[data-sidebar-mode="${mode}"]`)!;
+}
+
+async function switchTo(container: HTMLElement, mode: "inbox" | "agents") {
+  await userEvent.click(segment(container, mode));
+  await vi.waitFor(() =>
+    expect(segment(container, mode).getAttribute("aria-pressed")).toBe("true"),
+  );
+}
+
+async function openMenu(container: HTMLElement, title: string) {
+  const row = rowOf(container, title)!;
+  await act(() => {
+    row.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 }),
+    );
+  });
+  await vi.waitFor(() => expect(showMenu).toHaveBeenCalled());
+}
+
+describe("Inbox", () => {
+  it("starts in Inbox, and promoted agents leave every Inbox section", async () => {
+    using _storage = sidebarStorage();
+    mockApp([
+      shell("plain-thread", false),
+      shell("pinned-thread", false, { pinnedAt: "2026-01-02T00:00:00.000Z" }),
+      shell("lead-agent", true),
+      shell("settled-agent", true, {
+        settledOverride: "settled",
+        settledAt: "2026-01-02T00:00:00.000Z",
+      }),
+    ]);
+    await using screen = await render(sidebar);
+    expect(segment(screen.container, "inbox").getAttribute("aria-pressed")).toBe("true");
+    expect(rowOf(screen.container, "plain-thread")).toBeDefined();
+    expect(rowOf(screen.container, "pinned-thread")).toBeDefined();
+    expect(rowOf(screen.container, "lead-agent")).toBeUndefined();
+    expect(rowOf(screen.container, "settled-agent")).toBeUndefined();
+    expect(screen.container.querySelector('[data-sidebar-row="shelf:agents"]')).toBeNull();
+  });
+
+  it("says Inbox is empty, not that there are no threads, when every thread is an agent", async () => {
+    using _storage = sidebarStorage();
+    mockApp([shell("lead-agent", true)]);
+    await using screen = await render(sidebar);
+    await expect.element(screen.getByText("Nothing in Inbox")).toBeInTheDocument();
+    expect(screen.container.textContent).not.toContain("No threads yet");
+  });
+
+  it("Pin as agent pins, then tags, and moves the open thread to the end of Agents", async () => {
+    using _storage = sidebarStorage();
+    const { sent } = mockApp([shell("earlier-agent", true), shell("plain-thread", false)], {
+      routeThreadId: "plain-thread",
+    });
+    await using screen = await render(sidebar);
+    showMenu.mockResolvedValueOnce("agent-pin");
+    await openMenu(screen.container, "plain-thread");
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent).toEqual([
+      { command: "pin", threadId: ThreadId.make("plain-thread") },
+      { command: "setTag", threadId: ThreadId.make("plain-thread"), tagged: true },
+    ]);
+    await vi.waitFor(() => expect(rowOf(screen.container, "plain-thread")).toBeUndefined());
+    await switchTo(screen.container, "agents");
+    expect(rowTitles(screen.container)).toEqual(["earlier-agent", "plain-thread"]);
+    expect(rowOf(screen.container, "plain-thread")!.getAttribute("aria-current")).toBe("page");
+  });
+});
+
+describe("Agents view", () => {
+  it("remembers the chosen view across a reload", async () => {
+    using _storage = sidebarStorage();
+    mockApp([shell("plain-thread", false), shell("lead-agent", true)]);
+    {
+      await using screen = await render(sidebar);
+      await switchTo(screen.container, "agents");
+      expect(localStorage.getItem(SIDEBAR_MODE_STORAGE_KEY)).toBe('"agents"');
+    }
+    await using screen = await render(sidebar);
+    expect(segment(screen.container, "agents").getAttribute("aria-pressed")).toBe("true");
+    expect(rowTitles(screen.container)).toEqual(["lead-agent"]);
+  });
+
+  it("reads an unknown stored view as Inbox", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"channels"');
+    mockApp([shell("plain-thread", false)]);
+    await using screen = await render(sidebar);
+    expect(segment(screen.container, "inbox").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("lists every agent across projects in one flat roster that activity never reorders", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    const { update } = mockApp([
+      shell("plain-thread", false),
+      shell("old-agent", true, { pinnedAt: "2026-01-01T00:00:00.000Z" }),
+      shell("other-project-agent", true, {
+        projectId: projectB,
+        pinnedAt: "2026-01-02T00:00:00.000Z",
+      }),
+      shell("new-agent", true, { pinnedAt: "2026-01-03T00:00:00.000Z" }),
+    ]);
+    await using screen = await render(sidebar);
+    expect(rowTitles(screen.container)).toEqual(["old-agent", "other-project-agent", "new-agent"]);
+    expect(screen.container.querySelector("[data-project-folder]")).toBeNull();
+    expect(screen.container.textContent).not.toContain("Working");
+
+    await act(() =>
+      update("new-agent", (thread) => ({
+        ...thread,
+        runtime: running,
+        latestUserMessageAt: "2026-02-01T00:00:00.000Z",
+        updatedAt: "2026-02-01T00:00:00.000Z",
+      })),
+    );
+    await vi.waitFor(() =>
+      expect(
+        rowOf(screen.container, "new-agent")!
+          .querySelector("[data-agent-activity]")
+          ?.getAttribute("data-agent-activity"),
+      ).toBe("working"),
+    );
+    expect(rowTitles(screen.container)).toEqual(["old-agent", "other-project-agent", "new-agent"]);
+  });
+
+  it("shows a spinner for a running agent and a status glyph for one that needs you", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    mockApp([
+      shell("running-agent", true, { runtime: running }),
+      shell("asking-agent", true, { hasPendingApprovals: true }),
+      shell("quiet-agent", true),
+    ]);
+    await using screen = await render(sidebar);
+    const activity = (title: string) =>
+      rowOf(screen.container, title)!
+        .querySelector("[data-agent-activity]")
+        ?.getAttribute("data-agent-activity");
+    expect(activity("running-agent")).toBe("working");
+    expect(activity("asking-agent")).toBe("attention");
+    expect(activity("quiet-agent")).toBe("idle");
+    expect(rowOf(screen.container, "running-agent")!.getAttribute("aria-label")).toContain(
+      "Working",
+    );
+    expect(rowOf(screen.container, "asking-agent")!.getAttribute("aria-label")).toContain(
+      "Approval",
+    );
+    const slot = (title: string) =>
+      rowOf(screen.container, title)!
+        .querySelector("[data-agent-activity]")!
+        .getBoundingClientRect();
+    for (const title of ["running-agent", "asking-agent", "quiet-agent"]) {
+      expect(slot(title).width).toBe(16);
+    }
+  });
+
+  it("follows the saved order, and places an agent it does not name last", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    storage.set(AGENT_ORDER_STORAGE_KEY, JSON.stringify([keyOf("second"), keyOf("first")]));
+    mockApp([
+      shell("first", true, { pinnedAt: "2026-01-01T00:00:00.000Z" }),
+      shell("second", true, { pinnedAt: "2026-01-02T00:00:00.000Z" }),
+      shell("unsaved", true, { pinnedAt: "2025-12-01T00:00:00.000Z" }),
+    ]);
+    await using screen = await render(sidebar);
+    expect(rowTitles(screen.container)).toEqual(["second", "first", "unsaved"]);
+  });
+
+  it("moves the focused agent with Alt+Down, keeps focus on it, and says where it went", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    mockApp([
+      shell("alpha", true, { pinnedAt: "2026-01-01T00:00:00.000Z" }),
+      shell("beta", true, { pinnedAt: "2026-01-02T00:00:00.000Z" }),
+      shell("gamma", true, { pinnedAt: "2026-01-03T00:00:00.000Z" }),
+    ]);
+    await using screen = await render(sidebar);
+    rowOf(screen.container, "alpha")!.focus();
+    await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    await vi.waitFor(() => expect(rowTitles(screen.container)).toEqual(["beta", "alpha", "gamma"]));
+    expect(JSON.parse(localStorage.getItem(AGENT_ORDER_STORAGE_KEY)!)).toEqual([
+      keyOf("beta"),
+      keyOf("alpha"),
+      keyOf("gamma"),
+    ]);
+    await vi.waitFor(() => expect(document.activeElement).toBe(rowOf(screen.container, "alpha")));
+    expect(screen.container.querySelector('[role="status"].sr-only')?.textContent).toBe(
+      "alpha moved to 2 of 3",
+    );
+  });
+
+  it("reorders by dragging a row, and a plain click still opens it", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    mockApp([
+      shell("alpha", true, { pinnedAt: "2026-01-01T00:00:00.000Z" }),
+      shell("beta", true, { pinnedAt: "2026-01-02T00:00:00.000Z" }),
+      shell("gamma", true, { pinnedAt: "2026-01-03T00:00:00.000Z" }),
+    ]);
+    await using screen = await render(sidebar, { router: "/" });
+    const alpha = rowOf(screen.container, "alpha")!;
+    const start = alpha.getBoundingClientRect();
+    const target = rowOf(screen.container, "gamma")!.getBoundingClientRect();
+    const x = start.left + 20;
+    const pointer = (type: string, y: number, buttons: number) =>
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        isPrimary: true,
+        pointerId: 1,
+        button: 0,
+        buttons,
+        clientX: x,
+        clientY: y,
+      });
+    await act(() => alpha.dispatchEvent(pointer("pointerdown", start.top + 8, 1)));
+    for (const y of [start.top + 20, target.top + 4, target.top + target.height - 4]) {
+      await act(() => document.dispatchEvent(pointer("pointermove", y, 1)));
+    }
+    await act(() =>
+      document.dispatchEvent(pointer("pointerup", target.top + target.height - 4, 0)),
+    );
+    await vi.waitFor(() => expect(rowTitles(screen.container)).toEqual(["beta", "gamma", "alpha"]));
+
+    await userEvent.click(rowOf(screen.container, "beta")!);
+    await vi.waitFor(() =>
+      expect(screen.router!.state.location.pathname).toBe(`/${environmentId}/beta`),
+    );
+  });
+
+  it("explains how to promote a thread when there are no agents", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    mockApp([shell("plain-thread", false)]);
+    await using screen = await render(sidebar);
+    await expect.element(screen.getByText("No agents yet")).toBeInTheDocument();
+    await expect.element(screen.getByText("Pin as agent")).toBeInTheDocument();
+    expect(rowOf(screen.container, "plain-thread")).toBeUndefined();
+  });
+
+  it("offers Unpin agent, rename and delete on an agent row, and no pin, settle or snooze", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    mockApp([shell("lead-agent", true)]);
+    await using screen = await render(sidebar);
+    await openMenu(screen.container, "lead-agent");
+    const ids = (showMenu.mock.calls.at(-1)![0] as ReadonlyArray<{ id: string }>).map(
+      (item) => item.id,
+    );
+    expect(ids).toContain("agent-unpin");
+    expect(ids).toContain("rename");
+    expect(ids).toContain("delete");
+    for (const id of ["pin", "unpin", "agent-pin", "settle", "unsettle", "snooze", "unsnooze"]) {
+      expect(ids).not.toContain(id);
+    }
+  });
+});
+
+describe("switching views", () => {
+  it("clears search, keeps the open thread, and highlights it only in the view that lists it", async () => {
+    using _storage = sidebarStorage();
+    mockApp([shell("plain-thread", false), shell("lead-agent", true)], {
+      routeThreadId: "lead-agent",
+    });
+    await using screen = await render(sidebar);
+    expect(rowOf(screen.container, "lead-agent")).toBeUndefined();
+    expect(segment(screen.container, "inbox").getAttribute("aria-pressed")).toBe("true");
+
+    const search = screen.getByRole("combobox", { name: "Search threads" });
+    await userEvent.fill(search, "plain");
+    await switchTo(screen.container, "agents");
+    await expect.element(search).toHaveValue("");
+    expect(rowOf(screen.container, "lead-agent")!.getAttribute("aria-current")).toBe("page");
+
+    await switchTo(screen.container, "inbox");
+    expect(rowOf(screen.container, "plain-thread")!.getAttribute("aria-current")).toBeNull();
+  });
+
+  it("hides the project scope in Agents, which lists every project", async () => {
+    using _storage = sidebarStorage();
+    mockApp([shell("plain-thread", false), shell("lead-agent", true)]);
+    await using screen = await render(sidebar);
+    const headerActions = () =>
+      [
+        ...screen.container
+          .querySelector("[data-sidebar-mode-switch]")!
+          .parentElement!.lastElementChild!.querySelectorAll("button"),
+      ].map((button) => button.getAttribute("aria-label"));
+    expect(headerActions()).toEqual(["Projects", "New thread"]);
+    await switchTo(screen.container, "agents");
+    expect(headerActions()).toEqual(["New thread"]);
+  });
+
+  it("adds no height to the header in either view", async () => {
+    using _storage = sidebarStorage();
+    mockApp([shell("plain-thread", false), shell("lead-agent", true)]);
+    await using plain = await render(
+      <SidebarProvider>
+        <div className="w-64">
+          <SidebarThreadHeader
+            hasProjects
+            projectScope={<button type="button">Scope</button>}
+            onNewThread={() => {}}
+            newThreadDisabled={false}
+            newThreadShortcutLabel={null}
+            newThreadInProjectShortcutLabel={null}
+            showNewThreadInProjectHint={false}
+            searchInputRef={{ current: null }}
+            searchQuery=""
+            onSearchQueryChange={() => {}}
+            onSearchFocus={() => {}}
+            onSearchKeyDown={() => {}}
+            isSearching={false}
+            searchResultKeys={[]}
+            searchHighlight={createSearchHighlight()}
+            onClearSearch={() => {}}
+          />
+        </div>
+      </SidebarProvider>,
+    );
+    const baselineRow = plain.container
+      .querySelector('[aria-label="Search threads"]')!
+      .closest(".isolate")!;
+    const baseline = baselineRow.getBoundingClientRect().height;
+    await using screen = await render(sidebar);
+    const headerRow = () =>
+      screen.container.querySelector("[data-sidebar-mode-switch]")!.parentElement!;
+    expect(baseline).toBe(32);
+    expect(headerRow().getBoundingClientRect().height).toBe(baseline);
+    await switchTo(screen.container, "agents");
+    expect(headerRow().getBoundingClientRect().height).toBe(baseline);
+  });
+});
+
+describe("quiet cue on the view not shown", () => {
+  it("marks Inbox while in Agents when an Inbox thread is working, then when one needs you", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    const { update } = mockApp([shell("plain-thread", false), shell("lead-agent", true)]);
+    await using screen = await render(sidebar);
+    const cue = () =>
+      segment(screen.container, "inbox")
+        .querySelector("[data-mode-cue]")
+        ?.getAttribute("data-mode-cue") ?? null;
+    expect(cue()).toBeNull();
+    await act(() => update("plain-thread", (thread) => ({ ...thread, runtime: running })));
+    await vi.waitFor(() => expect(cue()).toBe("working"));
+    expect(segment(screen.container, "inbox").getAttribute("aria-label")).toBe("Inbox (1 working)");
+    await act(() => update("plain-thread", (thread) => ({ ...thread, hasPendingUserInput: true })));
+    await vi.waitFor(() => expect(cue()).toBe("attention"));
+    expect(segment(screen.container, "agents").querySelector("[data-mode-cue]")).toBeNull();
+  });
+
+  it("marks Agents while in Inbox when an agent asks for approval", async () => {
+    using _storage = sidebarStorage();
+    mockApp([
+      shell("plain-thread", false),
+      shell("lead-agent", true, { hasPendingApprovals: true }),
+    ]);
+    await using screen = await render(sidebar);
+    expect(
+      segment(screen.container, "agents")
+        .querySelector("[data-mode-cue]")
+        ?.getAttribute("data-mode-cue"),
+    ).toBe("attention");
+    expect(segment(screen.container, "agents").getAttribute("aria-label")).toBe(
+      "Agents (1 need you)",
+    );
+  });
+});
+
+describe("SidebarModeSwitch", () => {
+  it("names each view and calls back only for the other one", async () => {
+    const onModeChange = vi.fn();
+    await using screen = await render(
+      <SidebarModeSwitch
+        mode="inbox"
+        onModeChange={onModeChange}
+        activity={{ inbox: { attention: 0, working: 0 }, agents: { attention: 0, working: 0 } }}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Inbox" }));
+    expect(onModeChange).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Agents" }));
+    expect(onModeChange).toHaveBeenCalledWith("agents");
+    await expect.element(page.getByRole("group", { name: "Sidebar view" })).toBeInTheDocument();
+  });
+});
+
+describe("ThreadAgentRow", () => {
+  it("Unpin untags, then unpins, returns the thread to Inbox, and forgets its place", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    const agent = shell("lead-agent", true);
+    storage.set(AGENT_ORDER_STORAGE_KEY, JSON.stringify([keyOf("lead-agent"), keyOf("other")]));
+    const { sent } = mockApp([agent]);
+    await using screen = await render(
+      <>
+        {sidebar}
+        <ThreadAgentRow environmentId={environmentId} threadId={agent.id} />
+      </>,
+    );
+    expect(rowOf(screen.container, "lead-agent")).toBeDefined();
+    await expect.element(screen.getByText("Pinned as agent")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Unpin", exact: true }));
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent).toEqual([
+      { command: "setTag", threadId: agent.id, tagged: false },
+      { command: "unpin", threadId: agent.id },
+    ]);
+    await vi.waitFor(() => expect(rowOf(screen.container, "lead-agent")).toBeUndefined());
+    expect(JSON.parse(localStorage.getItem(AGENT_ORDER_STORAGE_KEY)!)).toEqual([keyOf("other")]);
+    await switchTo(screen.container, "inbox");
+    expect(rowOf(screen.container, "lead-agent")).toBeDefined();
+  });
+
+  it("disables Unpin without operate access", async () => {
+    const agent = shell("lead-agent", true);
+    vi.mocked(useThreadShell).mockReturnValue(agent);
+    vi.mocked(useEnvironmentScope).mockReturnValue(false);
+    await using screen = await render(
+      <ThreadAgentRow environmentId={environmentId} threadId={agent.id} />,
+    );
+    await expect.element(screen.getByRole("button", { name: "Unpin", exact: true })).toBeDisabled();
+  });
+
+  it("renders nothing for a plain thread", async () => {
+    vi.mocked(useThreadShell).mockReturnValue(shell("plain-thread", false));
+    await using screen = await render(
+      <ThreadAgentRow environmentId={environmentId} threadId={ThreadId.make("plain-thread")} />,
+    );
+    expect(screen.container.textContent).toBe("");
+  });
+});
