@@ -59,7 +59,10 @@ import {
   threadGroupPinTargets,
 } from "@t3tools/client-runtime/state/thread-groups";
 import { excludeAgentThreads, isAgentThread } from "@t3tools/client-runtime/fork/thread-agents";
-import type { SidebarMode } from "@t3tools/client-runtime/fork/sidebar-mode";
+import {
+  type SidebarMode,
+  sidebarModeFollowsProjectScope,
+} from "@t3tools/client-runtime/fork/sidebar-mode";
 import { AgentsRosterNotes } from "../fork/AgentsRosterNotes";
 import { SidebarModeSwitch } from "../fork/SidebarModeSwitch";
 import { useAgentPin } from "../fork/useAgentPin";
@@ -425,6 +428,9 @@ function SidebarSortableContext({
     </SortableContext>
   );
 }
+
+// DndContext keys an effect on its props' values, so every render passes the same props.
+const ignoreAgentDragOver = () => {};
 
 const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map();
 const EMPTY_THREADS: readonly EnvironmentThreadShell[] = [];
@@ -3826,7 +3832,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       scopedProjectGroups:
         hasEnvironmentFilter && scopeGroups.length === 1
           ? scopeGroups
-          : boringSidebarEnabled
+          : boringSidebarEnabled || !sidebarModeFollowsProjectScope(sidebarAgents.mode)
             ? []
             : scopedProjectGroups,
       viewed,
@@ -4115,7 +4121,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               collisionDetection={agentsMode ? closestCenter : dndCollisionDetection}
               modifiers={dndModifiers}
               onDragStart={agentsMode ? startAgentDrag : handleThreadDragStart}
-              {...(agentsMode ? {} : { onDragOver: handleThreadDragOver })}
+              onDragOver={agentsMode ? ignoreAgentDragOver : handleThreadDragOver}
               onDragEnd={agentsMode ? endAgentDrag : handleThreadDragEnd}
             >
               <SidebarSortableContext

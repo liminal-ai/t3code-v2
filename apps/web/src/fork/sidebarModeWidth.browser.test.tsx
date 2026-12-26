@@ -63,7 +63,7 @@ describe("useSidebarModeWidth", () => {
     expect(readState(screen.container)).toEqual({
       mode: "inbox",
       width: 256,
-      minimumWidth: 208,
+      minimumWidth: 224,
       storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
     });
     await userEvent.click(screen.getByRole("button", { name: "Switch" }));

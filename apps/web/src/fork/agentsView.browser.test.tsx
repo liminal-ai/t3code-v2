@@ -18,6 +18,11 @@ import { SidebarProvider } from "../components/ui/sidebar";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { readLocalApi } from "../localApi";
+import { openCommandPalette } from "../commandPaletteBus";
+import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
+import { useUiStateStore } from "../uiStateStore";
 import {
   readEnvironmentServerConfigLoaded,
   useProjects,
@@ -34,6 +39,7 @@ import type { Project } from "../types";
 import { createSearchHighlight } from "../components/sidebar/SidebarSearchResults";
 import { AGENT_ORDER_STORAGE_KEY, SIDEBAR_MODE_STORAGE_KEY } from "./sidebarMode";
 import { SidebarModeSwitch } from "./SidebarModeSwitch";
+import { resolveSidebarModeMinimumWidth } from "./sidebarModeWidth";
 import { ThreadAgentRow } from "./ThreadAgentRow";
 
 vi.mock("../state/entities", { spy: true });
@@ -42,6 +48,7 @@ vi.mock("../hooks/useThreadRouteTarget", { spy: true });
 vi.mock("../state/session", { spy: true });
 vi.mock("../state/use-orchestration-command", { spy: true });
 vi.mock("../localApi", { spy: true });
+vi.mock("../commandPaletteBus", { spy: true });
 vi.mock("../components/sidebar/SidebarChrome", () => ({
   SidebarChromeHeader: () => null,
   SidebarChromeFooter: () => null,
@@ -527,6 +534,18 @@ describe("switching views", () => {
     expect(headerActions()).toEqual(["New thread"]);
   });
 
+  it("logs no React error across repeated switches", async () => {
+    using _storage = sidebarStorage();
+    mockApp([shell("plain-thread", false), shell("lead-agent", true)]);
+    using consoleError = vi.spyOn(console, "error");
+    await using screen = await render(sidebar);
+    for (let round = 0; round < 3; round += 1) {
+      await switchTo(screen.container, "agents");
+      await switchTo(screen.container, "inbox");
+    }
+    expect(consoleError.mock.calls.map((call) => String(call[0]))).toEqual([]);
+  });
+
   it("adds no height to the header in either view", async () => {
     using _storage = sidebarStorage();
     mockApp([shell("plain-thread", false), shell("lead-agent", true)]);
@@ -565,6 +584,94 @@ describe("switching views", () => {
     expect(headerRow().getBoundingClientRect().height).toBe(baseline);
     await switchTo(screen.container, "agents");
     expect(headerRow().getBoundingClientRect().height).toBe(baseline);
+  });
+});
+
+describe("New thread", () => {
+  it("ignores the Inbox project scope in Agents and keeps it for Inbox", async () => {
+    using storage = sidebarStorage();
+    mockApp([shell("plain-thread", false), shell("lead-agent", true, { projectId: projectB })]);
+    const handleNewThread = vi.fn().mockResolvedValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: { environmentId, projectId: projectB },
+      defaultProjectFallbackReady: true,
+      handleNewThread,
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    const openPalette = vi.mocked(openCommandPalette).mockImplementation(() => {});
+    using stack = new DisposableStack();
+    stack.defer(() => openPalette.mockReset());
+    const previous = useUiStateStore.getState().sidebarProjectScopeKeys;
+    stack.defer(() => useUiStateStore.setState({ sidebarProjectScopeKeys: previous }));
+    const keyOfProjectA = buildSidebarProjectSnapshots({
+      projects: [project(projectA)],
+      groupScratchProjects: true,
+      settings: selectProjectGroupingSettings(DEFAULT_CLIENT_SETTINGS),
+      primaryEnvironmentId: null,
+      resolveEnvironmentLabel: () => null,
+    })[0]!.projectKey;
+    useUiStateStore.setState({ sidebarProjectScopeKeys: [keyOfProjectA] });
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    await using screen = await render(sidebar);
+    const newThread = screen.getByRole("button", { name: "New thread", exact: true });
+
+    await userEvent.click(newThread);
+    expect(handleNewThread).not.toHaveBeenCalled();
+    expect(openPalette).toHaveBeenCalledWith({ open: "new-thread-in" });
+
+    await userEvent.click(newThread, { modifiers: ["Shift"] });
+    await vi.waitFor(() =>
+      expect(handleNewThread).toHaveBeenCalledWith({ environmentId, projectId: projectB }),
+    );
+
+    handleNewThread.mockClear();
+    await switchTo(screen.container, "inbox");
+    expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual([keyOfProjectA]);
+    await userEvent.click(newThread);
+    await vi.waitFor(() =>
+      expect(handleNewThread).toHaveBeenCalledWith({ environmentId, projectId: projectA }),
+    );
+  });
+});
+
+describe("narrowest widths", () => {
+  it("keeps the whole Search placeholder and the clear button at each view's minimum width", async () => {
+    using storage = sidebarStorage();
+    mockApp([shell("plain-thread", false), shell("lead-agent", true)]);
+    for (const mode of ["inbox", "agents"] as const) {
+      storage.set(SIDEBAR_MODE_STORAGE_KEY, JSON.stringify(mode));
+      const width = resolveSidebarModeMinimumWidth(mode, 0, 16);
+      await using screen = await render(
+        <SidebarProvider>
+          <div style={{ width }}>
+            <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+          </div>
+        </SidebarProvider>,
+      );
+      const input = screen.container.querySelector<HTMLInputElement>(
+        '[aria-label="Search threads"]',
+      )!;
+      const style = getComputedStyle(input);
+      const context = document.createElement("canvas").getContext("2d")!;
+      context.font = style.font;
+      const placeholder = Math.ceil(context.measureText(input.placeholder).width);
+      const room =
+        input.clientWidth -
+        Number.parseFloat(style.paddingLeft) -
+        Number.parseFloat(style.paddingRight);
+      expect(room, `${mode} at ${width}px`).toBeGreaterThanOrEqual(placeholder);
+
+      await userEvent.fill(screen.getByRole("combobox", { name: "Search threads" }), "lead");
+      const clear = screen.container.querySelector('[aria-label="Clear thread search"]')!;
+      const row = screen.container.querySelector("[data-sidebar-mode-switch]")!.parentElement!;
+      expect(clear.getBoundingClientRect().right).toBeLessThanOrEqual(
+        row.getBoundingClientRect().right,
+      );
+      expect(input.clientWidth, `${mode} typing room`).toBeGreaterThan(0);
+    }
   });
 });
 

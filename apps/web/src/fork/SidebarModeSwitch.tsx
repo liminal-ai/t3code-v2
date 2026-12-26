@@ -54,7 +54,7 @@ export function SidebarModeSwitch(props: {
         return (
           <SharedTooltipTrigger
             key={mode}
-            side="bottom"
+            side="top"
             label={name}
             render={
               <button

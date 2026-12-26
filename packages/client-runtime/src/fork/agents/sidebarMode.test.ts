@@ -1,7 +1,12 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { DEFAULT_SIDEBAR_MODE, SidebarModeSchema, sidebarModeOfThread } from "./sidebarMode.ts";
+import {
+  DEFAULT_SIDEBAR_MODE,
+  SidebarModeSchema,
+  sidebarModeFollowsProjectScope,
+  sidebarModeOfThread,
+} from "./sidebarMode.ts";
 import { AGENT_THREAD_TAG } from "./threadAgents.ts";
 
 describe("sidebar mode", () => {
@@ -15,6 +20,11 @@ describe("sidebar mode", () => {
     expect(decode("agents")._tag).toBe("Some");
     expect(decode("channels")._tag).toBe("None");
     expect(decode(null)._tag).toBe("None");
+  });
+
+  it("applies the project scope in Inbox only", () => {
+    expect(sidebarModeFollowsProjectScope("inbox")).toBe(true);
+    expect(sidebarModeFollowsProjectScope("agents")).toBe(false);
   });
 
   it("lists an agent in Agents and every other thread in Inbox", () => {

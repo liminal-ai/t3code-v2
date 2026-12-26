@@ -100,10 +100,12 @@ when its threads need you, or a ring when some are only working; hover it to see
 
 Each device remembers the last view, starting with **Inbox**, and a width for each: **Agents**
 starts narrower than **Inbox**. Dragging the sidebar edge or double-clicking it changes only the
-view you are on. **Agents** ignores the project filter, so the filter button is hidden there, and
-search in **Agents** looks through every project. Switching views clears the search. Opening a
-link to a thread never switches the view; the thread is highlighted once you switch to the view
-that lists it.
+view you are on. **Agents** ignores the project filter, so the filter button is hidden there,
+search in **Agents** looks through every project, and **New thread** there opens the project
+picker when you have more than one project, as it does with no filter. Shift+click still starts in
+the open thread's project. The filter stays set for **Inbox**. Switching views clears the search.
+Opening a link to a thread never switches the view; the thread is highlighted once you switch to
+the view that lists it.
 
 An agent thread stays pinned, so it does not settle automatically and stays in **Agents** after a
 reload even when it is old. Its menu has no **Pin**, **Settle**, **Snooze** or thread group items,

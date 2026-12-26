@@ -12,10 +12,18 @@ import { useSidebarMode } from "./sidebarMode";
 
 export const AGENTS_SIDEBAR_WIDTH_STORAGE_KEY = "t3code:sidebar:agents-width";
 const AGENTS_SIDEBAR_DEFAULT_WIDTH = 14 * 16;
-// The narrowest width at which the search field still shows its whole placeholder beside the switch.
+// The narrowest widths at which the search field still shows its whole placeholder beside the
+// switch. Inbox also fits the project scope button, so it needs a little more than upstream's 13rem.
+const INBOX_SIDEBAR_MIN_WIDTH_REM = 14;
 const AGENTS_SIDEBAR_MIN_WIDTH_REM = 12.5;
 
-/** Inbox keeps upstream's width rules; Agents is a narrower roster with its own. */
+// Rows and header controls are sized in rem, and the brand row must still fit.
+const minimumWidthAt =
+  (rem: number) =>
+  (brandWidth: number, interfaceFontSize: number): number =>
+    Math.max(rem * 16, rem * interfaceFontSize, Math.ceil(brandWidth));
+
+/** Inbox keeps upstream's width key and default; Agents is a narrower roster with its own. */
 const SIDEBAR_MODE_WIDTHS: Record<
   SidebarMode,
   {
@@ -27,7 +35,11 @@ const SIDEBAR_MODE_WIDTHS: Record<
   inbox: {
     storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
     initialWidth: resolveInitialThreadSidebarWidth,
-    minimumWidth: resolveThreadSidebarMinimumWidth,
+    minimumWidth: (brandWidth, interfaceFontSize) =>
+      Math.max(
+        resolveThreadSidebarMinimumWidth(brandWidth, interfaceFontSize),
+        minimumWidthAt(INBOX_SIDEBAR_MIN_WIDTH_REM)(brandWidth, interfaceFontSize),
+      ),
   },
   agents: {
     storageKey: AGENTS_SIDEBAR_WIDTH_STORAGE_KEY,
@@ -35,15 +47,18 @@ const SIDEBAR_MODE_WIDTHS: Record<
       stored === null
         ? AGENTS_SIDEBAR_DEFAULT_WIDTH
         : Math.max(AGENTS_SIDEBAR_MIN_WIDTH_REM * 16, stored),
-    // Rows and header controls are sized in rem, and the brand row must still fit.
-    minimumWidth: (brandWidth, interfaceFontSize) =>
-      Math.max(
-        AGENTS_SIDEBAR_MIN_WIDTH_REM * 16,
-        AGENTS_SIDEBAR_MIN_WIDTH_REM * interfaceFontSize,
-        Math.ceil(brandWidth),
-      ),
+    minimumWidth: minimumWidthAt(AGENTS_SIDEBAR_MIN_WIDTH_REM),
   },
 };
+
+/** The narrowest a view may be at this brand width and interface font size. */
+export function resolveSidebarModeMinimumWidth(
+  mode: SidebarMode,
+  brandWidth: number,
+  interfaceFontSize: number,
+): number {
+  return SIDEBAR_MODE_WIDTHS[mode].minimumWidth(brandWidth, interfaceFontSize);
+}
 
 function readStoredWidth(mode: SidebarMode): number {
   const { storageKey, initialWidth } = SIDEBAR_MODE_WIDTHS[mode];
