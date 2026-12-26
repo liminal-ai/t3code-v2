@@ -2719,3 +2719,33 @@ it.effect(
       }),
     ),
 );
+
+it.effect("an adopted file keeps a folder move made for a sibling artifact", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      yield* h.create("mix/tracked.md", "# Tracked\n");
+      yield* h.commitByHand("mix/loose.md", "# Loose\n");
+      yield* h.service.move({ projectId: FAMILY, key: "mix", toPath: "moved-mix", actor: LEE });
+      const moveSha = yield* h.gitText("family", ["rev-parse", "HEAD"]);
+      expect(yield* shasOf(h.service, "moved-mix/loose.md")).toContain(moveSha);
+      const contentAt = (key: string, revision: string) =>
+        h.service
+          .get({ projectId: FAMILY, key, revision })
+          .pipe(Effect.map((read) => read.content));
+      expect(yield* contentAt("moved-mix/loose.md", moveSha)).toBe("# Loose\n");
+
+      const archived = yield* h.service.archive({
+        projectId: FAMILY,
+        key: "moved-mix/loose.md",
+        actor: LEE,
+      });
+      expect(yield* shasOf(h.service, archived.key)).toContain(moveSha);
+      expect(yield* contentAt(archived.key, moveSha)).toBe("# Loose\n");
+
+      yield* h.service.unarchive({ projectId: FAMILY, key: archived.key, actor: LEE });
+      expect(yield* shasOf(h.service, archived.key)).toContain(moveSha);
+      expect(yield* contentAt(archived.key, moveSha)).toBe("# Loose\n");
+    }),
+  ),
+);

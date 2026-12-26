@@ -533,7 +533,6 @@ const make = Effect.gen(function* () {
     if (adoptedFrom !== undefined && created !== -1) {
       for (const commit of all.slice(created + 1)) {
         if (!touches(commit, adoptedFrom)) continue;
-        if (commit.artifactIds.length > 0) break;
         const before = yield* metaAtRevision(ctx, commit.sha);
         if (idForPath(before.artifacts, adoptedFrom) !== null) break;
         if (!(yield* existedInGitAt(ctx, adoptedFrom, commit.sha))) break;
