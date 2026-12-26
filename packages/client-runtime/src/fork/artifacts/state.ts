@@ -233,11 +233,11 @@ export function createForkArtifactsEnvironmentAtoms<R, E>(
     events: eventsFamily,
     /** Drops what an environment cached, once the app forgets it. */
     clearEnvironment: (environmentId: EnvironmentId) => {
-      // Bumping first makes a read still in the registry load again instead of keeping old data.
-      refreshEnvironment(registry, environmentId);
-      generations.delete(environmentId);
       sessions.delete(environmentId);
       clients.delete(environmentId);
+      // Bumping the kept generations, not dropping them, reloads each read still in the registry
+      // with a fresh client and leaves mounted reads wired to later refreshes and events.
+      refreshEnvironment(registry, environmentId);
     },
   };
 }

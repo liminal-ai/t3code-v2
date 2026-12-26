@@ -185,4 +185,52 @@ describe("fork artifacts environment atoms", () => {
       expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
     }),
   );
+
+  it.effect("keeps a mounted library live after its environment is cleared", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, registry, mount, read, libraryReads, follow } = yield* makeState();
+      const paths = (library: { readonly items: ReadonlyArray<{ readonly path: string }> }) =>
+        library.items.map((item) => item.path);
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* mount(atoms.library(AWAY, FAMILY));
+      yield* read(atoms.library(HOME, FAMILY));
+      yield* read(atoms.library(AWAY, FAMILY));
+      const evicted = atoms.clientFor(HOME);
+      let evictedLists = 0;
+      const evictedList = evicted.list;
+      (evicted as { list: typeof evictedList }).list = (projectId) => {
+        evictedLists += 1;
+        return evictedList(projectId);
+      };
+
+      atoms.clearEnvironment(HOME);
+      yield* harness.awaitCalls(HOME, M.list, 2);
+      yield* read(atoms.library(HOME, FAMILY));
+      expect(evictedLists).toBe(0);
+      expect(atoms.clientFor(HOME)).not.toBe(evicted);
+      expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
+
+      yield* Effect.promise(() =>
+        atoms.clientFor(HOME).create({
+          projectId: FAMILY,
+          path: "notes/new.md",
+          content: "hi",
+          actor: { kind: "user", label: "User" },
+        }),
+      );
+      atoms.handleEvent(registry, HOME, { type: "changed", projectId: FAMILY, reason: "created" });
+      yield* harness.awaitCalls(HOME, M.list, 3);
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toContain("notes/new.md");
+
+      atoms.refreshProject(registry, HOME, FAMILY);
+      yield* harness.awaitCalls(HOME, M.list, 4);
+
+      yield* follow(HOME);
+      yield* harness.reconnect(HOME);
+      yield* harness.subscribed(HOME);
+      yield* harness.awaitCalls(HOME, M.list, 5);
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(5);
+      expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
+    }),
+  );
 });
