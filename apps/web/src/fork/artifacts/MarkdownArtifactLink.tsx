@@ -11,7 +11,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
-import { LibraryBigIcon } from "lucide-react";
+import { ArchiveIcon, LibraryBigIcon } from "lucide-react";
 import { use } from "react";
 
 import { ContextChip, ContextChipLabel, type ContextChipKind } from "~/components/ContextChip";
@@ -52,7 +52,17 @@ export function MarkdownArtifactLink(props: {
     home ? forkArtifactsEnvironment.library(home.environmentId, home.projectId) : NO_LIBRARY,
   );
   const items = Option.getOrNull(AsyncResult.value(library))?.items ?? null;
-  const artifact = items ? findArtifactByKey(items, link.key) : null;
+  const active = items ? findArtifactByKey(items, link.key) : null;
+  // Only an active miss reads the archived list, so a link to an active artifact costs nothing more.
+  const archivedLibrary = useAtomValue(
+    home && items !== null && active === null
+      ? forkArtifactsEnvironment.archivedLibrary(home.environmentId, home.projectId)
+      : NO_LIBRARY,
+  );
+  const archivedItems = Option.getOrNull(AsyncResult.value(archivedLibrary))?.items ?? null;
+  const archived =
+    active === null && archivedItems ? findArtifactByKey(archivedItems, link.key) : null;
+  const artifact = active ?? archived;
   const title = props.label ?? artifact?.title ?? link.key;
   const copyMarkdown = artifactMarkdownLink(title, link.href);
   if (!home) {
@@ -65,7 +75,8 @@ export function MarkdownArtifactLink(props: {
     );
   }
   const unreachable = items === null && AsyncResult.isFailure(library);
-  if (unreachable || (items !== null && artifact === null)) {
+  const archivedSettled = archivedItems !== null || AsyncResult.isFailure(archivedLibrary);
+  if (unreachable || (items !== null && artifact === null && archivedSettled)) {
     return (
       <UnresolvedChip
         label={`${title} · missing`}
@@ -78,24 +89,26 @@ export function MarkdownArtifactLink(props: {
       />
     );
   }
+  const noun = archived ? "Archived artifact" : "Artifact";
+  const ChipIcon = archived ? ArchiveIcon : LibraryBigIcon;
   return (
     <SharedTooltipTrigger
       render={
         <ContextChip
           kind={artifact ? CHIP_KINDS[artifact.kind] : "file"}
           render={<button type="button" />}
-          aria-label={`Artifact, ${title}`}
+          aria-label={`${noun}, ${title}`}
           data-markdown-copy={copyMarkdown}
           onClick={() => openArtifactFromHome(home, artifact?.key ?? link.key)}
         >
-          <LibraryBigIcon aria-hidden />
+          <ChipIcon aria-hidden />
           <ContextChipLabel>{title}</ContextChipLabel>
         </ContextChip>
       }
       label={
         artifact
-          ? `Artifact in ${home.projectName} · ${artifact.path}`
-          : `Artifact in ${home.projectName}`
+          ? `${noun} in ${home.projectName} · ${artifact.path}`
+          : `${noun} in ${home.projectName}`
       }
     />
   );

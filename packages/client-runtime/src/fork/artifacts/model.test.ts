@@ -5,12 +5,15 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   ancestorPaths,
   buildFolderTree,
+  byArchivedRecent,
   byRecent,
   csvTable,
   delimiterOf,
   downloadFileName,
+  isArchived,
   isEditedOnDisk,
   matchesQuery,
+  suggestedRestorePath,
   treeOrder,
   viewerLinkKey,
   type ArtifactTreeNode,
@@ -20,7 +23,9 @@ const PROJECT = ProjectId.make("project-model");
 
 function summary(
   path: string,
-  fields: Partial<Pick<ArtifactSummary, "title" | "description" | "kind" | "updatedAt">>,
+  fields: Partial<
+    Pick<ArtifactSummary, "title" | "description" | "kind" | "updatedAt" | "archivedAt">
+  >,
 ): ArtifactSummary {
   return {
     key: `path:${path}`,
@@ -152,5 +157,36 @@ describe("artifact details", () => {
     const wide = Array.from({ length: 31 }, (_, column) => `c${column}`).join(",");
     expect(csvTable(`${wide}\n${wide}\n`).truncated).toBe(true);
     expect(csvTable(`Note\n${"x".repeat(2001)}\n`).truncated).toBe(true);
+  });
+});
+
+describe("archived artifacts", () => {
+  it("tells archived artifacts apart and orders them by when they were archived", () => {
+    const older = summary("a.md", { archivedAt: "2026-12-20T00:00:00Z" });
+    const newer = summary("b.md", { archivedAt: "2026-12-24T00:00:00Z" });
+    expect([isArchived(older), isArchived(summary("c.md", {}))]).toEqual([true, false]);
+    expect(byArchivedRecent([older, newer]).map((item) => item.path)).toEqual(["b.md", "a.md"]);
+  });
+
+  it("suggests a restore path beside the original, keeping the extension", () => {
+    expect(suggestedRestorePath("travel/drive.md")).toBe("travel/drive-restored.md");
+    expect(suggestedRestorePath("travel/companion", "site")).toBe("travel/companion-restored");
+    expect(suggestedRestorePath("travel/v1.2", "site")).toBe("travel/v1.2-restored");
+    expect(suggestedRestorePath("a/b.tar.gz")).toBe("a/b.tar-restored.gz");
+    expect(suggestedRestorePath(".env")).toBe(".env-restored");
+    expect(suggestedRestorePath("notes")).toBe("notes-restored");
+  });
+
+  it("suggests a restore path beside an artifact that now holds a parent folder", () => {
+    expect(suggestedRestorePath("converted-folder/plan.md", "markdown", ["converted-folder"])).toBe(
+      "plan-restored.md",
+    );
+    expect(suggestedRestorePath("a/b/plan.md", "markdown", ["a/b"])).toBe("a/plan-restored.md");
+    expect(suggestedRestorePath("a/b/c/plan.md", "markdown", ["a/b/c", "a/b"])).toBe(
+      "a/plan-restored.md",
+    );
+    expect(suggestedRestorePath("trip/packing.md", "markdown", ["trip/packing.md", "trips"])).toBe(
+      "trip/packing-restored.md",
+    );
   });
 });

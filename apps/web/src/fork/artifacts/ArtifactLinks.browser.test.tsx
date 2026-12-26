@@ -51,6 +51,12 @@ async function setup() {
       content: "# The drive\n",
       untracked: true,
     },
+    {
+      path: "travel/old-route.md",
+      title: "Old route",
+      content: "# Old route\n\n- [ ] Take the coast road\n",
+      archivedAt: "2026-12-24T12:00:00.000Z",
+    },
   ]);
   const client = forkArtifactsEnvironment.provideClient(() => fake.client);
   const registry = AtomRegistry.make();
@@ -64,13 +70,13 @@ async function setup() {
   };
 }
 
-function Thread(props: { readonly registry: AtomRegistry.AtomRegistry }) {
+function Thread(props: { readonly registry: AtomRegistry.AtomRegistry; readonly text?: string }) {
   return (
     <RegistryContext value={props.registry}>
       <ArtifactsHomeContext value={home}>
         <div data-testid="conversation" style={{ height: 320, overflow: "auto" }}>
           <div style={{ height: 1200 }}>Earlier conversation</div>
-          <ChatMarkdown text={REPLY} cwd={undefined} isStreaming={false} />
+          <ChatMarkdown text={props.text ?? REPLY} cwd={undefined} isStreaming={false} />
           <div style={{ height: 1200 }} />
         </div>
         <PromoteToArtifactsButton threadRef={null} attachmentId="att_menu" title="Menu page" />
@@ -109,7 +115,9 @@ describe("t3-artifact links in chat", () => {
     await expect.element(heading("Packing")).toBeVisible();
     expect(library().elements()).toHaveLength(0);
     await expect.element(showLibrary()).toHaveAttribute("aria-pressed", "false");
-    await expect.element(page.getByText("Artifact · Family / travel")).toBeVisible();
+    await expect
+      .element(page.getByText("Artifact · Family / travel", { exact: true }))
+      .toBeVisible();
     await expect.element(page.getByText("travel/packing.md", { exact: true })).toBeVisible();
   });
 
@@ -145,6 +153,121 @@ describe("t3-artifact links in chat", () => {
     const missing = page.getByText("Old plan · missing");
     await expect.element(missing).toBeVisible();
     expect(page.getByRole("button", { name: "Artifact, Old plan" }).elements()).toHaveLength(0);
+  });
+});
+
+describe("t3-artifact links to archived artifacts", () => {
+  const ARCHIVED_REPLY = "We dropped [Old route](t3-artifact://art_travel_old_route_md) for now.";
+  const archivedChip = () => page.getByRole("button", { name: "Archived artifact, Old route" });
+
+  it("checks archived artifacts only when the active library misses", async () => {
+    using env = await setup();
+    await using _screen = await render(
+      <Thread
+        registry={env.registry}
+        text="See [Packing checklist](t3-artifact://art_travel_packing_md)."
+      />,
+    );
+    await expect
+      .element(page.getByRole("button", { name: "Artifact, Packing checklist" }))
+      .toBeVisible();
+    expect(env.fake.callsTo("list")).toHaveLength(1);
+    expect(env.fake.callsTo("list")[0]!.input).not.toHaveProperty("status");
+  });
+
+  it("stays clickable, opens focused and read only, and shows it in Archived", async () => {
+    using env = await setup();
+    await using _screen = await render(<Thread registry={env.registry} text={ARCHIVED_REPLY} />);
+    const chip = archivedChip();
+    await expect.element(chip).toBeVisible();
+    await expect
+      .element(chip)
+      .toHaveAttribute("data-markdown-copy", "[Old route](t3-artifact://art_travel_old_route_md)");
+    expect(page.getByText(/· missing/).elements()).toHaveLength(0);
+    await userEvent.hover(chip);
+    await expect
+      .element(page.getByText("Archived artifact in Family · travel/old-route.md"))
+      .toBeVisible();
+
+    await chip.click();
+    await expect.element(heading("Old route")).toBeVisible();
+    expect(library().elements()).toHaveLength(0);
+    await expect.element(page.getByText("Archived artifact · Family / travel")).toBeVisible();
+    await expect.element(page.getByText(/^Archived .* · Read only$/)).toBeVisible();
+    await expect.element(page.getByText("Take the coast road")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "History" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Restore", exact: true })).toBeVisible();
+    expect(page.getByText(/no longer in Family/).elements()).toHaveLength(0);
+
+    await showLibrary().click();
+    await expect.element(library()).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Active library" })).toBeVisible();
+    await expect
+      .element(library().getByRole("button", { name: /^Old route/ }))
+      .toHaveAttribute("aria-current", "true");
+  });
+
+  it("opens the latest archived artifact a path link names when several held that path", async () => {
+    using env = await setup();
+    env.fake.add({
+      path: "travel/trip.md",
+      title: "First trip plan",
+      content: "# First trip plan\n",
+      archivedAt: "2026-12-20T12:00:00.000Z",
+    });
+    env.fake.add({
+      path: "travel/trip.md",
+      title: "Second trip plan",
+      content: "# Second trip plan\n",
+      archivedAt: "2026-12-24T12:00:00.000Z",
+    });
+    await using _screen = await render(
+      <Thread
+        registry={env.registry}
+        text="The [trip plan](t3-artifact://path%3Atravel%2Ftrip.md) is archived."
+      />,
+    );
+    const chip = page.getByRole("button", { name: "Archived artifact, trip plan" });
+    await userEvent.hover(chip);
+    await expect
+      .element(page.getByText("Archived artifact in Family · travel/trip.md"))
+      .toBeVisible();
+    await chip.click();
+    await expect.element(heading("Second trip plan")).toBeVisible();
+  });
+
+  it("turns back into an ordinary chip once restored", async () => {
+    using env = await setup();
+    await using _screen = await render(
+      <ToastProvider>
+        <Thread registry={env.registry} text={ARCHIVED_REPLY} />
+      </ToastProvider>,
+    );
+    await archivedChip().click();
+    await page.getByRole("button", { name: "Restore", exact: true }).click();
+    await expect.poll(() => env.fake.callsTo("unarchive")).toHaveLength(1);
+    await expect
+      .element(page.getByText("Artifact · Family / travel", { exact: true }))
+      .toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(dialog()).not.toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Artifact, Old route" })).toBeVisible();
+    expect(archivedChip().elements()).toHaveLength(0);
+  });
+
+  it("shows as missing once deleted for good", async () => {
+    using env = await setup();
+    await using _screen = await render(<Thread registry={env.registry} text={ARCHIVED_REPLY} />);
+    await archivedChip().click();
+    await expect.element(heading("Old route")).toBeVisible();
+    await page.getByRole("button", { name: "More actions" }).click();
+    await page.getByRole("menuitem", { name: "Delete permanently…" }).click();
+    await page.getByRole("button", { name: "Delete permanently" }).click();
+    await expect.poll(() => env.fake.callsTo("delete")).toHaveLength(1);
+    await userEvent.keyboard("{Escape}");
+    await expect.element(dialog()).not.toBeInTheDocument();
+    await expect.element(page.getByText("Old route · missing")).toBeVisible();
+    expect(archivedChip().elements()).toHaveLength(0);
   });
 });
 

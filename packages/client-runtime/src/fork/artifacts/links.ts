@@ -44,18 +44,37 @@ export function artifactMarkdownLink(label: string, href: string): string {
   return `[${escapeLabel(label)}](${href})`;
 }
 
+/**
+ * The artifact at `path`: the active one, else the one archived last there, with ties going to the
+ * lowest id, as the server resolves a path.
+ */
+function findArtifactByPath(
+  items: readonly ArtifactSummary[],
+  path: string,
+): ArtifactSummary | null {
+  let latest: ArtifactSummary | null = null;
+  for (const item of items) {
+    if (item.path !== path) continue;
+    if (item.archivedAt === undefined) return item;
+    const later =
+      latest === null ||
+      item.archivedAt > latest.archivedAt! ||
+      (item.archivedAt === latest.archivedAt && item.key < latest.key);
+    if (later) latest = item;
+  }
+  return latest;
+}
+
 export function findArtifactByKey(
   items: readonly ArtifactSummary[],
   key: string,
 ): ArtifactSummary | null {
   if (key.startsWith(PATH_KEY_PREFIX)) {
-    const path = key.slice(PATH_KEY_PREFIX.length).replace(EDGE_SLASHES, "");
-    return items.find((item) => item.path === path) ?? null;
+    return findArtifactByPath(items, key.slice(PATH_KEY_PREFIX.length).replace(EDGE_SLASHES, ""));
   }
   return (
     items.find((item) => item.key === key || item.artifactId === key) ??
-    items.find((item) => item.path === key) ??
-    null
+    findArtifactByPath(items, key)
   );
 }
 

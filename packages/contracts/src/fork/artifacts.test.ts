@@ -87,6 +87,14 @@ describe("artifact schemas", () => {
     expect(decodeListInput({ ...base, limit: 0 })._tag).toBe("Failure");
   });
 
+  it("lists active, archived, or all artifacts and nothing else", () => {
+    const base = { projectId: "family" };
+    for (const status of ["active", "archived", "all"]) {
+      expect(decodeListInput({ ...base, status })._tag).toBe("Success");
+    }
+    expect(decodeListInput({ ...base, status: "deleted" })._tag).toBe("Failure");
+  });
+
   it("accepts a site summary with its file count and entry path", () => {
     const summary = {
       key: "art_1",
@@ -110,6 +118,10 @@ describe("artifact schemas", () => {
     expect(decodeSummary(summary)._tag).toBe("Success");
     expect(decodeSummary({ ...summary, kind: "folder" })._tag).toBe("Failure");
     expect(decodeSummary({ ...summary, revision: null })._tag).toBe("Failure");
+    expect(decodeSummary({ ...summary, archivedAt: "2026-12-25T00:00:00.000Z" })._tag).toBe(
+      "Success",
+    );
+    expect(decodeSummary({ ...summary, archivedAt: null })._tag).toBe("Failure");
   });
 
   it("decodes both changed and present events", () => {
@@ -127,6 +139,9 @@ describe("artifact schemas", () => {
       presentedBy: { kind: "agent", label: "Patrick", threadId: "thread-1" },
       requestedAt: "2026-12-24T00:00:00.000Z",
     };
+    for (const reason of ["archived", "unarchived"]) {
+      expect(decodeEvent({ type: "changed", projectId: "family", reason }).type).toBe("changed");
+    }
     expect(decodeEvent(present)).toEqual(present);
     expect(() => decodeEvent({ ...present, type: "shown" })).toThrow();
   });

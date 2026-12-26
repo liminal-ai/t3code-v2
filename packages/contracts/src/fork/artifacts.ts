@@ -51,6 +51,8 @@ export const ArtifactSummary = Schema.Struct({
   revision: Schema.String,
   /** The thread whose agent or user added the artifact to the library. */
   createdByThreadId: Schema.optionalKey(ThreadId),
+  /** Set while the artifact is archived: hidden from the library, read-only until restored. */
+  archivedAt: Schema.optionalKey(Schema.String),
   viewerPath: Schema.String,
   directPath: Schema.String,
 });
@@ -66,8 +68,13 @@ export type ArtifactSiteFileEntry = typeof ArtifactSiteFileEntry.Type;
 export const ARTIFACT_LIST_DEFAULT_LIMIT = 100;
 const ARTIFACT_LIST_MAX_LIMIT = 500;
 
+export const ArtifactListStatus = Schema.Literals(["active", "archived", "all"]);
+export type ArtifactListStatus = typeof ArtifactListStatus.Type;
+
 export const ArtifactListInput = Schema.Struct({
   projectId: ProjectId,
+  /** Defaults to `active`, which leaves archived artifacts out. */
+  status: Schema.optionalKey(ArtifactListStatus),
   folder: Schema.optionalKey(Schema.String),
   /** Case-insensitive substring of the title, path, or description. */
   query: Schema.optionalKey(Schema.String),
@@ -182,6 +189,22 @@ export const ArtifactDeleteResult = Schema.Struct({
   artifactId: Schema.NullOr(Schema.String),
 });
 export type ArtifactDeleteResult = typeof ArtifactDeleteResult.Type;
+
+export const ArtifactArchiveInput = Schema.Struct({
+  projectId: ProjectId,
+  key: Schema.String,
+  actor: ArtifactActor,
+});
+export type ArtifactArchiveInput = typeof ArtifactArchiveInput.Type;
+
+export const ArtifactUnarchiveInput = Schema.Struct({
+  projectId: ProjectId,
+  key: Schema.String,
+  /** Where to restore it; defaults to the path it had when archived. */
+  toPath: Schema.optionalKey(Schema.String),
+  actor: ArtifactActor,
+});
+export type ArtifactUnarchiveInput = typeof ArtifactUnarchiveInput.Type;
 
 export const ArtifactHistoryInput = Schema.Struct({
   projectId: ProjectId,
@@ -301,6 +324,8 @@ export const ArtifactChangeReason = Schema.Literals([
   "moved",
   "deleted",
   "restored",
+  "archived",
+  "unarchived",
   "promoted",
   "synced",
 ]);
@@ -396,6 +421,8 @@ export const FORK_ARTIFACTS_WS_METHODS = {
   move: "forkArtifacts.move",
   delete: "forkArtifacts.delete",
   restore: "forkArtifacts.restore",
+  archive: "forkArtifacts.archive",
+  unarchive: "forkArtifacts.unarchive",
   promote: "forkArtifacts.promote",
   present: "forkArtifacts.present",
   createRemote: "forkArtifacts.createRemote",
@@ -417,6 +444,8 @@ export const FORK_ARTIFACTS_RPC_SCOPES = {
   [FORK_ARTIFACTS_WS_METHODS.move]: AuthOrchestrationOperateScope,
   [FORK_ARTIFACTS_WS_METHODS.delete]: AuthOrchestrationOperateScope,
   [FORK_ARTIFACTS_WS_METHODS.restore]: AuthOrchestrationOperateScope,
+  [FORK_ARTIFACTS_WS_METHODS.archive]: AuthOrchestrationOperateScope,
+  [FORK_ARTIFACTS_WS_METHODS.unarchive]: AuthOrchestrationOperateScope,
   [FORK_ARTIFACTS_WS_METHODS.promote]: AuthOrchestrationOperateScope,
   [FORK_ARTIFACTS_WS_METHODS.present]: AuthOrchestrationOperateScope,
   [FORK_ARTIFACTS_WS_METHODS.createRemote]: AuthOrchestrationOperateScope,
@@ -477,6 +506,16 @@ export const FORK_ARTIFACTS_RPCS = [
   }),
   Rpc.make(FORK_ARTIFACTS_WS_METHODS.restore, {
     payload: ArtifactRestoreInput,
+    success: ArtifactSummary,
+    error: rpcError,
+  }),
+  Rpc.make(FORK_ARTIFACTS_WS_METHODS.archive, {
+    payload: ArtifactArchiveInput,
+    success: ArtifactSummary,
+    error: rpcError,
+  }),
+  Rpc.make(FORK_ARTIFACTS_WS_METHODS.unarchive, {
+    payload: ArtifactUnarchiveInput,
     success: ArtifactSummary,
     error: rpcError,
   }),

@@ -146,9 +146,19 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
           ),
         );
     const notFound = () => new ArtifactError({ code: "not_found", message: "Not found." });
+    const replace = (input: Record<string, unknown>, next: ArtifactSummary) =>
+      libraries.set(
+        String(input.projectId),
+        (libraries.get(String(input.projectId)) ?? []).map((item) =>
+          item.key === next.key ? next : item,
+        ),
+      );
     const client = {
       [M.list]: answer(M.list, (input) => {
-        const items = libraries.get(String(input.projectId)) ?? [];
+        const status = input.status ?? "active";
+        const items = (libraries.get(String(input.projectId)) ?? []).filter(
+          (item) => status === "all" || (item.archivedAt !== undefined) === (status === "archived"),
+        );
         const size = Math.min(Number(input.limit), fixture.pageSize ?? Infinity);
         const start = input.cursor === undefined ? 0 : Number(input.cursor);
         const end = start + size;
@@ -198,6 +208,28 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
           });
         }
         return artifact;
+      }),
+      [M.archive]: answer(M.archive, (input) => {
+        const artifact = find(input);
+        if (artifact === undefined) return notFound();
+        const archived = { ...artifact, archivedAt: "2026-12-25T12:00:00.000Z" };
+        replace(input, archived);
+        return archived;
+      }),
+      [M.unarchive]: answer(M.unarchive, (input) => {
+        const artifact = find(input);
+        if (artifact === undefined) return notFound();
+        const { archivedAt: _archivedAt, ...active } = artifact;
+        const path = typeof input.toPath === "string" ? input.toPath : artifact.path;
+        const taken = libraries
+          .get(String(input.projectId))
+          ?.some((item) => item.archivedAt === undefined && item.path === path);
+        if (taken) {
+          return new ArtifactError({ code: "already_exists", message: `${path} already exists.` });
+        }
+        const restored = { ...active, path };
+        replace(input, restored);
+        return restored;
       }),
       [M.subscribe]: () =>
         Stream.unwrap(

@@ -93,6 +93,34 @@ export function byRecent<T extends Pick<ArtifactSummary, "updatedAt">>(
   return [...artifacts].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
+export function isArchived(artifact: Pick<ArtifactSummary, "archivedAt">): boolean {
+  return artifact.archivedAt !== undefined;
+}
+
+export function byArchivedRecent<T extends Pick<ArtifactSummary, "archivedAt">>(
+  artifacts: readonly T[],
+): readonly T[] {
+  return [...artifacts].sort((a, b) => (b.archivedAt ?? "").localeCompare(a.archivedAt ?? ""));
+}
+
+/** When an artifact now sits at a parent folder, the suggestion goes beside the highest one. */
+export function suggestedRestorePath(
+  path: string,
+  kind?: ArtifactKind,
+  occupiedPaths: readonly string[] = [],
+): string {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const blocking = occupiedPaths
+    .filter((occupied) => path.startsWith(`${occupied}/`))
+    .sort((a, b) => a.length - b.length)[0];
+  const parent = blocking ?? path;
+  const folder = parent.slice(0, parent.lastIndexOf("/") + 1);
+  const dot = kind === "site" ? -1 : name.lastIndexOf(".");
+  return dot > 0
+    ? `${folder}${name.slice(0, dot)}-restored${name.slice(dot)}`
+    : `${folder}${name}-restored`;
+}
+
 export type ArtifactTreeNode =
   | {
       readonly type: "folder";

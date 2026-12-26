@@ -194,6 +194,64 @@ describe("artifact RPC wiring", () => {
     }).pipe(Effect.provide(makeArtifactStackLayer())),
   );
 
+  it.effect("archives and unarchives over RPC, announcing each change", () =>
+    Effect.gen(function* () {
+      const client = yield* clientWith([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]);
+      const events = yield* client[M.subscribe]({ projectId: FAMILY }).pipe(
+        Stream.take(3),
+        Stream.runCollect,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      expect((yield* client[M.list]({ projectId: FAMILY })).items).toEqual([]);
+      const note = yield* client[M.create]({
+        projectId: FAMILY,
+        path: "trips/packing.md",
+        content: "# Packing\n",
+        actor: PATRICK,
+      });
+      const archived = yield* client[M.archive]({ projectId: FAMILY, key: note.key, actor: LEE });
+      expect([archived.key, archived.path, typeof archived.archivedAt]).toEqual([
+        note.key,
+        "trips/packing.md",
+        "string",
+      ]);
+      expect((yield* client[M.list]({ projectId: FAMILY })).items).toEqual([]);
+      expect(
+        (yield* client[M.list]({ projectId: FAMILY, status: "archived" })).items.map(
+          (item) => item.key,
+        ),
+      ).toEqual([note.key]);
+      const restored = yield* client[M.unarchive]({
+        projectId: FAMILY,
+        key: note.key,
+        toPath: "trips/packing-restored.md",
+        actor: LEE,
+      });
+      expect([restored.path, restored.archivedAt]).toEqual([
+        "trips/packing-restored.md",
+        undefined,
+      ]);
+      const seen = yield* Fiber.join(events);
+      expect(
+        seen.map((event) => (event.type === "changed" ? `${event.reason}:${event.path}` : "")),
+      ).toEqual([
+        "created:trips/packing.md",
+        "archived:trips/packing.md",
+        "unarchived:trips/packing-restored.md",
+      ]);
+
+      const reader = yield* clientWith([AuthOrchestrationReadScope]);
+      for (const method of [M.archive, M.unarchive] as const) {
+        expect(
+          yield* reader[method]({ projectId: FAMILY, key: note.key, actor: LEE }).pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthOrchestrationOperateScope,
+        });
+      }
+    }).pipe(Effect.provide(makeArtifactStackLayer())),
+  );
+
   it.effect("refuses mutations and settings writes to sessions without their scope", () =>
     Effect.gen(function* () {
       const reader = yield* clientWith([AuthOrchestrationReadScope]);

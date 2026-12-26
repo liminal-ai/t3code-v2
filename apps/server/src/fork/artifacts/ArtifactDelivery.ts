@@ -20,10 +20,12 @@ import * as ServerConfig from "../../config.ts";
 import * as ArtifactGit from "./ArtifactGit.ts";
 import {
   SITE_ENTRY,
+  archiveDirForId,
   artifactProjectDir,
   baseNameOf,
   inferMimeType,
   normalizeArtifactRelativePath,
+  parseArchiveStoragePath,
   toStorageError,
 } from "./ArtifactPaths.ts";
 import { ArtifactIdentity, ArtifactService, type ArtifactTarget } from "./ArtifactService.ts";
@@ -187,32 +189,56 @@ const make = Effect.gen(function* () {
       : Option.none<CanonicalPath>();
   });
 
+  const workingJail = Effect.fnUntraced(function* (
+    projectReal: string,
+    artifactPath: string,
+    identity: ArtifactIdentity,
+  ) {
+    const archived = parseArchiveStoragePath(artifactPath);
+    if (archived === null) return Option.some({ base: projectReal, artifactPath });
+    if (!("artifactId" in identity) || identity.artifactId !== archived.artifactId) {
+      return Option.none<{ readonly base: string; readonly artifactPath: string }>();
+    }
+    let base = projectReal;
+    for (const segment of archiveDirForId(archived.artifactId).split("/")) {
+      base = path.join(base, segment);
+      const info = yield* fs.lstat(base).pipe(Effect.option);
+      if (Option.isNone(info) || info.value.type !== "Directory") {
+        return Option.none<{ readonly base: string; readonly artifactPath: string }>();
+      }
+    }
+    return Option.some({ base, artifactPath: archived.inside });
+  });
+
   /**
    * Reads a working-tree file. A file grant's path may not pass through any symlink; a site's
    * folder may not either, and a file in it may link only to another file inside the site.
    */
   const readWorkingFile = Effect.fnUntraced(function* (
     dir: string,
-    siteRoot: string | undefined,
-    relativePath: string,
+    identity: ArtifactIdentity,
+    artifactPath: string,
+    siteSubpath: string | undefined,
   ) {
     const projectReal = yield* realPathOption(dir);
     if (Option.isNone(projectReal)) return Option.none<Uint8Array>();
-    let base = projectReal.value;
-    if (siteRoot !== undefined) {
-      const site = yield* canonicalInside(base, siteRoot);
-      if (Option.isNone(site) || site.value.inside !== siteRoot) return Option.none<Uint8Array>();
-      base = site.value.real;
-    }
-    const file = yield* canonicalInside(base, relativePath);
-    if (Option.isNone(file) || (siteRoot === undefined && file.value.inside !== relativePath)) {
+    const jail = yield* workingJail(projectReal.value, artifactPath, identity);
+    if (Option.isNone(jail)) return Option.none<Uint8Array>();
+    const root = yield* canonicalInside(jail.value.base, jail.value.artifactPath);
+    if (Option.isNone(root) || root.value.inside !== jail.value.artifactPath) {
       return Option.none<Uint8Array>();
     }
+    const file =
+      siteSubpath === undefined ? root : yield* canonicalInside(root.value.real, siteSubpath);
+    if (Option.isNone(file)) return Option.none<Uint8Array>();
     const info = yield* fs.stat(file.value.real).pipe(Effect.option);
     if (Option.isNone(info) || info.value.type !== "File") return Option.none<Uint8Array>();
     return yield* fs
       .readFile(file.value.real)
-      .pipe(Effect.asSome, Effect.mapError(toStorageError(`Could not read ${relativePath}`)));
+      .pipe(
+        Effect.asSome,
+        Effect.mapError(toStorageError(`Could not read ${siteSubpath ?? artifactPath}`)),
+      );
   });
 
   const readAtRevision = (dir: string, repoPath: string, revision: string) =>
@@ -308,9 +334,15 @@ const make = Effect.gen(function* () {
   const siteZip = Effect.fn("ArtifactDelivery.siteZip")(function* (
     projectId: ProjectId,
     artifactPath: string,
+    identity: ArtifactIdentity,
     revision: string | undefined,
   ) {
-    if (revision === undefined) return yield* service.exportSiteZip(projectId, artifactPath);
+    if (revision === undefined) {
+      return yield* service.exportSiteZip(
+        projectId,
+        "artifactId" in identity ? identity.artifactId : artifactPath,
+      );
+    }
     const dir = yield* projectDir(projectId);
     const root = baseNameOf(artifactPath);
     const files = yield* git.listFilesAtRevision(dir, artifactPath, revision);
@@ -334,6 +366,7 @@ const make = Effect.gen(function* () {
     siteZip(
       target.projectId,
       target.artifactPath,
+      target.identity,
       target.source.type === "revision" ? target.source.revision : undefined,
     );
 
@@ -357,25 +390,28 @@ const make = Effect.gen(function* () {
     const download = grant.download === true;
     const artifactPath =
       grant.grantKind === "artifact-file" ? grant.relativePath : grant.siteRootRelativePath;
-    if (
-      grant.revision === undefined &&
-      !(yield* service.holdsIdentity(grant.projectId, artifactPath, grant.identity))
-    ) {
-      return null;
-    }
+    const holds = yield* service.holdsIdentity(grant.projectId, artifactPath, grant.identity, {
+      revision: grant.revision !== undefined,
+    });
+    if (!holds) return null;
 
     if (grant.grantKind === "artifact-file") {
       if (subpath !== grant.entryFileName) return null;
       const bytes =
         grant.revision === undefined
-          ? yield* readWorkingFile(dir.value, undefined, grant.relativePath)
+          ? yield* readWorkingFile(dir.value, grant.identity, grant.relativePath, undefined)
           : yield* readAtRevision(dir.value, grant.relativePath, grant.revision);
       return Option.isNone(bytes) ? null : deliveryFile(grant.relativePath, bytes.value, download);
     }
 
     if (download) {
       if (subpath !== grant.entryFileName) return null;
-      const zip = yield* siteZip(grant.projectId, grant.siteRootRelativePath, grant.revision);
+      const zip = yield* siteZip(
+        grant.projectId,
+        grant.siteRootRelativePath,
+        grant.identity,
+        grant.revision,
+      );
       return {
         bytes: zip.bytes,
         mimeType: "application/zip",
@@ -389,7 +425,7 @@ const make = Effect.gen(function* () {
     const repoPath = `${grant.siteRootRelativePath}/${subpath}`;
     const bytes =
       grant.revision === undefined
-        ? yield* readWorkingFile(dir.value, grant.siteRootRelativePath, subpath)
+        ? yield* readWorkingFile(dir.value, grant.identity, grant.siteRootRelativePath, subpath)
         : yield* readAtRevision(dir.value, repoPath, grant.revision);
     return Option.isNone(bytes) ? null : deliveryFile(repoPath, bytes.value, download);
   });

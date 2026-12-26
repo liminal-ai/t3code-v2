@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import { createAttachmentId } from "../../attachmentStore.ts";
 import * as ServerConfig from "../../config.ts";
@@ -76,6 +77,23 @@ const harness = Effect.gen(function* () {
     runner
       .run({ command: "git", args, cwd: projectDir(projectId) })
       .pipe(Effect.map((result) => decoder.decode(result.stdout).trim()));
+  /** Writes `file` and commits it with plain Git, as an edit made outside T3 would be. */
+  const commitByHand = (file: string, text: string) =>
+    Effect.gen(function* () {
+      yield* writeOutOfBand(file, text);
+      yield* gitText("family", ["add", "-f", "--", file]);
+      yield* gitText("family", [
+        "-c",
+        "user.name=Hand",
+        "-c",
+        "user.email=hand@t3.local",
+        "commit",
+        "-q",
+        "-m",
+        `by hand: ${file}`,
+      ]);
+      return yield* gitText("family", ["rev-parse", "HEAD"]);
+    });
   return {
     service,
     config,
@@ -89,6 +107,7 @@ const harness = Effect.gen(function* () {
     paths,
     writeOutOfBand,
     gitText,
+    commitByHand,
   };
 });
 
@@ -305,7 +324,7 @@ it.effect(
           true,
           true,
           "text/html",
-          { artifactId: created.artifactId },
+          { artifactId: created.artifactId, grantVersion: 0 },
         ]);
         const asset = yield* h.service.resolveArtifactTarget({
           projectId: FAMILY,
@@ -1946,3 +1965,787 @@ it("names the default GitHub repository after the project id, in characters GitH
     `${"a".repeat(89)}-artifacts`,
   );
 });
+
+const archiveFolderOf = (artifactId: string) => `.t3-artifacts/archive/${artifactId}`;
+
+it.effect(
+  "archives a file and a site out of the library, keeps them readable by id, and lists them by status",
+  () =>
+    withService(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const v1 = yield* h.create("travel/drive.md", "# Drive\n\nv1\n");
+        const v2 = yield* h.service.update({
+          projectId: FAMILY,
+          key: v1.key,
+          content: "# Drive\n\nv2\n",
+          actor: LEE,
+        });
+        const companion = yield* h.site("travel/companion", {
+          "index.html": "<title>Companion</title>",
+          "app.js": "console.log(1)",
+        });
+        yield* h.create("notes/keep.md", "# Keep\n");
+        assert(v1.artifactId !== null && companion.artifactId !== null);
+
+        const archived = yield* h.service.archive({ projectId: FAMILY, key: v1.key, actor: LEE });
+        expect(archived).toMatchObject({
+          key: v1.key,
+          path: "travel/drive.md",
+          folder: "travel",
+          title: "Drive",
+          viewerPath: `/artifacts/family/travel/drive.md?id=${v1.artifactId}`,
+        });
+        expect(archived.archivedAt).toMatch(/^\d{4}-\d\d-\d\dT/);
+        expect(yield* h.fs.exists(h.onDisk("family", "travel/drive.md"))).toBe(false);
+        const storage = `${archiveFolderOf(v1.artifactId)}/drive.md`;
+        expect(yield* h.fs.readFileString(h.onDisk("family", storage))).toBe("# Drive\n\nv2\n");
+        expect(yield* h.gitText("family", ["log", "-1", "--format=%B"])).toContain(
+          `Archive travel/drive.md\n\nT3-Actor: user:Lee\nT3-Artifact-Id: ${v1.artifactId}`,
+        );
+        expect(yield* h.gitText("family", ["status", "--porcelain"])).toBe("");
+
+        const site = yield* h.service.archive({
+          projectId: FAMILY,
+          key: "path:travel/companion",
+          actor: LEE,
+        });
+        expect([site.key, site.kind, site.fileCount, site.entryPath]).toEqual([
+          companion.key,
+          "site",
+          2,
+          "travel/companion/index.html",
+        ]);
+
+        expect(h.paths((yield* h.listAll()).items)).toEqual(["notes/keep.md"]);
+        const archivedList = yield* h.service.list({ projectId: FAMILY, status: "archived" });
+        expect(
+          archivedList.items.map((item) => [item.path, item.archivedAt !== undefined]),
+        ).toEqual([
+          ["travel/companion", true],
+          ["travel/drive.md", true],
+        ]);
+        expect(
+          h.paths((yield* h.service.list({ projectId: FAMILY, status: "all" })).items),
+        ).toEqual(["notes/keep.md", "travel/companion", "travel/drive.md"]);
+        const filtered = (filters: { folder?: string; query?: string; kind?: "site" }) =>
+          h.service
+            .list({ projectId: FAMILY, status: "archived", ...filters })
+            .pipe(Effect.map((page) => h.paths(page.items)));
+        expect(yield* filtered({ query: "drive" })).toEqual(["travel/drive.md"]);
+        expect(yield* filtered({ folder: "travel" })).toHaveLength(2);
+        expect(yield* filtered({ kind: "site" })).toEqual(["travel/companion"]);
+
+        const read = yield* h.service.get({ projectId: FAMILY, key: v1.key });
+        expect([read.content, read.artifact.archivedAt]).toEqual([
+          "# Drive\n\nv2\n",
+          archived.archivedAt,
+        ]);
+        const byPath = yield* h.service.get({ projectId: FAMILY, key: "travel/drive.md" });
+        expect(byPath.artifact.key).toBe(v1.key);
+        const old = yield* h.service.get({ projectId: FAMILY, key: v1.key, revision: v1.revision });
+        expect(old.content).toBe("# Drive\n\nv1\n");
+        const history = yield* h.service.history({ projectId: FAMILY, key: v1.key });
+        expect(history.map((entry) => entry.message)).toEqual([
+          "Archive travel/drive.md",
+          "Update travel/drive.md",
+          "Create travel/drive.md",
+        ]);
+        expect(history[1]?.sha).toBe(v2.revision);
+
+        const siteFile = yield* h.service.readSiteFile({
+          projectId: FAMILY,
+          key: companion.key,
+          relativePath: "app.js",
+        });
+        expect(siteFile.content).toBe("console.log(1)");
+        const zip = yield* h.service.exportSiteZip(FAMILY, companion.key);
+        expect(zip.fileName).toBe("companion.zip");
+        expect(
+          (yield* extractZipEntries(zip.bytes, { stripSingleRootDir: false })).map(
+            (entry) => entry.relativePath,
+          ),
+        ).toEqual(["companion/app.js", "companion/index.html"]);
+
+        const fileTarget = yield* h.service.resolveArtifactTarget({
+          projectId: FAMILY,
+          path: "travel/drive.md",
+          artifactId: v1.artifactId,
+        });
+        expect([fileTarget.artifactPath, fileTarget.source.type]).toEqual([storage, "working"]);
+        const assetTarget = yield* h.service.resolveArtifactTarget({
+          projectId: FAMILY,
+          path: "travel/companion/app.js",
+          artifactId: companion.artifactId,
+        });
+        expect(assetTarget.filePath).toBe(
+          `${archiveFolderOf(companion.artifactId)}/companion/app.js`,
+        );
+        expect(
+          yield* codeOf(
+            h.service.resolveArtifactTarget({ projectId: FAMILY, path: "travel/drive.md" }),
+          ),
+        ).toBe("not_found");
+        const oldTarget = yield* h.service.resolveArtifactTarget({
+          projectId: FAMILY,
+          path: "travel/drive.md",
+          artifactId: v1.artifactId,
+          revision: v1.revision,
+        });
+        expect(oldTarget.artifactPath).toBe("travel/drive.md");
+        const archivedIdentity = { artifactId: v1.artifactId, grantVersion: 1 };
+        expect(fileTarget.identity).toEqual(archivedIdentity);
+        expect(yield* h.service.holdsIdentity(FAMILY, storage, archivedIdentity)).toBe(true);
+        expect(yield* h.service.holdsIdentity(FAMILY, storage, { artifactId: v1.artifactId })).toBe(
+          false,
+        );
+        expect(
+          yield* h.service.holdsIdentity(FAMILY, "travel/drive.md", { artifactId: v1.artifactId }),
+        ).toBe(false);
+
+        const refusals = {
+          update: yield* codeOf(
+            h.service.update({ projectId: FAMILY, key: v1.key, content: "x", actor: LEE }),
+          ),
+          move: yield* codeOf(
+            h.service.move({ projectId: FAMILY, key: v1.key, toPath: "moved.md", actor: LEE }),
+          ),
+          moveByPath: yield* codeOf(
+            h.service.move({
+              projectId: FAMILY,
+              key: "travel/drive.md",
+              toPath: "moved.md",
+              actor: LEE,
+            }),
+          ),
+          restore: yield* codeOf(
+            h.service.restore({
+              projectId: FAMILY,
+              key: v1.key,
+              revision: v1.revision,
+              actor: LEE,
+            }),
+          ),
+          archiveAgain: yield* codeOf(
+            h.service.archive({ projectId: FAMILY, key: v1.key, actor: LEE }),
+          ),
+          unarchiveActive: yield* codeOf(
+            h.service.unarchive({ projectId: FAMILY, key: "notes/keep.md", actor: LEE }),
+          ),
+        };
+        expect(refusals).toEqual({
+          update: "invalid_input",
+          move: "invalid_input",
+          moveByPath: "invalid_input",
+          restore: "invalid_input",
+          archiveAgain: "invalid_input",
+          unarchiveActive: "invalid_input",
+        });
+        expect(yield* h.fs.readFileString(h.onDisk("family", storage))).toBe("# Drive\n\nv2\n");
+
+        const restored = yield* h.service.unarchive({ projectId: FAMILY, key: v1.key, actor: LEE });
+        expect([restored.path, restored.key, restored.archivedAt]).toEqual([
+          "travel/drive.md",
+          v1.key,
+          undefined,
+        ]);
+        expect(yield* h.fs.readFileString(h.onDisk("family", "travel/drive.md"))).toBe(
+          "# Drive\n\nv2\n",
+        );
+        expect(yield* h.fs.exists(h.onDisk("family", archiveFolderOf(v1.artifactId)))).toBe(false);
+        expect(yield* h.fs.exists(h.onDisk("family", archiveFolderOf(companion.artifactId)))).toBe(
+          true,
+        );
+        expect(h.paths((yield* h.listAll()).items)).toEqual(["notes/keep.md", "travel/drive.md"]);
+        const after = yield* h.service.history({ projectId: FAMILY, key: v1.key });
+        expect(after.map((entry) => entry.message).slice(0, 2)).toEqual([
+          "Restore travel/drive.md from archive",
+          "Archive travel/drive.md",
+        ]);
+        expect(restored.revision).toBe(after[0]?.sha);
+        const atArchive = yield* h.service.get({
+          projectId: FAMILY,
+          key: v1.key,
+          revision: after[1]?.sha ?? "",
+        });
+        expect(atArchive.content).toBe("# Drive\n\nv2\n");
+        const v1Again = yield* h.service.get({
+          projectId: FAMILY,
+          key: v1.key,
+          revision: v1.revision,
+        });
+        expect(v1Again.content).toBe("# Drive\n\nv1\n");
+        expect(yield* h.gitText("family", ["status", "--porcelain"])).toBe("");
+
+        yield* h.service.unarchive({ projectId: FAMILY, key: companion.key, actor: LEE });
+        expect(yield* h.fs.exists(h.onDisk("family", ".t3-artifacts/archive"))).toBe(false);
+      }),
+    ),
+);
+
+it.effect("archives an untracked file with a fresh id, and refuses plain folders", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      yield* h.writeOutOfBand("loose/notes.md", "# Loose\n");
+      yield* h.create("folder/a.md", "a");
+      const archived = yield* h.service.archive({
+        projectId: FAMILY,
+        key: "path:loose/notes.md",
+        actor: LEE,
+      });
+      assert(archived.artifactId !== null);
+      expect(archived.artifactId).toMatch(/^art_[0-9a-f-]{36}$/);
+      expect([archived.key, archived.path, archived.title]).toEqual([
+        archived.artifactId,
+        "loose/notes.md",
+        "Loose",
+      ]);
+      const meta = JSON.parse(
+        yield* h.fs.readFileString(h.onDisk("family", ".t3-artifacts/meta.json")),
+      );
+      expect(meta.artifacts[archived.artifactId]).toMatchObject({
+        path: "loose/notes.md",
+        archived: { storagePath: `${archiveFolderOf(archived.artifactId)}/notes.md` },
+      });
+
+      expect(
+        yield* codeOf(h.service.archive({ projectId: FAMILY, key: "folder", actor: LEE })),
+      ).toBe("invalid_input");
+      expect(
+        yield* codeOf(h.service.archive({ projectId: FAMILY, key: "missing.md", actor: LEE })),
+      ).toBe("not_found");
+      expect(yield* h.fs.exists(h.onDisk("family", "folder/a.md"))).toBe(true);
+    }),
+  ),
+);
+
+it.effect(
+  "lets a new artifact take an archived one's path, and keeps both archive records apart",
+  () =>
+    withService(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const first = yield* h.create("travel/drive.md", "first");
+        yield* h.service.archive({ projectId: FAMILY, key: first.key, actor: LEE });
+        const second = yield* h.create("travel/drive.md", "second");
+        expect(second.key).not.toBe(first.key);
+        expect((yield* h.service.get({ projectId: FAMILY, key: first.key })).content).toBe("first");
+        expect(
+          (yield* h.service.get({ projectId: FAMILY, key: "path:travel/drive.md" })).artifact.key,
+        ).toBe(second.key);
+        const occupant = yield* h.service.resolveArtifactTarget({
+          projectId: FAMILY,
+          path: "travel/drive.md",
+        });
+        expect(occupant.identity).toEqual({ artifactId: second.artifactId, grantVersion: 0 });
+
+        const collision = yield* h.service
+          .unarchive({ projectId: FAMILY, key: first.key, actor: LEE })
+          .pipe(Effect.flip);
+        expect([collision.code, collision.message]).toEqual([
+          "already_exists",
+          "travel/drive.md already exists. Choose another path to restore.",
+        ]);
+        expect(yield* h.fs.readFileString(h.onDisk("family", "travel/drive.md"))).toBe("second");
+        expect((yield* h.service.get({ projectId: FAMILY, key: first.key })).content).toBe("first");
+
+        yield* TestClock.adjust("1 second");
+        yield* h.service.archive({ projectId: FAMILY, key: second.key, actor: LEE });
+        const pageOne = yield* h.service.list({ projectId: FAMILY, status: "archived", limit: 1 });
+        assert(pageOne.nextCursor !== null);
+        const pageTwo = yield* h.service.list({
+          projectId: FAMILY,
+          status: "archived",
+          limit: 1,
+          cursor: pageOne.nextCursor,
+        });
+        expect(pageTwo.nextCursor).toBeNull();
+        expect(
+          [...pageOne.items, ...pageTwo.items].map((item) => [item.path, item.key]).toSorted(),
+        ).toEqual(
+          [
+            ["travel/drive.md", first.key],
+            ["travel/drive.md", second.key],
+          ].toSorted(),
+        );
+        expect(
+          (yield* h.service.get({ projectId: FAMILY, key: "travel/drive.md" })).artifact.key,
+        ).toBe(second.key);
+
+        const moved = yield* h.service.unarchive({
+          projectId: FAMILY,
+          key: first.key,
+          toPath: "travel/drive-restored.md",
+          actor: LEE,
+        });
+        expect([moved.path, moved.key]).toEqual(["travel/drive-restored.md", first.key]);
+        yield* h.service.unarchive({ projectId: FAMILY, key: "travel/drive.md", actor: LEE });
+        expect(h.paths((yield* h.listAll()).items)).toEqual([
+          "travel/drive-restored.md",
+          "travel/drive.md",
+        ]);
+        expect((yield* h.service.get({ projectId: FAMILY, key: "travel/drive.md" })).content).toBe(
+          "second",
+        );
+        expect((yield* h.service.list({ projectId: FAMILY, status: "archived" })).items).toEqual(
+          [],
+        );
+      }),
+    ),
+);
+
+it.effect("deletes an archived artifact for good, archive folder and all", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const site = yield* h.site("travel/companion", { "index.html": "<p>hi</p>" });
+      assert(site.artifactId !== null);
+      yield* h.service.archive({ projectId: FAMILY, key: site.key, actor: LEE });
+      const deleted = yield* h.service.delete({ projectId: FAMILY, key: site.key, actor: LEE });
+      expect(deleted).toEqual({ deletedPath: "travel/companion", artifactId: site.artifactId });
+      expect(yield* h.fs.exists(h.onDisk("family", archiveFolderOf(site.artifactId)))).toBe(false);
+      expect(yield* codeOf(h.service.get({ projectId: FAMILY, key: site.key }))).toBe("not_found");
+      expect((yield* h.service.list({ projectId: FAMILY, status: "all" })).items).toEqual([]);
+      expect(yield* h.gitText("family", ["log", "-1", "--format=%s"])).toBe(
+        "Delete travel/companion",
+      );
+      expect(yield* h.gitText("family", ["status", "--porcelain"])).toBe("");
+    }),
+  ),
+);
+
+it.effect("never follows an archived artifact out of its own archive folder", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      yield* h.create("notes/secret.md", "TOP-SECRET");
+      const plain = yield* h.create("plain.md", "plain");
+      const other = yield* h.create("other.md", "other");
+      assert(plain.artifactId !== null && other.artifactId !== null);
+      yield* h.service.archive({ projectId: FAMILY, key: plain.key, actor: LEE });
+      yield* h.service.archive({ projectId: FAMILY, key: other.key, actor: LEE });
+      const storage = h.onDisk("family", `${archiveFolderOf(plain.artifactId)}/plain.md`);
+
+      yield* h.fs.remove(storage);
+      yield* h.fs.symlink("../../../notes/secret.md", storage);
+      expect(yield* codeOf(h.service.get({ projectId: FAMILY, key: plain.key }))).toBe(
+        "invalid_path",
+      );
+      expect(
+        yield* codeOf(
+          h.service.resolveArtifactTarget({
+            projectId: FAMILY,
+            path: "plain.md",
+            artifactId: plain.artifactId,
+          }),
+        ),
+      ).toBe("invalid_path");
+      expect(
+        yield* codeOf(h.service.unarchive({ projectId: FAMILY, key: plain.key, actor: LEE })),
+      ).toBe("invalid_path");
+      expect(
+        h.paths((yield* h.service.list({ projectId: FAMILY, status: "archived" })).items),
+      ).toEqual(["other.md"]);
+      expect(yield* h.fs.exists(h.onDisk("family", "plain.md"))).toBe(false);
+
+      yield* h.fs.remove(storage);
+      yield* h.fs.writeFileString(storage, "plain");
+      const folder = h.onDisk("family", archiveFolderOf(plain.artifactId));
+      yield* h.fs.rename(folder, `${folder}-real`);
+      yield* h.fs.symlink(`${plain.artifactId}-real`, folder);
+      expect(yield* codeOf(h.service.get({ projectId: FAMILY, key: plain.key }))).toBe(
+        "invalid_path",
+      );
+      yield* h.fs.remove(folder);
+      yield* h.fs.rename(`${folder}-real`, folder);
+      expect((yield* h.service.get({ projectId: FAMILY, key: plain.key })).content).toBe("plain");
+
+      const metaFile = h.onDisk("family", ".t3-artifacts/meta.json");
+      const original = yield* h.fs.readFileString(metaFile);
+      for (const storagePath of [
+        "notes/secret.md",
+        ".t3-artifacts/meta.json",
+        `${archiveFolderOf(other.artifactId)}/other.md`,
+        `${archiveFolderOf(plain.artifactId)}/../${other.artifactId}/other.md`,
+      ]) {
+        const meta = JSON.parse(original);
+        meta.artifacts[plain.artifactId].archived.storagePath = storagePath;
+        yield* h.fs.writeFileString(metaFile, JSON.stringify(meta));
+        expect({
+          storagePath,
+          get: yield* codeOf(h.service.get({ projectId: FAMILY, key: plain.key })),
+        }).toEqual({ storagePath, get: "invalid_path" });
+      }
+      yield* h.fs.writeFileString(metaFile, original);
+    }),
+  ),
+);
+
+it.effect("follows a link made before a move to the artifact once it is archived", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const made = yield* h.site("drafts/companion", { "index.html": "<p>hi</p>", "a.css": "a" });
+      assert(made.artifactId !== null);
+      yield* h.service.move({
+        projectId: FAMILY,
+        key: made.key,
+        toPath: "travel/companion",
+        actor: LEE,
+      });
+      yield* h.service.archive({ projectId: FAMILY, key: made.key, actor: LEE });
+      const target = yield* h.service.resolveArtifactTarget({
+        projectId: FAMILY,
+        path: "drafts/companion/a.css",
+        artifactId: made.artifactId,
+      });
+      expect([target.filePath, target.isSite, target.isSiteRoot]).toEqual([
+        `${archiveFolderOf(made.artifactId)}/companion/a.css`,
+        true,
+        false,
+      ]);
+      expect(
+        yield* codeOf(
+          h.service.resolveArtifactTarget({ projectId: FAMILY, path: "drafts/companion" }),
+        ),
+      ).toBe("not_found");
+    }),
+  ),
+);
+
+it.effect(
+  "an archived artifact's history follows its archive folder, not a new file at its old path",
+  () =>
+    withService(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const plan = yield* h.create("notes/plan.md", "# Plan\n");
+        assert(plan.artifactId !== null);
+        yield* h.service.archive({ projectId: FAMILY, key: plan.key, actor: LEE });
+        const archivedEdit = yield* h.commitByHand(
+          `${archiveFolderOf(plan.artifactId)}/plan.md`,
+          "# Plan\n\nedited in the archive\n",
+        );
+        const replacement = yield* h.commitByHand("notes/plan.md", "# Someone else's plan\n");
+
+        const shas = yield* shasOf(h.service, plan.key);
+        expect(shas[0]).toBe(archivedEdit);
+        expect(shas).not.toContain(replacement);
+        expect((yield* h.service.get({ projectId: FAMILY, key: plan.key })).revision).toBe(
+          archivedEdit,
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "history follows an artifact through every path it was stored at, and no later occupant",
+  () =>
+    withService(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const packing = yield* h.create("trip/packing.md", "# Packing\n");
+        assert(packing.artifactId !== null);
+        yield* h.service.update({
+          projectId: FAMILY,
+          key: packing.key,
+          content: "# Packing\n\n- hat\n",
+          actor: LEE,
+        });
+        const preArchive = yield* h.commitByHand("trip/packing.md", "# Packing\n\n- hat\n- sun\n");
+        expect((yield* shasOf(h.service, packing.key))[0]).toBe(preArchive);
+
+        yield* h.service.archive({ projectId: FAMILY, key: packing.key, actor: LEE });
+        expect(yield* shasOf(h.service, packing.key)).toContain(preArchive);
+        expect(
+          (yield* h.service.get({ projectId: FAMILY, key: packing.key, revision: preArchive }))
+            .content,
+        ).toBe("# Packing\n\n- hat\n- sun\n");
+        const whileArchived = yield* h.commitByHand(
+          `${archiveFolderOf(packing.artifactId)}/packing.md`,
+          "# Packing\n\nedited in the archive\n",
+        );
+        expect((yield* shasOf(h.service, packing.key))[0]).toBe(whileArchived);
+
+        const replacement = yield* h.create("trip/packing.md", "# Other\n");
+        const replacementEdit = yield* h.commitByHand("trip/packing.md", "# Other\n\nmore\n");
+        expect(yield* shasOf(h.service, packing.key)).not.toContain(replacementEdit);
+        expect((yield* shasOf(h.service, replacement.key))[0]).toBe(replacementEdit);
+
+        yield* h.service.unarchive({
+          projectId: FAMILY,
+          key: packing.key,
+          toPath: "trip/packing-restored.md",
+          actor: LEE,
+        });
+        const postRestore = yield* h.commitByHand(
+          "trip/packing-restored.md",
+          "# Packing\n\nback\n",
+        );
+        const shas = yield* shasOf(h.service, packing.key);
+        expect(shas[0]).toBe(postRestore);
+        expect(shas).toEqual(expect.arrayContaining([preArchive, whileArchived, postRestore]));
+        expect(shas).not.toContain(replacementEdit);
+        expect((yield* h.service.get({ projectId: FAMILY, key: packing.key })).revision).toBe(
+          postRestore,
+        );
+      }),
+    ),
+);
+
+it.effect("a plain folder at an archived artifact's old path leaves path keys to the archive", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const plan = yield* h.create("day-plan.md", "# Day plan\n");
+      yield* h.service.archive({ projectId: FAMILY, key: plan.key, actor: LEE });
+      yield* h.create("day-plan.md/notes.md", "# Notes\n");
+
+      for (const key of ["day-plan.md", "path:day-plan.md"]) {
+        const read = yield* h.service.get({ projectId: FAMILY, key });
+        expect({ key, found: read.artifact.key, content: read.content }).toEqual({
+          key,
+          found: plan.key,
+          content: "# Day plan\n",
+        });
+        const history = yield* h.service.history({ projectId: FAMILY, key });
+        expect(history[0]?.message).toBe("Archive day-plan.md");
+      }
+      expect(
+        yield* codeOf(h.service.unarchive({ projectId: FAMILY, key: "day-plan.md", actor: LEE })),
+      ).toBe("already_exists");
+      const refusal = yield* h.service
+        .archive({ projectId: FAMILY, key: "day-plan.md", actor: LEE })
+        .pipe(Effect.flip);
+      expect([refusal.code, refusal.message]).toEqual([
+        "invalid_input",
+        "day-plan.md is a folder; archive the artifacts in it one by one.",
+      ]);
+
+      const moved = yield* h.service.move({
+        projectId: FAMILY,
+        key: "day-plan.md",
+        toPath: "day-plans",
+        actor: LEE,
+      });
+      expect([moved.fromPath, moved.toPath, moved.moved.map((item) => item.toPath)]).toEqual([
+        "day-plan.md",
+        "day-plans",
+        ["day-plans/notes.md"],
+      ]);
+      const stillArchived = yield* h.service.get({ projectId: FAMILY, key: plan.key });
+      expect([stillArchived.artifact.path, stillArchived.artifact.archivedAt]).toEqual([
+        "day-plan.md",
+        expect.any(String),
+      ]);
+      yield* h.create("day-plan.md/again.md", "# Again\n");
+      const restored = yield* h.service.unarchive({
+        projectId: FAMILY,
+        key: "day-plan.md",
+        toPath: "day-plan-restored.md",
+        actor: LEE,
+      });
+      expect([restored.key, restored.path]).toEqual([plan.key, "day-plan-restored.md"]);
+    }),
+  ),
+);
+
+it.effect("never lets an archived artifact link to the manifest, Git, or another archive", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const plain = yield* h.create("plain.md", "plain");
+      const other = yield* h.create("other.md", "other");
+      assert(plain.artifactId !== null && other.artifactId !== null);
+      yield* h.service.archive({ projectId: FAMILY, key: plain.key, actor: LEE });
+      yield* h.service.archive({ projectId: FAMILY, key: other.key, actor: LEE });
+      const storage = h.onDisk("family", `${archiveFolderOf(plain.artifactId)}/plain.md`);
+      for (const link of [
+        "../../meta.json",
+        "../../../.git/HEAD",
+        `../${other.artifactId}/other.md`,
+      ]) {
+        yield* h.fs.remove(storage);
+        yield* h.fs.symlink(link, storage);
+        expect({
+          link,
+          get: yield* codeOf(h.service.get({ projectId: FAMILY, key: plain.key })),
+          target: yield* codeOf(
+            h.service.resolveArtifactTarget({
+              projectId: FAMILY,
+              path: "plain.md",
+              artifactId: plain.artifactId,
+            }),
+          ),
+        }).toEqual({ link, get: "invalid_path", target: "invalid_path" });
+      }
+    }),
+  ),
+);
+
+it.effect("keeps an untracked file's earlier commits once archiving gives it an id", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      yield* h.create("keep.md", "# Keep\n");
+      const c1 = yield* h.commitByHand("loose.md", "# Loose\n\none\n");
+      const c2 = yield* h.commitByHand("loose.md", "# Loose\n\ntwo\n");
+      const archived = yield* h.service.archive({
+        projectId: FAMILY,
+        key: "loose.md",
+        actor: LEE,
+      });
+      const c3 = (yield* shasOf(h.service, archived.key))[0];
+      expect(yield* shasOf(h.service, archived.key)).toEqual([c3, c2, c1]);
+      const contentAt = (revision: string) =>
+        h.service
+          .get({ projectId: FAMILY, key: archived.key, revision })
+          .pipe(Effect.map((read) => read.content));
+      expect(yield* contentAt(c2)).toBe("# Loose\n\ntwo\n");
+      expect(yield* contentAt(c1)).toBe("# Loose\n\none\n");
+
+      const restored = yield* h.service.unarchive({
+        projectId: FAMILY,
+        key: archived.key,
+        actor: LEE,
+      });
+      expect(yield* shasOf(h.service, archived.key)).toEqual([restored.revision, c3, c2, c1]);
+      expect(yield* contentAt(c1)).toBe("# Loose\n\none\n");
+
+      yield* h.service.archive({ projectId: FAMILY, key: archived.key, actor: LEE });
+      yield* h.create("loose.md", "# Taken\n");
+      const collision = yield* h.service.unarchive({
+        projectId: FAMILY,
+        key: archived.key,
+        toPath: "loose-restored.md",
+        actor: LEE,
+      });
+      const shas = yield* shasOf(h.service, archived.key);
+      expect(shas[0]).toBe(collision.revision);
+      expect(shas.slice(-3)).toEqual([c3, c2, c1]);
+      expect(yield* contentAt(c1)).toBe("# Loose\n\none\n");
+    }),
+  ),
+);
+
+it.effect("adopting an untracked file never takes an earlier, deleted artifact's commits", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const old = yield* h.create("loose.md", "# Old\n");
+      yield* h.service.delete({ projectId: FAMILY, key: old.key, actor: LEE });
+      const oldShas = yield* h.gitText("family", ["log", "--format=%H"]);
+      const c1 = yield* h.commitByHand("loose.md", "# New\n");
+      const adopted = yield* h.service.update({
+        projectId: FAMILY,
+        key: "loose.md",
+        content: "# New\n\nedited\n",
+        actor: LEE,
+      });
+      expect(yield* shasOf(h.service, adopted.key)).toEqual([adopted.revision, c1]);
+      for (const sha of oldShas.split("\n")) {
+        expect({
+          sha,
+          code: yield* codeOf(
+            h.service.get({ projectId: FAMILY, key: adopted.key, revision: sha }),
+          ),
+        }).toEqual({ sha, code: "not_found" });
+      }
+
+      const moved = yield* h.commitByHand("drafts/plan.md", "# Plan\n");
+      yield* h.service.move({
+        projectId: FAMILY,
+        key: "drafts/plan.md",
+        toPath: "plans/plan.md",
+        actor: LEE,
+      });
+      const plan = yield* h.service.get({ projectId: FAMILY, key: "plans/plan.md" });
+      expect((yield* shasOf(h.service, plan.artifact.key)).at(-1)).toBe(moved);
+
+      const fresh = yield* h.create("again.md", "# Again\n");
+      yield* h.service.delete({ projectId: FAMILY, key: fresh.key, actor: LEE });
+      const reborn = yield* h.create("again.md", "# Reborn\n");
+      expect(yield* shasOf(h.service, reborn.key)).toEqual([reborn.revision]);
+      const meta = JSON.parse(
+        yield* h.fs.readFileString(h.onDisk("family", ".t3-artifacts/meta.json")),
+      );
+      expect(meta.artifacts[reborn.key].adoptedFrom).toBeUndefined();
+      expect(meta.artifacts[adopted.key].adoptedFrom).toBe("loose.md");
+    }),
+  ),
+);
+
+it.effect(
+  "a site made at an archived artifact's old folder never hides it or blocks a choice",
+  () =>
+    withService(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const plan = yield* h.create("converted-folder/plan.md", "# Plan\n");
+        yield* h.service.archive({ projectId: FAMILY, key: plan.key, actor: LEE });
+        yield* h.fs.remove(h.onDisk("family", "converted-folder"), { recursive: true });
+        yield* h.site("converted-folder", { "index.html": "<p>site</p>", "app.js": "1" });
+
+        for (const key of ["converted-folder/plan.md", "path:converted-folder/plan.md"]) {
+          const read = yield* h.service.get({ projectId: FAMILY, key });
+          expect({ key, found: read.artifact.key }).toEqual({ key, found: plan.key });
+          expect((yield* h.service.history({ projectId: FAMILY, key }))[0]?.message).toBe(
+            "Archive converted-folder/plan.md",
+          );
+        }
+        expect(
+          yield* codeOf(h.service.get({ projectId: FAMILY, key: "converted-folder/app.js" })),
+        ).toBe("invalid_path");
+        expect(
+          yield* codeOf(
+            h.service.archive({ projectId: FAMILY, key: "converted-folder/plan.md", actor: LEE }),
+          ),
+        ).toBe("invalid_input");
+        const blocked = yield* h.service
+          .unarchive({ projectId: FAMILY, key: plan.key, actor: LEE })
+          .pipe(Effect.flip);
+        expect([blocked.code, blocked.message]).toEqual([
+          "already_exists",
+          "converted-folder/plan.md cannot be restored because converted-folder is now a site. Choose another path to restore.",
+        ]);
+        const restored = yield* h.service.unarchive({
+          projectId: FAMILY,
+          key: plan.key,
+          toPath: "plan-restored.md",
+          actor: LEE,
+        });
+        expect([restored.key, restored.path]).toEqual([plan.key, "plan-restored.md"]);
+      }),
+    ),
+);
+
+it.effect("an adopted file keeps a folder move made for a sibling artifact", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      yield* h.create("mix/tracked.md", "# Tracked\n");
+      yield* h.commitByHand("mix/loose.md", "# Loose\n");
+      yield* h.service.move({ projectId: FAMILY, key: "mix", toPath: "moved-mix", actor: LEE });
+      const moveSha = yield* h.gitText("family", ["rev-parse", "HEAD"]);
+      expect(yield* shasOf(h.service, "moved-mix/loose.md")).toContain(moveSha);
+      const contentAt = (key: string, revision: string) =>
+        h.service
+          .get({ projectId: FAMILY, key, revision })
+          .pipe(Effect.map((read) => read.content));
+      expect(yield* contentAt("moved-mix/loose.md", moveSha)).toBe("# Loose\n");
+
+      const archived = yield* h.service.archive({
+        projectId: FAMILY,
+        key: "moved-mix/loose.md",
+        actor: LEE,
+      });
+      expect(yield* shasOf(h.service, archived.key)).toContain(moveSha);
+      expect(yield* contentAt(archived.key, moveSha)).toBe("# Loose\n");
+
+      yield* h.service.unarchive({ projectId: FAMILY, key: archived.key, actor: LEE });
+      expect(yield* shasOf(h.service, archived.key)).toContain(moveSha);
+      expect(yield* contentAt(archived.key, moveSha)).toBe("# Loose\n");
+    }),
+  ),
+);

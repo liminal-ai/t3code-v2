@@ -106,6 +106,8 @@ export type T3McpToolSummaryAction =
   | "artifact-move"
   | "artifact-delete"
   | "artifact-restore"
+  | "artifact-archive"
+  | "artifact-unarchive"
   | "artifact-show";
 
 export interface T3McpToolDefinition {
@@ -510,6 +512,11 @@ const T3_MCP_TOOL_DEFINITIONS = {
   artifact_move: tool(["Move", "Moving", "Moved", "an artifact"], "artifact-move"),
   artifact_delete: tool(["Delete", "Deleting", "Deleted", "an artifact"], "artifact-delete"),
   artifact_restore: tool(["Restore", "Restoring", "Restored", "an artifact"], "artifact-restore"),
+  artifact_archive: tool(["Archive", "Archiving", "Archived", "an artifact"], "artifact-archive"),
+  artifact_unarchive: tool(
+    ["Unarchive", "Unarchiving", "Unarchived", "an artifact"],
+    "artifact-unarchive",
+  ),
   artifact_show: tool(["Show", "Showing", "Showed", "an artifact"], "artifact-show"),
 } satisfies Record<string, T3McpToolDefinition>;
 
@@ -599,7 +606,13 @@ const ACTION_TOOLS: Readonly<Record<string, (action: string) => string | undefin
   artifact_write: (action) =>
     ({ create: "artifact_create", update: "artifact_update", promote: "artifact_promote" })[action],
   artifact_manage: (action) =>
-    ({ move: "artifact_move", delete: "artifact_delete", restore: "artifact_restore" })[action],
+    ({
+      move: "artifact_move",
+      delete: "artifact_delete",
+      restore: "artifact_restore",
+      archive: "artifact_archive",
+      unarchive: "artifact_unarchive",
+    })[action],
 };
 
 /** Pass the call's input so an action tool resolves to the labels and summary of its action. */

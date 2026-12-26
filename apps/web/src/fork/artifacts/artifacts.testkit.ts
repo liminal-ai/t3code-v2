@@ -42,6 +42,7 @@ export interface FakeArtifactSeed {
   readonly untracked?: boolean;
   /** Reads answer as a preview of a file too large to send whole. */
   readonly truncated?: boolean;
+  readonly archivedAt?: string;
 }
 
 interface Stored {
@@ -70,12 +71,18 @@ function makeSummary(
   projectId: ProjectId,
   seed: FakeArtifactSeed,
   revision: string,
+  taken: (id: string) => boolean,
 ): ArtifactSummary {
   const folder = seed.path.split("/").slice(0, -1).join("/");
   const name = seed.path.split("/").at(-1)!;
   const match = KINDS.find(([pattern]) => pattern.test(name));
   const kind: ArtifactKind = seed.siteFiles ? "site" : (match?.[1] ?? "binary");
-  const artifactId = seed.untracked ? null : idFor(seed.path);
+  const pathId = idFor(seed.path);
+  const artifactId = seed.untracked
+    ? null
+    : taken(pathId)
+      ? `${pathId}_${revision.slice(0, 7)}`
+      : pathId;
   return {
     key: artifactId ?? `path:${seed.path}`,
     artifactId,
@@ -89,6 +96,7 @@ function makeSummary(
     sizeBytes: (seed.content ?? "").length,
     ...(seed.siteFiles ? { fileCount: Object.keys(seed.siteFiles).length } : {}),
     updatedAt: seed.updatedAt ?? "2026-12-20T12:00:00.000Z",
+    ...(seed.archivedAt === undefined ? {} : { archivedAt: seed.archivedAt }),
     revision,
     viewerPath: artifactViewerPath(projectId, seed.path, artifactId),
     directPath: artifactDirectPath(projectId, seed.path, artifactId),
@@ -114,7 +122,7 @@ export function createFakeArtifactsClient(
   };
   const add = (seed: FakeArtifactSeed) => {
     const revision = seed.revision ?? nextRevision();
-    const summary = makeSummary(projectId, seed, revision);
+    const summary = makeSummary(projectId, seed, revision, (id) => store.has(id));
     store.set(summary.key, {
       summary,
       content: seed.content,
@@ -138,7 +146,10 @@ export function createFakeArtifactsClient(
   const find = (key: string): Stored => {
     const path = key.startsWith("path:") ? key.slice(5) : key;
     const found =
-      store.get(key) ?? [...store.values()].find((entry) => entry.summary.path === path);
+      store.get(key) ??
+      [...store.values()].find(
+        (entry) => entry.summary.archivedAt === undefined && entry.summary.path === path,
+      );
     if (!found)
       throw new ArtifactRequestError({ code: "not_found", message: `No artifact ${key}.` });
     return found;
@@ -188,9 +199,15 @@ export function createFakeArtifactsClient(
     }));
 
   const client: ForkArtifactsClient = {
-    list: (inputProjectId) =>
-      record("list", { projectId: inputProjectId }, () => {
-        const items = [...store.values()].map((entry) => entry.summary);
+    list: (inputProjectId, options) =>
+      record("list", { projectId: inputProjectId, ...options }, () => {
+        const status = options?.status ?? "active";
+        const items = [...store.values()]
+          .map((entry) => entry.summary)
+          .filter(
+            (item) =>
+              status === "all" || (item.archivedAt !== undefined) === (status === "archived"),
+          );
         return { items, nextCursor: null, totalCount: items.length };
       }),
     get: (input) =>
@@ -222,7 +239,11 @@ export function createFakeArtifactsClient(
       }),
     create: (input) =>
       record("create", input, () => {
-        if ([...store.values()].some((entry) => entry.summary.path === input.path)) {
+        if (
+          [...store.values()].some(
+            (entry) => entry.summary.archivedAt === undefined && entry.summary.path === input.path,
+          )
+        ) {
           throw new ArtifactRequestError({
             code: "already_exists",
             message: `${input.path} exists.`,
@@ -287,6 +308,32 @@ export function createFakeArtifactsClient(
           `Restore ${input.revision.slice(0, 7)}`,
           entry.versions.get(input.revision),
         );
+      }),
+    archive: (input) =>
+      record("archive", input, () => {
+        const entry = find(input.key);
+        entry.summary = { ...entry.summary, archivedAt: new Date().toISOString() };
+        return commit(entry, `Archive ${entry.summary.path}`, entry.content);
+      }),
+    unarchive: (input) =>
+      record("unarchive", input, () => {
+        const entry = find(input.key);
+        const path = input.toPath ?? entry.summary.path;
+        if (
+          [...store.values()].some(
+            (other) =>
+              other.summary.archivedAt === undefined &&
+              (other.summary.path === path || path.startsWith(`${other.summary.path}/`)),
+          )
+        ) {
+          throw new ArtifactRequestError({
+            code: "already_exists",
+            message: `${path} already exists. Choose another path to restore.`,
+          });
+        }
+        const { archivedAt: _archivedAt, ...active } = entry.summary;
+        entry.summary = { ...active, path, folder: path.split("/").slice(0, -1).join("/") };
+        return commit(entry, `Restore ${path} from archive`, entry.content);
       }),
     promote: (input) =>
       record("promote", input, () =>
@@ -358,5 +405,6 @@ export function createFakeArtifactsClient(
       entry.summary = { ...entry.summary, revision, sizeBytes: content.length };
     },
     summary: (key: string) => find(key).summary,
+    add,
   };
 }

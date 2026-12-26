@@ -7,6 +7,7 @@ import type { ReactNode } from "react";
 import { describe, expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
+import { ToastProvider } from "~/components/ui/toast";
 import { render } from "../../../test/render";
 import {
   createFakeArtifactsClient,
@@ -97,6 +98,9 @@ const moreActions = () => page.getByRole("button", { name: "More actions" });
 const library = () => page.getByRole("complementary", { name: "Artifact library" });
 const showLibrary = () => page.getByRole("button", { name: "Show library" });
 const hideLibrary = () => page.getByRole("button", { name: "Hide library" });
+const archivedRow = () => library().getByRole("button", { name: /^Archived\s?\d+$/ });
+const activeLists = (fake: ReturnType<typeof createFakeArtifactsClient>) =>
+  fake.callsTo("list").filter((call) => (call.input as { status?: string }).status !== "archived");
 
 function openLibrary(artifactKey: string | null = null, threadTitle = "Patrick") {
   openArtifacts({ ...home, threadTitle, artifactKey, presentedBy: null });
@@ -461,7 +465,7 @@ describe("files edited on disk outside T3", () => {
     await expect.element(heading("Grocery list")).toBeVisible();
     await expect.element(task("Milk")).toBeVisible();
     expect(page.getByText("Edited on disk").elements()).toHaveLength(0);
-    expect(env.fake.callsTo("list")).toHaveLength(1);
+    expect(activeLists(env.fake)).toHaveLength(1);
 
     await userEvent.keyboard("{Escape}");
     await expect.element(dialog()).not.toBeInTheDocument();
@@ -470,7 +474,7 @@ describe("files edited on disk outside T3", () => {
     openLibrary(GROCERIES);
     await expect.element(task("Bread")).toBeVisible();
     await expect.element(page.getByText("Edited on disk")).toBeVisible();
-    expect(env.fake.callsTo("list")).toHaveLength(2);
+    expect(activeLists(env.fake)).toHaveLength(2);
   });
 
   it("shows the disk edit on first open after the thread's artifacts row loaded the library", async () => {
@@ -883,6 +887,297 @@ describe("adding and changing artifacts", () => {
     expect(env.fake.callsTo("syncRemote")[0]!.input).toMatchObject({ direction: "push" });
     await page.getByRole("button", { name: "Disconnect" }).click();
     await expect.element(page.getByText("Not backed up. Everything stays local.")).toBeVisible();
+  });
+});
+
+describe("archiving", () => {
+  const GROCERIES = "art_groceries_md";
+
+  async function archiveGroceries() {
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await moreActions().click();
+    await page.getByRole("menuitem", { name: "Archive", exact: true }).click();
+    await expect.element(heading("Grocery list")).not.toBeInTheDocument();
+  }
+
+  it("archives from the menu, leaves the active library, and undoes from the toast", async () => {
+    using env = await setup();
+    await using _screen = await render(
+      env.wrap(
+        <ToastProvider>
+          <ChatWithLibrary />
+        </ToastProvider>,
+      ),
+    );
+    const row = page.getByTestId("thread-details-artifacts-row");
+    await expect.element(row).toHaveTextContent("Artifacts8");
+    browseLibrary(GROCERIES);
+    await expect.element(page.getByText("8 artifacts")).toBeVisible();
+    expect(archivedRow().elements()).toHaveLength(0);
+    await moreActions().click();
+    await expect.element(page.getByRole("menuitem", { name: "Copy link" })).toBeVisible();
+    const items = page
+      .getByRole("menuitem")
+      .elements()
+      .map((item) => item.textContent);
+    expect(items.indexOf("Archive")).toBe(items.indexOf("Delete from project…") - 1);
+    await page.getByRole("menuitem", { name: "Archive", exact: true }).click();
+    await expect.poll(() => env.fake.callsTo("archive")).toHaveLength(1);
+    expect(env.fake.callsTo("archive")[0]!.input).toMatchObject({
+      key: GROCERIES,
+      actor: { kind: "user", threadId: PATRICK },
+    });
+
+    await expect.element(page.getByText("Archived Grocery list")).toBeVisible();
+    await expect.element(page.getByText("Kept in Archived. Links still open it.")).toBeVisible();
+    await expect.element(page.getByText("7 artifacts")).toBeVisible();
+    await expect.element(heading("Trip Companion")).toBeVisible();
+    expect(rows()).not.toContain("Grocery list");
+    await page.getByRole("button", { name: "Recent" }).click();
+    expect(rows()).not.toContain("Grocery list");
+    await expect.element(row).toHaveTextContent("Artifacts7");
+    await expect.element(archivedRow()).toHaveTextContent("Archived1");
+
+    await page.getByRole("button", { name: "Undo" }).click();
+    await expect.poll(() => env.fake.callsTo("unarchive")).toHaveLength(1);
+    expect(env.fake.callsTo("unarchive")[0]!.input).not.toHaveProperty("toPath");
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await expect.element(page.getByText("8 artifacts")).toBeVisible();
+    expect(rows()).toContain("Grocery list");
+    await expect.element(archivedRow()).not.toBeInTheDocument();
+    await expect.element(row).toHaveTextContent("Artifacts8");
+  });
+
+  it("keeps it out of the library after reopening and reads it from Archived, read only", async () => {
+    using env = await setup();
+    env.fake.editElsewhere(GROCERIES, "- [ ] Milk\n- [ ] Eggs\n- [ ] Bread\n");
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    browseLibrary(GROCERIES);
+    await archiveGroceries();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(dialog()).not.toBeInTheDocument();
+
+    openLibrary();
+    await expect.element(page.getByText("7 artifacts")).toBeVisible();
+    expect(rows()).not.toContain("Grocery list");
+    await archivedRow().click();
+    await expect.element(page.getByText("1 archived")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Active library" })).toBeVisible();
+    await expect.element(page.getByLabelText("Find an archived artifact")).toBeVisible();
+    expect(page.getByRole("button", { name: "New or upload" }).elements()).toHaveLength(0);
+    expect(rows()).toEqual(["Grocery list"]);
+    expect(
+      library()
+        .getByRole("button", { name: /^Grocery list/ })
+        .element().textContent,
+    ).toBe("Grocery listgroceries.md · just now");
+
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await expect.element(page.getByText("Archived artifact · Family")).toBeVisible();
+    await expect.element(page.getByText("Archived just now · Read only")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Restore", exact: true })).toBeVisible();
+    await expect.element(task("Bread")).toBeDisabled();
+    expect(page.getByRole("button", { name: "Edit" }).elements()).toHaveLength(0);
+    await task("Bread").click({ force: true });
+    await expect.element(task("Bread")).not.toBeChecked();
+    expect(env.fake.callsTo("update")).toHaveLength(0);
+
+    await moreActions().click();
+    await expect.element(page.getByRole("menuitem", { name: "Copy link" })).toBeVisible();
+    const items = page
+      .getByRole("menuitem")
+      .elements()
+      .map((item) => item.textContent);
+    expect(items).toEqual([
+      "Restore to library",
+      "Download",
+      "Open direct link",
+      "Copy link",
+      "GitHub backup",
+      "Delete permanently…",
+    ]);
+    await userEvent.keyboard("{Escape}");
+
+    await page.getByRole("button", { name: "History" }).click();
+    await expect
+      .element(page.getByRole("button", { name: /Archive groceries\.md · Current/ }))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: /Edited elsewhere/ })).toBeVisible();
+    await page.getByRole("button", { name: /Create groceries\.md/ }).click();
+    await expect.element(page.getByText(/Viewing/)).toBeVisible();
+    expect(task("Bread").elements()).toHaveLength(0);
+    expect(page.getByRole("button", { name: "Restore this version" }).elements()).toHaveLength(0);
+    await page.getByRole("button", { name: "Back to archived version" }).click();
+    await expect.element(task("Bread")).toBeVisible();
+    expect(env.fake.callsTo("restore")).toHaveLength(0);
+  });
+
+  it("restores from Archived into the active library, editable again", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    browseLibrary(GROCERIES);
+    await archiveGroceries();
+    await archivedRow().click();
+    await expect.element(page.getByText("Archived just now · Read only")).toBeVisible();
+
+    await page.getByRole("button", { name: "Restore", exact: true }).click();
+    await expect.poll(() => env.fake.callsTo("unarchive")).toHaveLength(1);
+    expect(env.fake.callsTo("unarchive")[0]!.input).toMatchObject({ key: GROCERIES });
+    await expect.element(page.getByText("8 artifacts")).toBeVisible();
+    await expect.element(page.getByText("Artifact · Family", { exact: true })).toBeVisible();
+    expect(page.getByText(/Read only/).elements()).toHaveLength(0);
+    await expect.element(task("Milk")).toBeEnabled();
+    await expect.element(page.getByRole("button", { name: "Edit" })).toBeVisible();
+    expect(rows()).toContain("Grocery list");
+    await expect.element(archivedRow()).not.toBeInTheDocument();
+
+    await userEvent.keyboard("{Escape}");
+    openLibrary();
+    await expect.element(page.getByText("8 artifacts")).toBeVisible();
+    expect(rows()).toContain("Grocery list");
+    expect(archivedRow().elements()).toHaveLength(0);
+  });
+
+  it("asks for a new path when another artifact took its place, and keeps both", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    browseLibrary(GROCERIES);
+    await archiveGroceries();
+    await page.getByRole("button", { name: "New or upload" }).click();
+    await userEvent.fill(page.getByLabelText("Folder"), "");
+    await userEvent.fill(page.getByLabelText("File name"), "groceries");
+    await userEvent.fill(page.getByLabelText("Content"), "- [ ] Bread");
+    await page.getByRole("button", { name: "Create" }).click();
+    await expect.element(heading("groceries.md")).toBeVisible();
+    expect(env.fake.callsTo("create")[0]!.input).toMatchObject({ path: "groceries.md" });
+
+    await archivedRow().click();
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await page.getByRole("button", { name: "Restore", exact: true }).click();
+    const conflict = page.getByRole("dialog", { name: "Restore “Grocery list”" });
+    await expect.element(conflict).toBeVisible();
+    await expect
+      .element(
+        conflict.getByText(
+          "groceries.md is now used by another artifact. Choose a new path to restore it.",
+        ),
+      )
+      .toBeVisible();
+    await expect
+      .element(conflict.getByLabelText("Restore to"))
+      .toHaveValue("groceries-restored.md");
+    await conflict.getByRole("button", { name: "Restore" }).click();
+    await expect.element(conflict).not.toBeInTheDocument();
+    expect(env.fake.callsTo("unarchive").map((call) => call.input)).toMatchObject([
+      { key: GROCERIES },
+      { key: GROCERIES, toPath: "groceries-restored.md" },
+    ]);
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await expect.element(page.getByText("groceries-restored.md", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("9 artifacts")).toBeVisible();
+    expect(rows()).toEqual(expect.arrayContaining(["Grocery list", "groceries.md"]));
+    expect(env.fake.summary("groceries.md").key).not.toBe(GROCERIES);
+  });
+
+  it("deletes an archived artifact for good only from its own confirmation", async () => {
+    using env = await setup();
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    browseLibrary(GROCERIES);
+    await archiveGroceries();
+    await archivedRow().click();
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await moreActions().click();
+    await page.getByRole("menuitem", { name: "Delete permanently…" }).click();
+    const confirm = page.getByRole("dialog", { name: "Delete “Grocery list” permanently?" });
+    await expect.element(confirm).toBeVisible();
+    await confirm.getByRole("button", { name: "Delete permanently" }).click();
+    await expect.element(confirm).not.toBeInTheDocument();
+    expect(env.fake.callsTo("delete")[0]!.input).toMatchObject({ key: GROCERIES });
+    await expect.element(page.getByText("No archived artifacts.")).toBeVisible();
+    await expect.element(page.getByText("0 archived")).toBeVisible();
+    expect(rows()).not.toContain("Grocery list");
+    await expect.element(page.getByText("Nothing archived")).toBeVisible();
+    expect(page.getByRole("heading", { level: 1 }).elements()).toHaveLength(0);
+    expect(page.getByRole("button", { name: "Edit" }).elements()).toHaveLength(0);
+    await page.getByRole("button", { name: "Back to active library" }).click();
+    await expect.element(page.getByText("7 artifacts")).toBeVisible();
+    await expect.element(page.getByRole("heading", { level: 1 })).toBeVisible();
+    expect(page.getByText(/Read only/).elements()).toHaveLength(0);
+    expect(rows()).not.toContain("Grocery list");
+    expect(archivedRow().elements()).toHaveLength(0);
+  });
+
+  it("stays in Archived after deleting the last archived artifact opened from a link", async () => {
+    using env = await setup();
+    await env.fake.client.archive({
+      projectId: TEST_PROJECT_ID,
+      key: GROCERIES,
+      actor: { kind: "user", label: "User" },
+    });
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary(GROCERIES);
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await showLibrary().click();
+    await expect.element(page.getByText("1 archived")).toBeVisible();
+    await moreActions().click();
+    await page.getByRole("menuitem", { name: "Delete permanently…" }).click();
+    const confirm = page.getByRole("dialog", { name: "Delete “Grocery list” permanently?" });
+    await confirm.getByRole("button", { name: "Delete permanently" }).click();
+    await expect.element(confirm).not.toBeInTheDocument();
+    await expect.element(page.getByText("Nothing archived")).toBeVisible();
+    expect(page.getByRole("heading", { level: 1 }).elements()).toHaveLength(0);
+    await page.getByRole("button", { name: "Back to active library" }).click();
+    await expect.element(page.getByText("7 artifacts")).toBeVisible();
+    await expect.element(page.getByRole("heading", { level: 1 })).toBeVisible();
+  });
+
+  it("offers a path beside a site that took an archived artifact's folder", async () => {
+    using env = await setup([
+      { path: "converted-folder/plan.md", title: "Plan", content: "- [ ] Draft" },
+      { path: "converted-folder", title: "Converted", siteFiles: { "index.html": "<p>site</p>" } },
+    ]);
+    const plan = env.fake.summary("converted-folder/plan.md").key;
+    await env.fake.client.archive({
+      projectId: TEST_PROJECT_ID,
+      key: plan,
+      actor: { kind: "user", label: "User" },
+    });
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary(plan);
+    await expect.element(heading("Plan")).toBeVisible();
+    await page.getByRole("button", { name: "Restore", exact: true }).click();
+    const conflict = page.getByRole("dialog", { name: "Restore “Plan”" });
+    await expect
+      .element(
+        conflict.getByText(
+          "converted-folder/plan.md cannot be restored at its old path. Choose a new path to restore it.",
+        ),
+      )
+      .toBeVisible();
+    await expect.element(conflict.getByLabelText("Restore to")).toHaveValue("plan-restored.md");
+    await conflict.getByRole("button", { name: "Restore" }).click();
+    await expect.element(conflict).not.toBeInTheDocument();
+    expect(env.fake.callsTo("unarchive").map((call) => call.input)).toMatchObject([
+      { key: plan },
+      { key: plan, toPath: "plan-restored.md" },
+    ]);
+    await expect.element(page.getByText("plan-restored.md", { exact: true })).toBeVisible();
+  });
+
+  it("never shows an archived artifact in an empty active library", async () => {
+    using env = await setup(LIBRARY.filter((seed) => seed.path === "groceries.md"));
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    browseLibrary(GROCERIES);
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await moreActions().click();
+    await page.getByRole("menuitem", { name: "Archive", exact: true }).click();
+    await expect.poll(() => env.fake.callsTo("archive")).toHaveLength(1);
+    await expect.element(page.getByText("Archived just now · Read only")).toBeVisible();
+
+    await page.getByRole("button", { name: "Active library" }).click();
+    await expect.element(page.getByText("Nothing here yet")).toBeVisible();
+    expect(heading("Grocery list").elements()).toHaveLength(0);
+    expect(page.getByText(/Read only/).elements()).toHaveLength(0);
   });
 });
 
