@@ -57,11 +57,8 @@ import {
   pinnedThreadsByGroup,
   threadGroupPinTargets,
 } from "@t3tools/client-runtime/state/thread-groups";
-import {
-  AGENTS_SHELF_EXPANDED_KEY,
-  isAgentThread,
-  separateAgentThreads,
-} from "../fork/agentThreads";
+import { isAgentThread, separateAgentThreads } from "@t3tools/client-runtime/fork/thread-agents";
+import { AGENTS_SHELF_EXPANDED_KEY } from "../fork/agentsShelf";
 import { useAgentPin } from "../fork/useAgentPin";
 import {
   filterSearchableThreads,

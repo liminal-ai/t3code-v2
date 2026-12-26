@@ -1,12 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { isAgentThread } from "@t3tools/client-runtime/fork/thread-agents";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 
 import { cn } from "../lib/utils";
 import { useThreadShell } from "../state/entities";
 import { useEnvironmentScope } from "../state/session";
-import { isAgentThread } from "./agentThreads";
 import { THREAD_DETAILS_FOOT_ROW_CLASS } from "./threadDetailsFootStyles";
 import { useAgentPin } from "./useAgentPin";
 

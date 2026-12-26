@@ -1,5 +1,6 @@
 // oxlint-disable t3code/no-mock-soup-in-tests -- fork suite written before upstream banned mocks in new tests (#53201), like the suites upstream allowlists.
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
+import { AGENT_THREAD_TAG } from "@t3tools/client-runtime/fork/thread-agents";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { useSyncExternalStore } from "react";
@@ -26,7 +27,7 @@ import { threadEnvironment } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Project } from "../types";
-import { AGENT_THREAD_TAG, AGENTS_SHELF_EXPANDED_KEY } from "./agentThreads";
+import { AGENTS_SHELF_EXPANDED_KEY } from "./agentsShelf";
 import { ThreadAgentRow } from "./ThreadAgentRow";
 
 vi.mock("../state/entities", { spy: true });

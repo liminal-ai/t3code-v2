@@ -1,5 +1,10 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import {
+  type AgentPinCommands,
+  pinThreadAsAgent,
+  unpinAgentThread,
+} from "@t3tools/client-runtime/fork/agent-pin";
+import {
   type AtomCommandResult,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -11,44 +16,34 @@ import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { threadEnvironment } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
-import { AGENT_THREAD_TAG } from "./agentThreads";
 
-type Step = () => Promise<AtomCommandResult<unknown, unknown>>;
-
-async function runInOrder(failureTitle: string, steps: readonly Step[]) {
-  for (const step of steps) {
-    const result = await step();
-    if (result._tag === "Success") continue;
-    if (!isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: failureTitle,
-          description: error instanceof Error ? error.message : "An error occurred.",
-        }),
-      );
-    }
-    return;
-  }
+function reportFailure(failureTitle: string, result: AtomCommandResult<unknown, unknown>) {
+  if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+  const error = squashAtomCommandFailure(result);
+  toastManager.add(
+    stackedThreadToast({
+      type: "error",
+      title: failureTitle,
+      description: error instanceof Error ? error.message : "An error occurred.",
+    }),
+  );
 }
 
 export function useAgentPin() {
   const setTag = useOrchestrationCommand(threadEnvironment.setTag, { reportFailure: false });
   const { pinThread } = useThreadActions();
   const unpin = useOrchestrationCommand(threadEnvironment.unpin, { reportFailure: false });
-  const tag = (ref: ScopedThreadRef, tagged: boolean) => () =>
-    setTag({
-      environmentId: ref.environmentId,
-      input: { threadId: ref.threadId, tag: AGENT_THREAD_TAG, tagged },
-    });
-  const pinAsAgent = (ref: ScopedThreadRef) =>
-    runInOrder("Failed to pin as agent", [() => pinThread(ref), tag(ref, true)]);
-  const unpinAgent = (ref: ScopedThreadRef) =>
-    runInOrder("Failed to unpin agent", [
-      tag(ref, false),
-      () => unpin({ environmentId: ref.environmentId, input: { threadId: ref.threadId } }),
-    ]);
+  const commands: AgentPinCommands = {
+    pinThread,
+    unpinThread: (ref) =>
+      unpin({ environmentId: ref.environmentId, input: { threadId: ref.threadId } }),
+    setTag: (ref, tag, tagged) =>
+      setTag({ environmentId: ref.environmentId, input: { threadId: ref.threadId, tag, tagged } }),
+  };
+  const pinAsAgent = async (ref: ScopedThreadRef) =>
+    reportFailure("Failed to pin as agent", await pinThreadAsAgent(ref, commands));
+  const unpinAgent = async (ref: ScopedThreadRef) =>
+    reportFailure("Failed to unpin agent", await unpinAgentThread(ref, commands));
   const handleAgentMenuAction = (action: ThreadActionMenuId, ref: ScopedThreadRef) => {
     if (action === "agent-pin") {
       void pinAsAgent(ref);
