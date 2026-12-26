@@ -1,5 +1,11 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import { useAtomValue } from "@effect/atom-react";
+import type { ArtifactRequestError } from "@t3tools/client-runtime/fork/artifacts-helpers";
+import {
+  artifactMarkdownLink,
+  findArtifactByKey,
+  type ArtifactLink,
+} from "@t3tools/client-runtime/fork/artifacts-links";
 import type { ArtifactKind, ArtifactListResult } from "@t3tools/contracts/fork/artifacts";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
@@ -16,8 +22,6 @@ import {
   openArtifactFromHome,
   useThreadArtifactsHome,
 } from "./ArtifactsHome";
-import { artifactMarkdownLink, findArtifactByKey, type ArtifactLink } from "./artifactLinks";
-import type { ArtifactRequestError } from "./artifactsClient";
 import { libraryAtom } from "./artifactsStore";
 
 const CHIP_KINDS: Record<ArtifactKind, ContextChipKind> = {

@@ -1,5 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import { useAtomValue } from "@effect/atom-react";
+import { toArtifactRequestError } from "@t3tools/client-runtime/fork/artifacts-helpers";
+import { folderLabel, joinArtifactPath } from "@t3tools/client-runtime/fork/artifacts-model";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ArtifactRemoteView, ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -20,9 +22,7 @@ import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
 import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
-import { toArtifactRequestError } from "./artifactsClient";
 import { artifactRemoteAtom } from "./artifactsStore";
-import { folderLabel, joinArtifactPath } from "./model";
 
 function useAction() {
   const [busy, setBusy] = useState(false);

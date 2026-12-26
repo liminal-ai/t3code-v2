@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
+import { ArtifactRequestError } from "@t3tools/client-runtime/fork/artifacts-helpers";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   artifactDirectPath,
@@ -11,7 +12,7 @@ import {
   type ArtifactSummary,
 } from "@t3tools/contracts/fork/artifacts";
 
-import { ArtifactRequestError, type ArtifactsClient } from "./artifactsClient";
+import type { ArtifactsClient } from "./artifactsClient";
 
 export const TEST_ENVIRONMENT_ID = EnvironmentId.make("environment-artifacts");
 export const TEST_PROJECT_ID = ProjectId.make("project-family");

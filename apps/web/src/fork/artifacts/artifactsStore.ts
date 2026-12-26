@@ -1,4 +1,6 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { canPresent, toArtifactRequestError } from "@t3tools/client-runtime/fork/artifacts-helpers";
+import { servesFromGrant } from "@t3tools/client-runtime/fork/artifacts-model";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
@@ -12,12 +14,7 @@ import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { create } from "zustand";
 
 import { readProject, readThreadShell } from "~/state/entities";
-import {
-  liveArtifactsClient,
-  toArtifactRequestError,
-  type ArtifactsClient,
-} from "./artifactsClient";
-import { servesFromGrant } from "./model";
+import { liveArtifactsClient, type ArtifactsClient } from "./artifactsClient";
 
 const liveClients = new Map<EnvironmentId, ArtifactsClient>();
 let clientFactory = (environmentId: EnvironmentId): ArtifactsClient => {
@@ -112,26 +109,6 @@ export function setForegroundThread(thread: ScopedThreadRef | null): void {
 
 export function rememberSelection(scope: string, key: string): void {
   useArtifactsStore.setState((state) => ({ selection: { ...state.selection, [scope]: key } }));
-}
-
-/**
- * Whether an agent's `artifact_show` may open the library now: only over the thread on screen,
- * while the page is visible, and never over a library that is already open.
- */
-export function canPresent(
-  state: Pick<ArtifactsState, "open" | "foregroundThread">,
-  environmentId: EnvironmentId,
-  event: Pick<ArtifactPresentEvent, "threadId">,
-  visible: boolean,
-): boolean {
-  const thread = state.foregroundThread;
-  return (
-    visible &&
-    !state.open &&
-    thread !== null &&
-    thread.environmentId === environmentId &&
-    thread.threadId === event.threadId
-  );
 }
 
 const pageVisible = () => typeof document === "undefined" || document.visibilityState === "visible";
