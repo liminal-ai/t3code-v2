@@ -22,7 +22,7 @@ import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
 import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
-import { artifactRemoteAtom } from "./artifactsStore";
+import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
 
 function useAction() {
   const [busy, setBusy] = useState(false);
@@ -485,7 +485,9 @@ export function GithubBackupDialog(props: {
   readonly actions: GithubBackupActions;
   readonly onClose: () => void;
 }) {
-  const result = useAtomValue(artifactRemoteAtom(props.environmentId, props.projectId));
+  const result = useAtomValue(
+    forkArtifactsEnvironment.remote(props.environmentId, props.projectId),
+  );
   const remote = AsyncResult.isSuccess(result) ? result.value : null;
   const [org, setOrg] = useState<string | null>(null);
   const [repoName, setRepoName] = useState("");

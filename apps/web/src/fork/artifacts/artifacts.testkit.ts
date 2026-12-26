@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
+import type { ForkArtifactsClient } from "@t3tools/client-runtime/fork/artifacts-client";
 import { ArtifactRequestError } from "@t3tools/client-runtime/fork/artifacts-helpers";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -11,8 +12,6 @@ import {
   type ArtifactSiteFileEntry,
   type ArtifactSummary,
 } from "@t3tools/contracts/fork/artifacts";
-
-import type { ArtifactsClient } from "./artifactsClient";
 
 export const TEST_ENVIRONMENT_ID = EnvironmentId.make("environment-artifacts");
 export const TEST_PROJECT_ID = ProjectId.make("project-family");
@@ -188,7 +187,7 @@ export function createFakeArtifactsClient(
           : "text/html",
     }));
 
-  const client: ArtifactsClient = {
+  const client: ForkArtifactsClient = {
     list: (inputProjectId) =>
       record("list", { projectId: inputProjectId }, () => {
         const items = [...store.values()].map((entry) => entry.summary);

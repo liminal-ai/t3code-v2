@@ -1,14 +1,13 @@
+import type { ForkArtifactsClient } from "@t3tools/client-runtime/fork/artifacts-client";
 import { downloadFileName } from "@t3tools/client-runtime/fork/artifacts-model";
 import type { ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
-
-import type { ArtifactsClient } from "./artifactsClient";
 
 /**
  * Downloads through a download grant, which needs no session on the page that follows it, so it
  * works over every connection. A site's grant answers with the `.zip` of its folder.
  */
 export async function downloadArtifact(
-  client: ArtifactsClient,
+  client: ForkArtifactsClient,
   artifact: ArtifactSummary,
   revision: string | null = null,
 ): Promise<void> {

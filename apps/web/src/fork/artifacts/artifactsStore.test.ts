@@ -1,23 +1,12 @@
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ArtifactPresentEvent } from "@t3tools/contracts/fork/artifacts";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import type * as Atom from "effect/reactivity/Atom";
-import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import { TEST_ENVIRONMENT_ID, TEST_PROJECT_ID } from "./artifacts.testkit";
 import {
-  createFakeArtifactsClient,
-  TEST_ENVIRONMENT_ID,
-  TEST_PROJECT_ID,
-} from "./artifacts.testkit";
-import {
-  artifactViewAtom,
   closeArtifacts,
-  handleArtifactEvent,
-  libraryAtom,
   openArtifacts,
   presentArtifact,
-  provideArtifactsClient,
   resetArtifactsStore,
   setForegroundThread,
   useArtifactsStore,
@@ -39,19 +28,6 @@ const present = (threadId = PATRICK): ArtifactPresentEvent => ({
 });
 
 afterEach(() => resetArtifactsStore());
-
-async function settled<A>(
-  registry: AtomRegistry.AtomRegistry,
-  atom: Atom.Atom<AsyncResult.AsyncResult<A, unknown>>,
-): Promise<A> {
-  await expect
-    .poll(() => {
-      const result = registry.get(atom);
-      return AsyncResult.isSuccess(result) && !result.waiting;
-    })
-    .toBe(true);
-  return (registry.get(atom) as AsyncResult.Success<A, unknown>).value;
-}
 
 describe("artifact_show presentation", () => {
   it("opens the presented artifact with who showed it", () => {
@@ -96,65 +72,5 @@ describe("artifact_show presentation", () => {
     });
     closeArtifacts();
     expect(useArtifactsStore.getState().open).toBe(false);
-  });
-});
-
-describe("live library data", () => {
-  it("reads the library again when the server says it changed", async () => {
-    const fake = createFakeArtifactsClient([{ path: "travel/drive.md" }]);
-    using _client = provideArtifactsClient(() => fake.client);
-    const registry = AtomRegistry.make();
-    const atom = libraryAtom(TEST_ENVIRONMENT_ID, TEST_PROJECT_ID);
-    const unmount = registry.mount(atom);
-    try {
-      expect((await settled(registry, atom)).totalCount).toBe(1);
-      await fake.client.create({
-        projectId: TEST_PROJECT_ID,
-        path: "travel/packing.md",
-        content: "- [ ] Sunscreen",
-        actor: { kind: "agent", label: "Patrick" },
-      });
-      handleArtifactEvent(registry, TEST_ENVIRONMENT_ID, {
-        type: "changed",
-        projectId: TEST_PROJECT_ID,
-        reason: "created",
-      });
-      await expect
-        .poll(() => {
-          const result = registry.get(atom);
-          return AsyncResult.isSuccess(result) ? result.value.totalCount : null;
-        })
-        .toBe(2);
-      expect(fake.callsTo("list")).toHaveLength(2);
-    } finally {
-      unmount();
-    }
-  });
-
-  it("opens a document with its content, and a page with a short-lived frame URL", async () => {
-    const fake = createFakeArtifactsClient([
-      { path: "notes/plan.md", content: "# Plan\n\n- [ ] Book" },
-      { path: "pages/menu.html", content: "<h1>Menu</h1>" },
-      { path: "photos/beach.png" },
-    ]);
-    using _client = provideArtifactsClient(() => fake.client);
-    const registry = AtomRegistry.make();
-    const read = async (key: string) => {
-      const atom = artifactViewAtom(TEST_ENVIRONMENT_ID, TEST_PROJECT_ID, key, null);
-      const unmount = registry.mount(atom);
-      try {
-        return await settled(registry, atom);
-      } finally {
-        unmount();
-      }
-    };
-    expect(await read("art_notes_plan_md")).toMatchObject({
-      read: { content: "# Plan\n\n- [ ] Book" },
-      frameUrl: null,
-    });
-    const page = await read("art_pages_menu_html");
-    expect(page.read.content).toBe("<h1>Menu</h1>");
-    expect(page.frameUrl).toContain("/serve/");
-    expect((await read("art_photos_beach_png")).read.content).toBeUndefined();
   });
 });

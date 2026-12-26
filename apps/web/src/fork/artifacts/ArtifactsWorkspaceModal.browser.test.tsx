@@ -14,13 +14,12 @@ import {
   TEST_PROJECT_ID,
   type FakeArtifactSeed,
 } from "./artifacts.testkit";
+import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
 import type { ArtifactsHome } from "./ArtifactsHome";
 import { ArtifactsWorkspaceModal } from "./ArtifactsWorkspaceModal";
 import {
-  handleArtifactEvent,
   openArtifacts,
   presentArtifact,
-  provideArtifactsClient,
   resetArtifactsStore,
   setForegroundThread,
   useArtifactsStore,
@@ -104,7 +103,7 @@ async function setup(seeds = LIBRARY, width = 1400, height = 900) {
   await page.viewport(width, height);
   resetArtifactsStore();
   const fake = createFakeArtifactsClient(seeds);
-  const client = provideArtifactsClient(() => fake.client);
+  const client = forkArtifactsEnvironment.provideClient(() => fake.client);
   const registry = AtomRegistry.make();
   const wrap = (ui: ReactNode) => <RegistryContext value={registry}>{ui}</RegistryContext>;
   return {
@@ -432,7 +431,7 @@ describe("editing", () => {
 
     const gets = env.fake.callsTo("get").length;
     const agent = env.fake.editElsewhere("art_travel_cabin_notes_txt", "Bring firewood and a saw.");
-    handleArtifactEvent(env.registry, TEST_ENVIRONMENT_ID, {
+    forkArtifactsEnvironment.handleEvent(env.registry, TEST_ENVIRONMENT_ID, {
       type: "changed",
       projectId: TEST_PROJECT_ID,
       reason: "updated",

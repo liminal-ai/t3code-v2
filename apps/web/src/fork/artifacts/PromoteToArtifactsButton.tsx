@@ -7,12 +7,12 @@ import { use, useState } from "react";
 import { Button } from "~/components/ui/button";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { toastManager } from "~/components/ui/toast";
+import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
 import {
   ArtifactsHomeContext,
   openArtifactFromHome,
   useThreadArtifactsHome,
 } from "./ArtifactsHome";
-import { artifactsClient } from "./artifactsStore";
 
 /**
  * Copies a chat attachment into the thread's project library. The attachment itself stays as
@@ -32,7 +32,8 @@ export function PromoteToArtifactsButton(props: {
   const threadId = home.threadId;
   const promote = () => {
     setSaving(true);
-    return artifactsClient(home.environmentId)
+    return forkArtifactsEnvironment
+      .clientFor(home.environmentId)
       .promote({
         projectId: home.projectId,
         threadId,

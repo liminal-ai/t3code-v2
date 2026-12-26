@@ -12,7 +12,7 @@ import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
-import { artifactsClient } from "./artifactsStore";
+import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
 
 /** The sandbox the delivery route also sets, so a site never gets T3's origin. */
 export const ARTIFACT_FRAME_SANDBOX = "allow-scripts allow-forms allow-popups allow-downloads";
@@ -44,7 +44,7 @@ const siteFileText = Atom.family((key: string) => {
   const [environmentId, url] = JSON.parse(key) as [EnvironmentId, string];
   return Atom.make(
     Effect.tryPromise({
-      try: () => artifactsClient(environmentId).readGrantedText(url),
+      try: () => forkArtifactsEnvironment.clientFor(environmentId).readGrantedText(url),
       catch: toArtifactRequestError,
     }),
   ).pipe(Atom.setIdleTTL(30_000));

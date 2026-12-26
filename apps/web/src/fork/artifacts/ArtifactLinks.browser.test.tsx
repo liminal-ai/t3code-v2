@@ -8,6 +8,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import ChatMarkdown from "~/components/ChatMarkdown";
+import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
 import { render } from "../../../test/render";
 import {
   createFakeArtifactsClient,
@@ -16,7 +17,7 @@ import {
 } from "./artifacts.testkit";
 import { ArtifactsHomeContext, type ArtifactsHome } from "./ArtifactsHome";
 import { ArtifactsWorkspaceModal } from "./ArtifactsWorkspaceModal";
-import { provideArtifactsClient, resetArtifactsStore } from "./artifactsStore";
+import { resetArtifactsStore } from "./artifactsStore";
 import { PromoteToArtifactsButton } from "./PromoteToArtifactsButton";
 
 const PATRICK = ThreadId.make("thread-patrick");
@@ -48,7 +49,7 @@ async function setup() {
       untracked: true,
     },
   ]);
-  const client = provideArtifactsClient(() => fake.client);
+  const client = forkArtifactsEnvironment.provideClient(() => fake.client);
   const registry = AtomRegistry.make();
   return {
     fake,

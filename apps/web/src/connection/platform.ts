@@ -899,6 +899,17 @@ const layerPlatformConnectionSource = Layer.effect(
   }),
 );
 
+// Imported on use, and typed here: the artifact state builds on the connection runtime, which
+// builds on this layer.
+async function clearForkArtifacts(environmentId: EnvironmentId): Promise<void> {
+  const state: {
+    readonly forkArtifactsEnvironment: {
+      readonly clearEnvironment: (environmentId: EnvironmentId) => void;
+    };
+  } = await import("../state/forkArtifacts");
+  state.forkArtifactsEnvironment.clearEnvironment(environmentId);
+}
+
 const layerEnvironmentOwnedDataCleanup = Layer.succeed(
   Persistence.EnvironmentOwnedDataCleanup,
   Persistence.EnvironmentOwnedDataCleanup.of({
@@ -910,6 +921,7 @@ const layerEnvironmentOwnedDataCleanup = Layer.succeed(
         Effect.andThen(
           Effect.ignore(browserThreadTriageOutboxStore.clearEnvironment(environmentId)),
         ),
+        Effect.andThen(Effect.promise(() => clearForkArtifacts(environmentId))),
       );
     }),
   }),
