@@ -51,17 +51,21 @@ export function MarkdownArtifactLink(props: {
   const library = useAtomValue(
     home ? forkArtifactsEnvironment.library(home.environmentId, home.projectId) : NO_LIBRARY,
   );
+  // A failed read can keep an earlier success, so a failure counts even with items in hand.
+  const activeFailed = AsyncResult.isFailure(library);
   const items = Option.getOrNull(AsyncResult.value(library))?.items ?? null;
   const active = items ? findArtifactByKey(items, link.key) : null;
   // Only an active miss reads the archived list, so a link to an active artifact costs nothing more.
+  const checksArchived = items !== null && active === null && !activeFailed;
   const archivedLibrary = useAtomValue(
-    home && items !== null && active === null
+    home && checksArchived
       ? forkArtifactsEnvironment.archivedLibrary(home.environmentId, home.projectId)
       : NO_LIBRARY,
   );
+  const archivedFailed = checksArchived && AsyncResult.isFailure(archivedLibrary);
   const archivedItems = Option.getOrNull(AsyncResult.value(archivedLibrary))?.items ?? null;
   const archived =
-    active === null && archivedItems ? findArtifactByKey(archivedItems, link.key) : null;
+    checksArchived && archivedItems ? findArtifactByKey(archivedItems, link.key) : null;
   const artifact = active ?? archived;
   const title = props.label ?? artifact?.title ?? link.key;
   const copyMarkdown = artifactMarkdownLink(title, link.href);
@@ -74,17 +78,21 @@ export function MarkdownArtifactLink(props: {
       />
     );
   }
-  const unreachable = items === null && AsyncResult.isFailure(library);
-  const archivedSettled = archivedItems !== null || AsyncResult.isFailure(archivedLibrary);
-  if (unreachable || (items !== null && artifact === null && archivedSettled)) {
+  // Only two settled reads that both lack the key show it as gone. A failed or stale read keeps
+  // the link live: opening it reads the project again, and the library shows any read error.
+  if (
+    items !== null &&
+    archivedItems !== null &&
+    artifact === null &&
+    !activeFailed &&
+    !archivedFailed &&
+    !library.waiting &&
+    !archivedLibrary.waiting
+  ) {
     return (
       <UnresolvedChip
         label={`${title} · missing`}
-        tooltip={
-          unreachable
-            ? `The ${home.projectName} library could not be reached.`
-            : `This artifact is no longer in ${home.projectName}. It may have been deleted.`
-        }
+        tooltip={`This artifact is no longer in ${home.projectName}. It may have been deleted.`}
         copyMarkdown={copyMarkdown}
       />
     );
@@ -99,7 +107,13 @@ export function MarkdownArtifactLink(props: {
           render={<button type="button" />}
           aria-label={`${noun}, ${title}`}
           data-markdown-copy={copyMarkdown}
-          onClick={() => openArtifactFromHome(home, artifact?.key ?? link.key)}
+          // A failed read's cached id can be stale, so the link's own key resolves on open.
+          onClick={() =>
+            openArtifactFromHome(
+              home,
+              activeFailed || archivedFailed ? link.key : (artifact?.key ?? link.key),
+            )
+          }
         >
           <ChipIcon aria-hidden />
           <ContextChipLabel>{title}</ContextChipLabel>

@@ -7,6 +7,7 @@ import {
   artifactViewerPath,
   type ArtifactHistoryEntry,
   type ArtifactKind,
+  type ArtifactListStatus,
   type ArtifactReadResult,
   type ArtifactRemoteView,
   type ArtifactSiteFileEntry,
@@ -16,6 +17,9 @@ import {
 export const TEST_ENVIRONMENT_ID = EnvironmentId.make("environment-artifacts");
 export const TEST_PROJECT_ID = ProjectId.make("project-family");
 /** Requests under this path never answer in the browser tests, so frames stay as they load. */
+/** Where the fake server keeps the project's artifacts, which a read error must not show. */
+export const STORAGE_PATH = "/srv/t3/artifacts/projects/project-family";
+
 export const PENDING_ORIGIN_PATH = "/__test-pending/artifacts";
 
 const KINDS: ReadonlyArray<readonly [RegExp, ArtifactKind, string]> = [
@@ -110,6 +114,7 @@ export function createFakeArtifactsClient(
 ) {
   const calls: FakeCall[] = [];
   const store = new Map<string, Stored>();
+  const failingLists = new Map<ArtifactListStatus, ArtifactRequestError>();
   let remote: ArtifactRemoteView = {
     defaultGithubOrg: null,
     remoteUrl: null,
@@ -199,9 +204,11 @@ export function createFakeArtifactsClient(
     }));
 
   const client: ForkArtifactsClient = {
-    list: (inputProjectId, options) =>
-      record("list", { projectId: inputProjectId, ...options }, () => {
-        const status = options?.status ?? "active";
+    list: (inputProjectId, options) => {
+      const status = options?.status ?? "active";
+      return record("list", { projectId: inputProjectId, ...options }, () => {
+        const failure = failingLists.get(status);
+        if (failure) throw failure;
         const items = [...store.values()]
           .map((entry) => entry.summary)
           .filter(
@@ -209,7 +216,8 @@ export function createFakeArtifactsClient(
               status === "all" || (item.archivedAt !== undefined) === (status === "archived"),
           );
         return { items, nextCursor: null, totalCount: items.length };
-      }),
+      });
+    },
     get: (input) =>
       record("get", input, (): ArtifactReadResult => {
         const entry = find(input.key);
@@ -406,5 +414,30 @@ export function createFakeArtifactsClient(
     },
     summary: (key: string) => find(key).summary,
     add,
+    /**
+     * Fails every list of `status` artifacts until called again with `false`. A `storage_error`
+     * carries a server path in its message, as the server's does.
+     */
+    failLists: (
+      status: ArtifactListStatus,
+      failing: boolean,
+      code: "unavailable" | "storage_error" = "unavailable",
+    ) => {
+      if (!failing) {
+        failingLists.delete(status);
+        return;
+      }
+      failingLists.set(
+        status,
+        new ArtifactRequestError(
+          code === "storage_error"
+            ? {
+                code,
+                message: `EACCES: permission denied, open '${STORAGE_PATH}/.t3-artifacts/meta.json'`,
+              }
+            : { code, message: "The server could not be reached." },
+        ),
+      );
+    },
   };
 }

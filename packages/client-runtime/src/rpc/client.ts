@@ -312,6 +312,8 @@ interface SubscriptionOptions<TTag extends EnvironmentSubscriptionRpcTag> {
   ) => Effect.Effect<void, never, never>;
   /** Runs when the inner subscription stream ends cleanly without failing or being interrupted. */
   readonly onComplete?: (session: RpcSession) => Effect.Effect<void, never, never>;
+  /** Runs when each subscription attempt ends (error, interrupt, or completion), before any retry backoff. */
+  readonly onAttemptEnd?: () => Effect.Effect<void, never, never>;
   readonly retryExpectedFailureAfter?: Duration.Input;
   readonly resubscribe?: Stream.Stream<unknown, never, never>;
   /** Start subscribing while the socket is synchronizing initial config, before `session` publishes. */
@@ -409,6 +411,11 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                       return completedStream.pipe(Stream.ensuring(completeObservation));
                     }),
                   ).pipe(
+                    // Outside `unwrap`, so an attempt interrupted while it sets up ends too.
+                    (attempt) =>
+                      options?.onAttemptEnd === undefined
+                        ? attempt
+                        : attempt.pipe(Stream.ensuring(options.onAttemptEnd())),
                     Stream.tapCause((cause) =>
                       options?.onDefect !== undefined &&
                       cause.reasons.some(

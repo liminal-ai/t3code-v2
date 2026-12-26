@@ -13,6 +13,7 @@ import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
 import { render } from "../../../test/render";
 import {
   createFakeArtifactsClient,
+  STORAGE_PATH,
   TEST_ENVIRONMENT_ID,
   TEST_PROJECT_ID,
 } from "./artifacts.testkit";
@@ -268,6 +269,139 @@ describe("t3-artifact links to archived artifacts", () => {
     await expect.element(dialog()).not.toBeInTheDocument();
     await expect.element(page.getByText("Old route · missing")).toBeVisible();
     expect(archivedChip().elements()).toHaveLength(0);
+  });
+});
+
+describe("t3-artifact links whose list could not be read", () => {
+  const TWO_LINKS =
+    "See [Packing checklist](t3-artifact://art_travel_packing_md) and " +
+    "[the drive plan](t3-artifact://path%3Atravel%2Fdrive%20plan.md).";
+  const chip = (title: string) => page.getByRole("button", { name: `Artifact, ${title}` });
+  const notOpened = () => page.getByText("This artifact could not be opened");
+  const tryAgain = () => page.getByRole("button", { name: "Try again" });
+
+  it("keeps the links live, and opening one reads the library again", async () => {
+    using env = await setup();
+    env.fake.failLists("active", true);
+    await using _screen = await render(<Thread registry={env.registry} text={TWO_LINKS} />);
+    await expect.element(chip("Packing checklist")).toBeVisible();
+    await expect.element(chip("the drive plan")).toBeVisible();
+    await expect
+      .element(chip("Packing checklist"))
+      .toHaveAttribute(
+        "data-markdown-copy",
+        "[Packing checklist](t3-artifact://art_travel_packing_md)",
+      );
+    expect(page.getByText(/· (missing|unavailable)/).elements()).toHaveLength(0);
+    // Both chips read the one list, and nothing reads it again on its own.
+    expect(env.fake.callsTo("list")).toHaveLength(1);
+
+    env.fake.failLists("active", false);
+    await chip("Packing checklist").click();
+    await expect.element(heading("Packing")).toBeVisible();
+  });
+
+  it("shows the read error in the library, without server paths, and tries again", async () => {
+    using env = await setup();
+    env.fake.failLists("active", true, "storage_error");
+    await using _screen = await render(<Thread registry={env.registry} text={TWO_LINKS} />);
+    await chip("Packing checklist").click();
+    await expect.element(dialog()).toBeVisible();
+    await expect.element(notOpened()).toBeVisible();
+    await expect
+      .element(page.getByText("The artifact files could not be read on this server."))
+      .toBeVisible();
+    expect(dialog().element().textContent).not.toContain(STORAGE_PATH);
+    expect(page.getByText(/no longer in Family/).elements()).toHaveLength(0);
+
+    env.fake.failLists("active", false);
+    await tryAgain().click();
+    await expect.element(heading("Packing")).toBeVisible();
+  });
+
+  it("keeps a link to a new artifact live when a later read fails", async () => {
+    using env = await setup();
+    await using _screen = await render(
+      <Thread
+        registry={env.registry}
+        text="See [Packing checklist](t3-artifact://art_travel_packing_md) and [Hotel](t3-artifact://art_travel_hotel_md)."
+      />,
+    );
+    await expect.element(page.getByText("Hotel · missing")).toBeVisible();
+
+    env.fake.add({ path: "travel/hotel.md", title: "Hotel", content: "# Hotel\n" });
+    env.fake.failLists("active", true);
+    forkArtifactsEnvironment.refreshProject(env.registry, TEST_ENVIRONMENT_ID, TEST_PROJECT_ID);
+    await expect.element(chip("Hotel")).toBeVisible();
+    await expect
+      .element(chip("Hotel"))
+      .toHaveAttribute("data-markdown-copy", "[Hotel](t3-artifact://art_travel_hotel_md)");
+    await expect.element(chip("Packing checklist")).toBeVisible();
+    expect(page.getByText(/· missing/).elements()).toHaveLength(0);
+
+    env.fake.failLists("active", false);
+    await chip("Hotel").click();
+    await expect.element(heading("Hotel")).toBeVisible();
+  });
+
+  it("opens what a path link names now, not the id a failed read cached", async () => {
+    using env = await setup();
+    await using _screen = await render(
+      <Thread
+        registry={env.registry}
+        text="See [packing](t3-artifact://path%3Atravel%2Fpacking.md)."
+      />,
+    );
+    await expect.element(chip("packing")).toBeVisible();
+    expect(env.fake.callsTo("list")).toHaveLength(1);
+
+    await env.fake.client.move({
+      projectId: TEST_PROJECT_ID,
+      key: "art_travel_packing_md",
+      toPath: "travel/moved-packing.md",
+      actor: { kind: "user", label: "User" },
+    });
+    env.fake.add({
+      path: "travel/packing.md",
+      title: "Replacement packing",
+      content: "# Replacement packing\n",
+    });
+    env.fake.failLists("active", true);
+    forkArtifactsEnvironment.refreshProject(env.registry, TEST_ENVIRONMENT_ID, TEST_PROJECT_ID);
+    await expect.poll(() => env.fake.callsTo("list")).toHaveLength(2);
+    await expect.element(chip("packing")).toBeVisible();
+
+    env.fake.failLists("active", false);
+    await chip("packing").click();
+    await expect.element(heading("Replacement packing")).toBeVisible();
+    expect(heading("Packing").elements()).toHaveLength(0);
+  });
+
+  it("keeps a link live when the archived list fails, and opens it once it reads", async () => {
+    using env = await setup();
+    env.fake.failLists("archived", true);
+    await using _screen = await render(
+      <Thread
+        registry={env.registry}
+        text="We dropped [Old route](t3-artifact://art_travel_old_route_md) for now."
+      />,
+    );
+    await expect.element(chip("Old route")).toBeVisible();
+    await expect
+      .element(chip("Old route"))
+      .toHaveAttribute("data-markdown-copy", "[Old route](t3-artifact://art_travel_old_route_md)");
+    expect(page.getByText(/· missing/).elements()).toHaveLength(0);
+
+    await chip("Old route").click();
+    await expect.element(notOpened()).toBeVisible();
+    await expect.element(page.getByText("The server could not be reached.")).toBeVisible();
+    expect(page.getByText(/no longer in Family/).elements()).toHaveLength(0);
+    expect(heading("Packing").elements()).toHaveLength(0);
+
+    env.fake.failLists("archived", false);
+    await tryAgain().click();
+    await expect.element(heading("Old route")).toBeVisible();
+    await expect.element(page.getByText(/^Archived .* · Read only$/)).toBeVisible();
   });
 });
 

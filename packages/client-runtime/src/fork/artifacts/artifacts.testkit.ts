@@ -17,11 +17,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import * as RpcClientError from "effect/rpc/RpcClientError";
+import * as Socket from "effect/socket/Socket";
 
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -78,6 +81,15 @@ export interface ArtifactsEnvironmentFixture {
   readonly libraries?: Readonly<Record<string, ReadonlyArray<ArtifactSummary>>>;
   /** The most items the server answers in one page. */
   readonly pageSize?: number;
+  /** Starts with no session until `connect`; connected by default. */
+  readonly connected?: boolean;
+  /**
+   * Advertises `forkArtifactsSubscribeReady` and sends `ready` to a subscribe that asks for it.
+   * False plays an older server, which does neither. True by default.
+   */
+  readonly supportsSubscribeReady?: boolean;
+  /** Each session's `initialConfig` ends interrupted, as when its attempt is torn down. */
+  readonly interruptsInitialConfig?: boolean;
 }
 
 export interface ServerCall {
@@ -95,12 +107,32 @@ interface FakeSession {
   readonly session: RpcSession;
   /** Opens when the session's `forkArtifacts.subscribe` stream starts. */
   readonly subscribed: Deferred.Deferred<void>;
-  readonly events: Array<Queue.Queue<ArtifactEvent>>;
+  /** Each open `forkArtifacts.subscribe` stream on the session. */
+  readonly events: Set<Queue.Queue<ArtifactEvent, RpcClientError.RpcClientError>>;
 }
+
+/** What the server holds for an environment, kept across its sessions. */
+interface FakeServer {
+  readonly fixture: ArtifactsEnvironmentFixture;
+  readonly libraries: Map<string, ArtifactSummary[]>;
+  /** Answers each `forkArtifacts.list` with this error while set. */
+  readonly listFailure: Ref.Ref<ArtifactError | null>;
+  /** While set, a subscribe waits here before it listens, as a slow `PubSub.subscribe` does. */
+  readonly subscribeGate: Ref.Ref<Deferred.Deferred<void> | null>;
+  /** How many subscribes from here on fail with a transport error before they listen. */
+  readonly subscribeFailures: Ref.Ref<number>;
+  /** How many subscribe streams have started listening, over every session. */
+  readonly listening: SubscriptionRef.SubscriptionRef<number>;
+  current: FakeSession | null;
+}
+
+const transportLost = () =>
+  new RpcClientError.RpcClientError({ reason: new Socket.SocketCloseError({ code: 1006 }) });
 
 /**
  * Environments whose sessions answer `forkArtifacts.*` from in-memory libraries, with each
- * session's events under the test's control and every request recorded.
+ * session's events under the test's control and every request recorded. A library lives on the
+ * environment's server, so it outlasts a reconnect.
  */
 export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(function* (
   fixtures: ReadonlyArray<ArtifactsEnvironmentFixture>,
@@ -118,29 +150,29 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
     EnvironmentId,
     SubscriptionRef.SubscriptionRef<Option.Option<RpcSession>>
   >();
-  const currentSessions = new Map<EnvironmentId, FakeSession>();
+  const servers = new Map<EnvironmentId, FakeServer>();
   const sessionsByHost = new Map<string, ReadonlyArray<string>>();
 
-  const makeSession = Effect.fn("TestForkArtifacts.makeSession")(function* (
-    fixture: ArtifactsEnvironmentFixture,
-  ) {
-    const libraries = new Map(
-      Object.entries(fixture.libraries ?? {}).map(([projectId, items]) => [projectId, [...items]]),
-    );
+  const makeSession = Effect.fn("TestForkArtifacts.makeSession")(function* (server: FakeServer) {
+    const { fixture, libraries } = server;
+    const supportsReady = fixture.supportsSubscribeReady !== false;
     const subscribed = yield* Deferred.make<void>();
-    const events: Array<Queue.Queue<ArtifactEvent>> = [];
+    const events = new Set<Queue.Queue<ArtifactEvent, RpcClientError.RpcClientError>>();
+    const record = (method: string, input: Record<string, unknown>) =>
+      SubscriptionRef.update(calls, (all) => [
+        ...all,
+        { environmentId: fixture.id, method, input },
+      ]);
     const find = (input: Record<string, unknown>) =>
       libraries.get(String(input.projectId))?.find((item) => item.key === input.key);
     const answer =
       (method: string, reply: (input: Record<string, unknown>) => unknown) =>
       (input: Record<string, unknown>) =>
-        SubscriptionRef.update(calls, (all) => [
-          ...all,
-          { environmentId: fixture.id, method, input },
-        ]).pipe(
-          Effect.andThen(
+        record(method, input).pipe(
+          Effect.andThen(Ref.get(server.listFailure)),
+          Effect.flatMap((listFailure) =>
             Effect.suspend(() => {
-              const value = reply(input);
+              const value = method === M.list && listFailure !== null ? listFailure : reply(input);
               return isArtifactError(value) ? Effect.fail(value) : Effect.succeed(value);
             }),
           ),
@@ -231,18 +263,41 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
         replace(input, restored);
         return restored;
       }),
-      [M.subscribe]: () =>
+      [M.subscribe]: (input: Record<string, unknown>) =>
         Stream.unwrap(
           Effect.gen(function* () {
-            const queue = yield* Queue.unbounded<ArtifactEvent>();
-            events.push(queue);
+            yield* record(M.subscribe, input);
+            const gate = yield* Ref.get(server.subscribeGate);
+            if (gate !== null) yield* Deferred.await(gate);
+            if (
+              (yield* Ref.getAndUpdate(server.subscribeFailures, (n) => Math.max(0, n - 1))) > 0
+            ) {
+              return yield* transportLost();
+            }
+            const queue = yield* Effect.acquireRelease(
+              Queue.unbounded<ArtifactEvent, RpcClientError.RpcClientError>().pipe(
+                Effect.tap((queue) => Effect.sync(() => events.add(queue))),
+              ),
+              (queue) => Effect.sync(() => events.delete(queue)),
+            );
+            if (supportsReady && input.includeReady === true) {
+              yield* Queue.offer(queue, { type: "ready" });
+            }
+            yield* SubscriptionRef.update(server.listening, (count) => count + 1);
             yield* Deferred.succeed(subscribed, undefined);
             return Stream.fromQueue(queue);
           }),
         ),
     };
+    const initialConfig = fixture.interruptsInitialConfig
+      ? Effect.interrupt
+      : Effect.succeed({
+          environment: {
+            capabilities: supportsReady ? { forkArtifactsSubscribeReady: true } : {},
+          },
+        });
     return {
-      session: { client, closed: Effect.never } as unknown as RpcSession,
+      session: { client, closed: Effect.never, initialConfig } as unknown as RpcSession,
       subscribed,
       events,
     } satisfies FakeSession;
@@ -273,9 +328,23 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
         ? prepared
         : { ...prepared, httpAuthorization: fixture.authorization },
     );
-    const fake = yield* makeSession(fixture);
-    currentSessions.set(fixture.id, fake);
-    const sessionRef = yield* SubscriptionRef.make(Option.some(fake.session));
+    const server: FakeServer = {
+      fixture,
+      libraries: new Map(
+        Object.entries(fixture.libraries ?? {}).map(([projectId, items]) => [
+          projectId,
+          [...items],
+        ]),
+      ),
+      listFailure: yield* Ref.make<ArtifactError | null>(null),
+      subscribeGate: yield* Ref.make<Deferred.Deferred<void> | null>(null),
+      subscribeFailures: yield* Ref.make(0),
+      listening: yield* SubscriptionRef.make(0),
+      current: null,
+    };
+    servers.set(fixture.id, server);
+    if (fixture.connected !== false) server.current = yield* makeSession(server);
+    const sessionRef = yield* SubscriptionRef.make(Option.fromNullishOr(server.current?.session));
     sessionRefs.set(fixture.id, sessionRef);
     supervisors.set(
       fixture.id,
@@ -313,6 +382,10 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
       EnvironmentSupervisor.EnvironmentSupervisor,
       supervisorOf(environmentId),
     );
+  const deliveryPauses = new Map<
+    EnvironmentId,
+    { readonly held: Deferred.Deferred<void>; readonly resume: Deferred.Deferred<void> }
+  >();
   const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
     environmentId,
     stream,
@@ -321,6 +394,17 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
       stream,
       EnvironmentSupervisor.EnvironmentSupervisor,
       supervisorOf(environmentId),
+    ).pipe(
+      Stream.tap(() =>
+        Effect.suspend(() => {
+          const pause = deliveryPauses.get(environmentId);
+          if (pause === undefined) return Effect.void;
+          deliveryPauses.delete(environmentId);
+          return Deferred.succeed(pause.held, undefined).pipe(
+            Effect.andThen(Deferred.await(pause.resume)),
+          );
+        }),
+      ),
     );
   const runtime = Atom.runtime(
     Layer.mergeAll(
@@ -373,19 +457,102 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
       ),
     /** Waits until the environment's current session has its event stream open. */
     subscribed: (environmentId: EnvironmentId) =>
-      Deferred.await(currentSessions.get(environmentId)!.subscribed),
+      Deferred.await(servers.get(environmentId)!.current!.subscribed),
+    /** Waits until `count` subscribe streams, over every session, have started listening. */
+    awaitListening: (environmentId: EnvironmentId, count: number) =>
+      SubscriptionRef.changes(servers.get(environmentId)!.listening).pipe(
+        Stream.filter((listening) => listening >= count),
+        Stream.runHead,
+      ),
     emit: (environmentId: EnvironmentId, event: ArtifactEvent) =>
-      Effect.forEach(currentSessions.get(environmentId)!.events, (queue) =>
+      Effect.forEach(servers.get(environmentId)!.current?.events ?? [], (queue) =>
         Queue.offer(queue, event),
       ),
+    /**
+     * Adds an artifact on the server, as another client would, and announces it to every stream
+     * listening now. A stream not yet listening misses the announcement.
+     */
+    createOnServer: Effect.fn("TestForkArtifacts.createOnServer")(function* (
+      environmentId: EnvironmentId,
+      projectId: ProjectId,
+      path: string,
+      overrides: Partial<ArtifactSummary> = {},
+    ) {
+      const server = servers.get(environmentId)!;
+      const created = artifactSummary(projectId, path, overrides);
+      server.libraries.set(projectId, [...(server.libraries.get(projectId) ?? []), created]);
+      yield* Effect.forEach(server.current?.events ?? [], (queue) =>
+        Queue.offer(queue, {
+          type: "changed",
+          projectId,
+          artifactKey: created.key,
+          reason: "created",
+        }),
+      );
+      return created;
+    }),
+    /** Answers every `forkArtifacts.list` with an error until `failLists(id, false)`. */
+    failLists: (environmentId: EnvironmentId, failing: boolean) =>
+      Ref.set(
+        servers.get(environmentId)!.listFailure,
+        failing
+          ? new ArtifactError({ code: "storage_error", message: "The library could not be read." })
+          : null,
+      ),
+    /**
+     * Holds every subscribe from here on before it listens, until the returned effect runs, as a
+     * server slow to finish `PubSub.subscribe`.
+     */
+    holdSubscribes: Effect.fn("TestForkArtifacts.holdSubscribes")(function* (
+      environmentId: EnvironmentId,
+    ) {
+      const server = servers.get(environmentId)!;
+      const gate = yield* Deferred.make<void>();
+      yield* Ref.set(server.subscribeGate, gate);
+      return Ref.set(server.subscribeGate, null).pipe(
+        Effect.andThen(Deferred.succeed(gate, undefined)),
+        Effect.asVoid,
+      );
+    }),
+    /**
+     * Holds the next event the client takes from the environment's streams before it handles it,
+     * as a busy client would, until `resume` runs. `paused` waits until one is held.
+     */
+    pauseDelivery: Effect.fn("TestForkArtifacts.pauseDelivery")(function* (
+      environmentId: EnvironmentId,
+    ) {
+      const pause = { held: yield* Deferred.make<void>(), resume: yield* Deferred.make<void>() };
+      deliveryPauses.set(environmentId, pause);
+      return {
+        paused: Deferred.await(pause.held),
+        resume: Deferred.succeed(pause.resume, undefined).pipe(Effect.asVoid),
+      };
+    }),
+    /** Fails the next `count` subscribes with a transport error before they listen. */
+    failNextSubscribes: (environmentId: EnvironmentId, count: number) =>
+      Ref.set(servers.get(environmentId)!.subscribeFailures, count),
+    /** Ends each open event stream with a transport error while the session stays up. */
+    failSubscriptions: (environmentId: EnvironmentId) =>
+      Effect.forEach([...(servers.get(environmentId)!.current?.events ?? [])], (queue) =>
+        Queue.fail(queue, transportLost()),
+      ),
+    /** Attaches a new session, as a first connect or a reconnect does. */
+    connect: Effect.fn("TestForkArtifacts.connect")(function* (environmentId: EnvironmentId) {
+      const server = servers.get(environmentId)!;
+      const ref = sessionRefs.get(environmentId)!;
+      server.current = yield* makeSession(server);
+      yield* SubscriptionRef.set(ref, Option.some(server.current.session));
+    }),
+    /** Drops the environment's session, as a lost connection does. */
+    disconnect: (environmentId: EnvironmentId) =>
+      SubscriptionRef.set(sessionRefs.get(environmentId)!, Option.none()),
     /** Drops the environment's session and attaches a new one, as a reconnect does. */
     reconnect: Effect.fn("TestForkArtifacts.reconnect")(function* (environmentId: EnvironmentId) {
-      const fixture = fixtures.find(({ id }) => id === environmentId)!;
+      const server = servers.get(environmentId)!;
       const ref = sessionRefs.get(environmentId)!;
       yield* SubscriptionRef.set(ref, Option.none());
-      const next = yield* makeSession(fixture);
-      currentSessions.set(environmentId, next);
-      yield* SubscriptionRef.set(ref, Option.some(next.session));
+      server.current = yield* makeSession(server);
+      yield* SubscriptionRef.set(ref, Option.some(server.current.session));
     }),
   };
 });

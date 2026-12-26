@@ -67,7 +67,11 @@ const handlersFor = (service: ArtifactService["Service"], delivery: ArtifactDeli
       service.disconnectRemote(input.projectId),
     [M.setDefaultGithubOrg]: (input: ArtifactSetDefaultGithubOrgInput) =>
       service.setDefaultGithubOrg(input.org),
-    [M.subscribe]: (input: ArtifactSubscribeInput) => service.subscribe(input.projectId),
+    [M.subscribe]: (input: ArtifactSubscribeInput) =>
+      service.subscribe(
+        input.projectId,
+        input.includeReady === true ? { includeReady: true } : undefined,
+      ),
   }) as const;
 
 const unavailableError = () =>

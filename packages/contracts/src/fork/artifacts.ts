@@ -315,6 +315,8 @@ export type ArtifactSetDefaultGithubOrgInput = typeof ArtifactSetDefaultGithubOr
 
 export const ArtifactSubscribeInput = Schema.Struct({
   projectId: Schema.optionalKey(ProjectId),
+  /** Asks for a `ready` event once the stream is listening; older servers ignore it. */
+  includeReady: Schema.optionalKey(Schema.Boolean),
 });
 export type ArtifactSubscribeInput = typeof ArtifactSubscribeInput.Type;
 
@@ -330,6 +332,12 @@ export const ArtifactChangeReason = Schema.Literals([
   "synced",
 ]);
 export type ArtifactChangeReason = typeof ArtifactChangeReason.Type;
+
+/** The stream is listening: a change made from here on arrives as an event. */
+export const ArtifactReadyEvent = Schema.Struct({
+  type: Schema.Literal("ready"),
+});
+export type ArtifactReadyEvent = typeof ArtifactReadyEvent.Type;
 
 export const ArtifactChangedEvent = Schema.Struct({
   type: Schema.Literal("changed"),
@@ -354,7 +362,11 @@ export const ArtifactPresentEvent = Schema.Struct({
 });
 export type ArtifactPresentEvent = typeof ArtifactPresentEvent.Type;
 
-export const ArtifactEvent = Schema.Union([ArtifactChangedEvent, ArtifactPresentEvent]);
+export const ArtifactEvent = Schema.Union([
+  ArtifactReadyEvent,
+  ArtifactChangedEvent,
+  ArtifactPresentEvent,
+]);
 export type ArtifactEvent = typeof ArtifactEvent.Type;
 
 export const ArtifactErrorCode = Schema.Literals([

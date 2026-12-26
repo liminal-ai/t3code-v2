@@ -2,6 +2,7 @@ import { assert, expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ArtifactCreateInput, ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -1591,14 +1592,44 @@ it.effect(
             event.type === "changed" ? `changed:${event.reason}` : event.type,
           ),
         ).toEqual(["changed:created", "present", "changed:deleted"]);
-        assert(events.every((event) => event.projectId === FAMILY));
+        assert(events.every((event) => event.type !== "ready" && event.projectId === FAMILY));
         expect(events[0]).toMatchObject({ artifactKey: note.key, path: "note.md" });
-        expect((yield* Fiber.join(everything)).map((event) => event.projectId)).toEqual([
-          WORK,
-          FAMILY,
-        ]);
+        expect(
+          (yield* Fiber.join(everything)).map((event) =>
+            event.type === "ready" ? null : event.projectId,
+          ),
+        ).toEqual([WORK, FAMILY]);
       }),
     ),
+);
+
+it.effect("opens with a ready event only when asked, once the stream is listening", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const listening = yield* Deferred.make<void>();
+      // Not started eagerly: only `ready` says the subscription is in place.
+      const asked = yield* h.service.subscribe(FAMILY, { includeReady: true }).pipe(
+        Stream.tap((event) =>
+          event.type === "ready" ? Deferred.succeed(listening, undefined) : Effect.void,
+        ),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      const unasked = yield* h.service
+        .subscribe(FAMILY)
+        .pipe(Stream.take(1), Stream.runCollect, Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(listening);
+      const note = yield* h.create("note.md", "# Note");
+
+      expect(yield* Fiber.join(asked)).toEqual([
+        { type: "ready" },
+        expect.objectContaining({ type: "changed", reason: "created", artifactKey: note.key }),
+      ]);
+      expect((yield* Fiber.join(unasked)).map((event) => event.type)).toEqual(["changed"]);
+    }),
+  ),
 );
 
 it.effect(
