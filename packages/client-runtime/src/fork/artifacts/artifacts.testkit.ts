@@ -88,6 +88,8 @@ export interface ArtifactsEnvironmentFixture {
    * False plays an older server, which does neither. True by default.
    */
   readonly supportsSubscribeReady?: boolean;
+  /** Each session's `initialConfig` ends interrupted, as when its attempt is torn down. */
+  readonly interruptsInitialConfig?: boolean;
 }
 
 export interface ServerCall {
@@ -280,9 +282,13 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
           }),
         ),
     };
-    const initialConfig = Effect.succeed({
-      environment: { capabilities: supportsReady ? { forkArtifactsSubscribeReady: true } : {} },
-    });
+    const initialConfig = fixture.interruptsInitialConfig
+      ? Effect.interrupt
+      : Effect.succeed({
+          environment: {
+            capabilities: supportsReady ? { forkArtifactsSubscribeReady: true } : {},
+          },
+        });
     return {
       session: { client, closed: Effect.never, initialConfig } as unknown as RpcSession,
       subscribed,

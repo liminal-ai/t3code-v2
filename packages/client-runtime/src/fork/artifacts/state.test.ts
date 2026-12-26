@@ -454,6 +454,20 @@ describe("reading on ready", () => {
     }),
   );
 
+  it.effect("reads nothing when the attempt is interrupted while its config loads", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, libraryReads } = yield* makeState({
+        interruptsInitialConfig: true,
+      });
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* read(atoms.library(HOME, FAMILY));
+      yield* mount(atoms.events(HOME));
+      yield* settle;
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(1);
+      expect(yield* subscribeInputs(harness, HOME)).toEqual([]);
+    }),
+  );
+
   it.effect("reads nothing on ready before any library is read, then once per library", () =>
     Effect.gen(function* () {
       const { harness, atoms, mount, read, libraryReads, follow } = yield* makeState();

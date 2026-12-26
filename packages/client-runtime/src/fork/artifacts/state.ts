@@ -46,7 +46,7 @@ const supportsSubscribeReady = (session: RpcSession) =>
         Effect.map(
           (config) => config.environment.capabilities.forkArtifactsSubscribeReady === true,
         ),
-        Effect.catchCause(() => Effect.succeed(false)),
+        Effect.orElseSucceed(() => false),
       );
 
 const parseKey = (key: string) =>
