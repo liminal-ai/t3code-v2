@@ -6,10 +6,28 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
+  t3CodeOrchestrationSections,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
 import { buildRuntimeInstructions } from "./runtimeInstructions.ts";
+
+describe("T3 orchestration instructions", () => {
+  it("say where finished deliverables go, and keep every section under Codex's limit", () => {
+    assert.include(
+      T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+      "- Link project files for WIP/source. Publish user-facing deliverables to Artifacts (`artifact_*`) with source refs where useful and link the artifact; no auto-copying repo files.",
+    );
+    for (const nativeSubagents of [true, false]) {
+      for (const section of t3CodeOrchestrationSections(nativeSubagents, {
+        themeRouting: true,
+        widgetRouting: true,
+      })) {
+        assert.isAtMost(new TextEncoder().encode(section).byteLength, 4_000);
+      }
+    }
+  });
+});
 
 describe("T3 device instructions", () => {
   it.each([

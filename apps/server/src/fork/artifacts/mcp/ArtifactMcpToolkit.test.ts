@@ -352,6 +352,12 @@ describe("artifact MCP toolkit", () => {
         expect(found.map((tool) => tool.name).toSorted(), query).toEqual(ARTIFACT_TOOLS.toSorted());
         expect(found.every((tool) => tool.inputSchema !== undefined)).toBe(true);
       }
+      const deliverables = yield* callTool(proxied, "tool_search", { query: "deliverables" });
+      expect(
+        (deliverables.structuredContent as McpToolExposure.ToolSearchResult).tools
+          .map((tool) => tool.name)
+          .toSorted(),
+      ).toEqual(["artifact_show", "artifact_write"]);
       const showSearch = yield* callTool(proxied, "tool_search", { query: "show artifact" });
       expect(
         (showSearch.structuredContent as McpToolExposure.ToolSearchResult).tools[0]?.name,

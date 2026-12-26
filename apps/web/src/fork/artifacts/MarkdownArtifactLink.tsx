@@ -11,13 +11,13 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import { LibraryBigIcon } from "lucide-react";
 import { use } from "react";
 
 import { ContextChip, ContextChipLabel, type ContextChipKind } from "~/components/ContextChip";
 import { UnresolvedChip } from "~/components/contextChipParts";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
-import { ArtifactIcon } from "./ArtifactIcon";
 import {
   ArtifactsHomeContext,
   openArtifactFromHome,
@@ -88,11 +88,15 @@ export function MarkdownArtifactLink(props: {
           data-markdown-copy={copyMarkdown}
           onClick={() => openArtifactFromHome(home, artifact?.key ?? link.key)}
         >
-          <ArtifactIcon kind={artifact?.kind ?? "markdown"} />
+          <LibraryBigIcon aria-hidden />
           <ContextChipLabel>{title}</ContextChipLabel>
         </ContextChip>
       }
-      label={`Open in ${home.projectName} artifacts`}
+      label={
+        artifact
+          ? `Artifact in ${home.projectName} · ${artifact.path}`
+          : `Artifact in ${home.projectName}`
+      }
     />
   );
 }

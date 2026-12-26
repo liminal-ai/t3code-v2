@@ -301,7 +301,7 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
   const markdown = kind === "markdown" && text !== null ? splitTitle(text) : null;
   const tall = kind === "site" || kind === "pdf" || kind === "html";
   const folders = folderSegments(artifact.folder);
-  const eyebrow = [props.projectName, ...folders].join(" / ");
+  const eyebrow = `Artifact · ${[props.projectName, ...folders].join(" / ")}`;
 
   const body = (() => {
     if (draft !== null) {
@@ -397,9 +397,18 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
       ) : null}
       <header className="mb-5">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <p className="min-w-0 truncate text-3xs font-semibold tracking-widest text-primary uppercase">
-            {eyebrow}
-          </p>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <p className="min-w-0 truncate text-3xs font-semibold tracking-widest text-primary uppercase" />
+              }
+            >
+              {eyebrow}
+            </TooltipTrigger>
+            <TooltipPopup>
+              Saved in {props.projectName}'s artifact library, separate from project files.
+            </TooltipPopup>
+          </Tooltip>
           {props.presentedBy ? (
             <span className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/8 px-2 py-px text-2xs text-foreground">
               <PresentationIcon aria-hidden className="size-3 text-primary" />
@@ -429,6 +438,8 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
           <p className="mt-1.5 text-sm text-muted-foreground text-pretty">{artifact.description}</p>
         ) : null}
         <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-xs text-muted-foreground">
+          <span className="truncate font-mono text-2xs">{artifact.path}</span>
+          <span aria-hidden>·</span>
           <span>Updated {timeAgo(artifact.updatedAt, props.nowMs)}</span>
           {kind === "markdown" ? null : (
             <span className="rounded border px-1.5 py-px text-3xs font-medium tracking-wide uppercase">

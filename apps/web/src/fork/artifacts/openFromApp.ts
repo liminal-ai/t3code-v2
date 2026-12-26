@@ -25,5 +25,6 @@ export function openGroupArtifacts(
     threadTitle: thread?.title ?? null,
     artifactKey: null,
     presentedBy: null,
+    openMode: "browse",
   });
 }
