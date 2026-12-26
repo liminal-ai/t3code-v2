@@ -58,10 +58,27 @@ export const baseNameOf = (relativePath: string) =>
 export const isSameOrInside = (relativePath: string, folder: string) =>
   folder === "" || relativePath === folder || relativePath.startsWith(`${folder}/`);
 
-const PROJECT_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+const PROJECT_ID_UNSAFE = /[/\\\s\u0000-\u001f\u007f]/;
+const PROJECT_SEGMENT_PLAIN_BYTE = /^[A-Za-z0-9._-]$/;
+const utf8 = new TextEncoder();
 
-export const safeProjectSegment = (projectId: string): string | null =>
-  PROJECT_ID_PATTERN.test(projectId) && projectId !== "." && projectId !== ".." ? projectId : null;
+/**
+ * The folder name under `projects/` for a project id. Plain ids (`[A-Za-z0-9._-]`) keep their
+ * name, so existing libraries stay where they are; every other UTF-8 byte, `%` included, becomes
+ * `%XX`, so `mcp:<uuid>` lives in `mcp%3A<uuid>` and no two ids share a folder.
+ */
+export const safeProjectSegment = (projectId: string): string | null => {
+  if (projectId.length === 0 || projectId === "." || projectId === "..") return null;
+  if (PROJECT_ID_UNSAFE.test(projectId)) return null;
+  let segment = "";
+  for (const byte of utf8.encode(projectId)) {
+    const char = String.fromCharCode(byte);
+    segment += PROJECT_SEGMENT_PLAIN_BYTE.test(char)
+      ? char
+      : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return segment.length > MAX_SEGMENT_LENGTH ? null : segment;
+};
 
 export const artifactProjectDir = Effect.fn("ArtifactPaths.artifactProjectDir")(function* (
   artifactsDir: string,
@@ -75,7 +92,15 @@ export const artifactProjectDir = Effect.fn("ArtifactPaths.artifactProjectDir")(
       message: `The project id "${projectId}" cannot hold artifacts.`,
     });
   }
-  return path.join(artifactsDir, "projects", segment);
+  const projectsDir = path.join(artifactsDir, "projects");
+  const dir = path.join(projectsDir, segment);
+  if (path.dirname(dir) !== projectsDir || path.basename(dir) !== segment) {
+    return yield* new ArtifactError({
+      code: "invalid_input",
+      message: `The project id "${projectId}" cannot hold artifacts.`,
+    });
+  }
+  return dir;
 });
 
 export const describeCause = (cause: unknown) =>

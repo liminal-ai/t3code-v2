@@ -1796,3 +1796,153 @@ it.effect("refuses a project T3 does not know, and creates no folder for it", ()
     ),
   ),
 );
+
+const MCP_UUID = "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b";
+const MCP_PROJECT = ProjectId.make(`mcp:${MCP_UUID}`);
+const MCP_SEGMENT = `mcp%3A${MCP_UUID}`;
+
+it.effect("runs the whole artifact lifecycle in a project whose id is mcp:<uuid>", () => {
+  const { gh, layer } = makeLayer();
+  return Effect.gen(function* () {
+    const h = yield* harness;
+    const dir = h.path.join(h.config.artifactsDir, "projects", MCP_SEGMENT);
+    const git = (args: ReadonlyArray<string>) => h.gitText(MCP_SEGMENT, args);
+
+    const plan = yield* h.service.create({
+      projectId: MCP_PROJECT,
+      path: "notes/plan.md",
+      content: "# Plan\nv1",
+      actor: PATRICK,
+    });
+    expect(plan).toMatchObject({
+      projectId: MCP_PROJECT,
+      path: "notes/plan.md",
+      viewerPath: `/artifacts/${MCP_SEGMENT}/notes/plan.md?id=${plan.artifactId}`,
+      directPath: `/api/artifacts/direct/${MCP_SEGMENT}/notes/plan.md?id=${plan.artifactId}`,
+    });
+    const trip = yield* h.site(
+      "trips/companion",
+      { "index.html": "<title>Companion</title>", "app.js": "x" },
+      MCP_PROJECT,
+    );
+    expect([trip.kind, trip.fileCount]).toEqual(["site", 2]);
+
+    expect(yield* h.fs.readDirectory(h.path.join(h.config.artifactsDir, "projects"))).toEqual([
+      MCP_SEGMENT,
+    ]);
+    expect(yield* h.fs.exists(h.path.join(dir, "notes", "plan.md"))).toBe(true);
+    expect((yield* h.fs.stat(h.config.artifactsDir)).mode & 0o777).toBe(0o700);
+    expect((yield* h.fs.stat(dir)).mode & 0o777).toBe(0o700);
+
+    expect(h.paths((yield* h.listAll(MCP_PROJECT)).items)).toEqual([
+      "notes/plan.md",
+      "trips/companion",
+    ]);
+    expect((yield* h.service.get({ projectId: MCP_PROJECT, key: plan.key })).content).toBe(
+      "# Plan\nv1",
+    );
+    const v2 = yield* h.service.update({
+      projectId: MCP_PROJECT,
+      key: plan.key,
+      content: "# Plan\nv2",
+      expectedRevision: plan.revision,
+      actor: LEE,
+    });
+    const moved = yield* h.service.move({
+      projectId: MCP_PROJECT,
+      key: plan.key,
+      toPath: "archive/plan.md",
+      actor: LEE,
+    });
+    expect(moved.moved.map((item) => [item.artifactId, item.toPath])).toEqual([
+      [plan.artifactId, "archive/plan.md"],
+    ]);
+    const restored = yield* h.service.restore({
+      projectId: MCP_PROJECT,
+      key: plan.key,
+      revision: plan.revision,
+      actor: LEE,
+    });
+    expect([restored.path, restored.key]).toEqual(["archive/plan.md", plan.key]);
+    expect((yield* h.service.get({ projectId: MCP_PROJECT, key: plan.key })).content).toBe(
+      "# Plan\nv1",
+    );
+    expect(
+      (yield* h.service.history({ projectId: MCP_PROJECT, key: plan.key })).map((e) => e.message),
+    ).toEqual([
+      `Restore archive/plan.md from ${plan.revision.slice(0, 7)}`,
+      "Move notes/plan.md to archive/plan.md",
+      "Update notes/plan.md",
+      "Create notes/plan.md",
+    ]);
+    expect(v2.revision).not.toBe(plan.revision);
+    yield* h.service.delete({ projectId: MCP_PROJECT, key: trip.key, actor: LEE });
+    expect(h.paths((yield* h.listAll(MCP_PROJECT)).items)).toEqual(["archive/plan.md"]);
+
+    yield* h.service.setDefaultGithubOrg("liminal");
+    const remote = yield* h.service.createRemote({ projectId: MCP_PROJECT, repoName: "  " });
+    expect([remote.remoteOwner, remote.remoteRepo]).toEqual([
+      "liminal",
+      `mcp-${MCP_UUID}-artifacts`,
+    ]);
+    expect(gh.calls[0]?.[2]).toBe(`liminal/mcp-${MCP_UUID}-artifacts`);
+
+    expect(yield* git(["fsck", "--full", "--no-progress"])).toBe("");
+    const meta = JSON.parse(
+      yield* h.fs.readFileString(h.path.join(dir, ".t3-artifacts", "meta.json")),
+    ) as { readonly version: number; readonly artifacts: Record<string, { path: string }> };
+    expect(Object.values(meta.artifacts).map((entry) => entry.path)).toEqual(["archive/plan.md"]);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("keeps mcp:<uuid> projects apart from look-alike ids and ordinary uuid projects", () =>
+  withService(
+    Effect.gen(function* () {
+      const h = yield* harness;
+      const ids = [
+        [MCP_PROJECT, MCP_SEGMENT],
+        [ProjectId.make(`mcp_${MCP_UUID}`), `mcp_${MCP_UUID}`],
+        [ProjectId.make(`mcp%3A${MCP_UUID}`), `mcp%253A${MCP_UUID}`],
+        [ProjectId.make(MCP_UUID), MCP_UUID],
+      ] as const;
+      for (const [projectId] of ids) {
+        yield* h.service.create({
+          projectId,
+          path: "notes/owner.md",
+          content: `# ${projectId}`,
+          actor: PATRICK,
+        });
+      }
+      expect(
+        (yield* h.fs.readDirectory(h.path.join(h.config.artifactsDir, "projects"))).toSorted(),
+      ).toEqual(ids.map(([, segment]) => segment).toSorted());
+      for (const [projectId, segment] of ids) {
+        const items = (yield* h.listAll(projectId)).items;
+        expect(items.map((item) => [item.projectId, item.path])).toEqual([
+          [projectId, "notes/owner.md"],
+        ]);
+        expect(
+          (yield* h.service.get({ projectId, key: "path:notes/owner.md" })).content,
+          projectId,
+        ).toBe(`# ${projectId}`);
+        expect(yield* h.fs.readFileString(h.onDisk(segment, "notes/owner.md")), segment).toBe(
+          `# ${projectId}`,
+        );
+      }
+    }),
+  ),
+);
+
+it("names the default GitHub repository after the project id, in characters GitHub accepts", () => {
+  expect(ArtifactService.defaultGithubRepoName("work")).toBe("work-artifacts");
+  expect(ArtifactService.defaultGithubRepoName(`mcp:${MCP_UUID}`)).toBe(
+    `mcp-${MCP_UUID}-artifacts`,
+  );
+  expect(ArtifactService.defaultGithubRepoName(":::")).toBe("project-artifacts");
+  expect(ArtifactService.defaultGithubRepoName(`:${"a".repeat(120)}`)).toBe(
+    `${"a".repeat(90)}-artifacts`,
+  );
+  expect(ArtifactService.defaultGithubRepoName(`${"a".repeat(89)}:b`)).toBe(
+    `${"a".repeat(89)}-artifacts`,
+  );
+});

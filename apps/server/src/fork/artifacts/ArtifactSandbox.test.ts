@@ -10,6 +10,7 @@ import { chromium, type Frame, type Page } from "playwright-core";
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../../auth/SessionStore.ts";
 import * as ServerHttp from "../../http.ts";
+import { ArtifactDelivery } from "./ArtifactDelivery.ts";
 import * as ArtifactRoutes from "./ArtifactRoutes.ts";
 import {
   SECRET_MARKER,
@@ -221,5 +222,50 @@ describe("artifact sandbox in real Chromium", () => {
         expect(standalone.sibling.status).toBe(404);
         expect(standalone.sibling.body).not.toContain(SECRET_MARKER);
       }).pipe(Effect.provide(makeArtifactStackLayer({ devUrl }))),
+  );
+
+  it.effect("a site in an mcp:<uuid> project renders from its grant and reaches nothing else", () =>
+    Effect.gen(function* () {
+      const mcpProject = ProjectId.make("mcp:6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b");
+      const { origin } = yield* serveForTest(
+        Layer.mergeAll(ArtifactRoutes.layer, ServerHttp.layerBrowserApiCors),
+      );
+      const { tripSite } = yield* seedTripLibrary(mcpProject);
+      const delivery = yield* ArtifactDelivery;
+      const grant = yield* delivery.issueGrant({ projectId: mcpProject, key: tripSite.key });
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const sessions = yield* SessionStore.SessionStore;
+      const session = yield* auth.issueSession({ scopes: [AuthOrchestrationReadScope] });
+
+      const browser = yield* Effect.acquireRelease(
+        Effect.promise(() => chromium.launch({ headless: true })),
+        (launched) => Effect.promise(() => launched.close()),
+      );
+      const result = yield* Effect.promise(async () => {
+        const context = await browser.newContext();
+        await context.addCookies([
+          { name: sessions.cookieName, value: session.token, url: origin, httpOnly: true },
+        ]);
+        const page = await context.newPage();
+        const response = await page.goto(`${origin}${grant.relativeUrl}`);
+        const fromGrant = {
+          url: page.url(),
+          csp: response?.headers()["content-security-policy"],
+          stops: await renderedStops(page),
+          report: await page.evaluate<SandboxReport>(PROBE_SANDBOX),
+        };
+        await page.goto(`${origin}${tripSite.directPath}`);
+        return { fromGrant, fromDirect: { url: page.url(), stops: await renderedStops(page) } };
+      });
+      expect(tripSite.directPath).toContain("/api/artifacts/direct/mcp%3A");
+      expect(result.fromGrant.url).toMatch(SERVE_URL);
+      expect(result.fromGrant.csp).toBe(
+        "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+      );
+      expect(result.fromGrant.stops).toEqual(RENDERED_STOPS);
+      expectNoEscape(result.fromGrant.report, 401);
+      expect(result.fromDirect.url).toMatch(SERVE_URL);
+      expect(result.fromDirect.stops).toEqual(RENDERED_STOPS);
+    }).pipe(Effect.provide(makeArtifactStackLayer())),
   );
 });

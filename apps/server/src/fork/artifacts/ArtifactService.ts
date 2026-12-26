@@ -283,6 +283,20 @@ const slugify = (title: string) =>
     .replace(/^-+|-+$/g, "")
     .slice(0, 80);
 
+const REMOTE_REPO_SUFFIX = "-artifacts";
+
+/** `<projectId>-artifacts` when GitHub accepts it, else the id with its other characters as `-`. */
+export const defaultGithubRepoName = (projectId: string) => {
+  const plain = `${projectId}${REMOTE_REPO_SUFFIX}`;
+  if (ArtifactGit.isValidGithubName(plain)) return plain;
+  const stem = projectId
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .slice(0, 100 - REMOTE_REPO_SUFFIX.length)
+    .replace(/-+$/, "");
+  return `${stem.length === 0 ? "project" : stem}${REMOTE_REPO_SUFFIX}`;
+};
+
 const encodeCursor = (path: string) => Buffer.from(path, "utf8").toString("base64url");
 const decodeCursor = (cursor: string) => {
   const path = Buffer.from(cursor, "base64url").toString("utf8");
@@ -1338,7 +1352,7 @@ const make = Effect.gen(function* () {
         if (org === null) {
           return yield* invalidInput("Name a GitHub org, or set a default org first.");
         }
-        const repoName = input.repoName?.trim() || `${ctx.projectId}-artifacts`;
+        const repoName = input.repoName?.trim() || defaultGithubRepoName(ctx.projectId);
         yield* ensureFirstCommit(ctx);
         const created = yield* git.createPrivateGithubRepo({
           projectDir: ctx.dir,

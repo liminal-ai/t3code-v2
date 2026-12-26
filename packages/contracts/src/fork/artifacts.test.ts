@@ -26,6 +26,16 @@ const decodeEvent = Schema.decodeUnknownSync(ArtifactEvent);
 const decodeSummary = Schema.decodeUnknownExit(ArtifactSummary);
 
 describe("artifact links", () => {
+  it("encodes an mcp:<uuid> project id as one path segment", () => {
+    const uuid = "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b";
+    expect(artifactViewerPath(`mcp:${uuid}`, "notes/plan.md", "art_1")).toBe(
+      `/artifacts/mcp%3A${uuid}/notes/plan.md?id=art_1`,
+    );
+    expect(artifactDirectPath(`mcp:${uuid}`, "sites/trip")).toBe(
+      `/api/artifacts/direct/mcp%3A${uuid}/sites/trip`,
+    );
+  });
+
   it("encodes each path segment and keeps the slashes between them", () => {
     expect(encodeArtifactPathSegments("trips/florida trip/100% done?.md")).toBe(
       "trips/florida%20trip/100%25%20done%3F.md",

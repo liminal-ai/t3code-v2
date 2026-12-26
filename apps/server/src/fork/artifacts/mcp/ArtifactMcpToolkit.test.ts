@@ -53,6 +53,11 @@ const WORKSHOP = ProjectId.make("workshop");
 const THREAD_A = ThreadId.make("thread-family-a");
 const THREAD_B = ThreadId.make("thread-family-b");
 const THREAD_C = ThreadId.make("thread-workshop-c");
+const MCP_UUID = "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b";
+const MCP_PROJECT = ProjectId.make(`mcp:${MCP_UUID}`);
+const UUID_PROJECT = ProjectId.make("0b5e7a3c-1d2f-4a6b-9c8d-7e6f5a4b3c2d");
+const THREAD_M = ThreadId.make("thread-mcp-m");
+const THREAD_U = ThreadId.make("thread-uuid-u");
 const ARTIFACT_TOOLS = [
   "artifact_list",
   "artifact_read",
@@ -79,6 +84,8 @@ const SHELLS = [
   shell(THREAD_A, FAMILY, "Trip planner", "full-access"),
   shell(THREAD_B, FAMILY, "Budget helper", "approval-required"),
   shell(THREAD_C, WORKSHOP, "Shop notes", "auto-accept-edits"),
+  shell(THREAD_M, MCP_PROJECT, "MCP project", "full-access"),
+  shell(THREAD_U, UUID_PROJECT, "UUID project", "full-access"),
 ];
 
 const layerSeedThreads = Layer.effectDiscard(
@@ -101,6 +108,8 @@ const layerSeedThreads = Layer.effectDiscard(
     yield* eventSink.write({ events });
     yield* registerProject(FAMILY);
     yield* registerProject(WORKSHOP);
+    yield* registerProject(MCP_PROJECT);
+    yield* registerProject(UUID_PROJECT);
   }),
 );
 
@@ -309,7 +318,7 @@ const projectDir = (projectId: ProjectId) =>
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const path = yield* Path.Path;
-    return path.join(config.artifactsDir, "projects", projectId);
+    return path.join(config.artifactsDir, "projects", projectId.replaceAll(":", "%3A"));
   });
 
 const TRIP_SITE = [
@@ -931,5 +940,63 @@ describe("artifact MCP toolkit", () => {
       expect(forwarded).toHaveLength(4);
       expect((yield* list(A, { environmentId: environmentId })).totalCount).toBe(0);
     }).pipe(Effect.provide(layerForwardingTest)),
+  );
+
+  it.effect("works end to end in a project whose id is mcp:<uuid>, apart from a uuid project", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const M = threadScope(THREAD_M);
+      const U = threadScope(THREAD_U);
+      const segment = `mcp%3A${MCP_UUID}`;
+
+      expect(yield* list(M, {})).toMatchObject({ items: [], totalCount: 0 });
+      const note = yield* write(M, {
+        action: "create",
+        path: "notes/plan.md",
+        content: "# Plan\n",
+      });
+      expect(note.viewerPath).toBe(`/artifacts/${segment}/notes/plan.md?id=${note.key}`);
+      expect(note.directPath).toBe(`/api/artifacts/direct/${segment}/notes/plan.md?id=${note.key}`);
+      const site = yield* write(M, { action: "create", path: "sites/trip", siteFiles: TRIP_SITE });
+      expect((yield* list(M, {})).items.map((item) => item.path)).toEqual([
+        "notes/plan.md",
+        "sites/trip",
+      ]);
+      expect((yield* read(M, { key: note.key })).content).toBe("# Plan\n");
+      expect((yield* read(M, { key: site.key, siteFile: "data/stops.json" })).content).toBe(
+        '[{"name":"Key West"}]\n',
+      );
+      yield* write(M, { action: "update", key: note.key, content: "# Plan\nv2\n" });
+      expect(
+        yield* manage(M, { action: "move", key: note.key, toPath: "archive/plan.md" }),
+      ).toMatchObject({ fromPath: "notes/plan.md", toPath: "archive/plan.md" });
+      yield* manage(M, { action: "restore", key: note.key, revision: note.revision });
+      expect((yield* read(M, { key: note.key })).content).toBe("# Plan\n");
+      const shown = yield* show(M, { key: site.key });
+      expect([shown.presented, shown.viewerPath, shown.directPath]).toEqual([
+        true,
+        `/artifacts/${segment}/sites/trip?id=${site.key}`,
+        `/api/artifacts/direct/${segment}/sites/trip?id=${site.key}`,
+      ]);
+      expect(yield* manage(M, { action: "delete", key: site.key })).toMatchObject({
+        action: "delete",
+        deletedPath: "sites/trip",
+      });
+
+      const dir = yield* projectDir(MCP_PROJECT);
+      expect(dir.endsWith(`/projects/${segment}`)).toBe(true);
+      expect(yield* fs.exists(`${dir}/archive/plan.md`)).toBe(true);
+
+      expect((yield* list(U, {})).totalCount).toBe(0);
+      expect((yield* failed(U, "artifact_read", { key: note.key })).code).toBe("not_found");
+      expect((yield* failed(U, "artifact_list", { projectId: MCP_PROJECT })).code).toBe(
+        "capability_denied",
+      );
+      yield* write(U, { action: "create", path: "archive/plan.md", content: "# UUID\n" });
+      expect(yield* fs.readFileString(`${yield* projectDir(UUID_PROJECT)}/archive/plan.md`)).toBe(
+        "# UUID\n",
+      );
+      expect((yield* read(M, { key: "archive/plan.md" })).content).toBe("# Plan\n");
+    }).pipe(Effect.provide(layerTest)),
   );
 });

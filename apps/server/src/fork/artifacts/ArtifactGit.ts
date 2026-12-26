@@ -326,7 +326,7 @@ const make = Effect.fn("ArtifactGit.make")(function* (options: ArtifactGitOption
 
   const ensureRepo = Effect.fn("ArtifactGit.ensureRepo")(function* (projectDir: string) {
     yield* fs
-      .makeDirectory(projectDir, { recursive: true })
+      .makeDirectory(projectDir, { recursive: true, mode: 0o700 })
       .pipe(Effect.mapError(toStorageError("Could not create the project folder")));
     if (yield* isRepo(projectDir)) return;
     yield* git(projectDir, ["init", "-q", "-b", "main"]);
