@@ -204,7 +204,11 @@ export class ArtifactService extends Context.Service<
     readonly unarchive: (input: ArtifactUnarchiveInput) => Result<ArtifactSummary>;
     readonly promoteAttachment: (input: ArtifactPromoteInput) => Result<ArtifactSummary>;
     readonly presentArtifact: (input: ArtifactPresentInput) => Result<ArtifactPresentEvent>;
-    readonly subscribe: (projectId?: ProjectId) => Stream.Stream<ArtifactEvent>;
+    /** With `includeReady`, the stream opens with a `ready` event once it is listening. */
+    readonly subscribe: (
+      projectId?: ProjectId,
+      options?: { readonly includeReady?: boolean },
+    ) => Stream.Stream<ArtifactEvent>;
     readonly getRemote: (projectId: ProjectId) => Result<ArtifactRemoteView>;
     readonly createRemote: (input: ArtifactCreateRemoteInput) => Result<ArtifactRemoteView>;
     readonly connectRemote: (input: ArtifactConnectRemoteInput) => Result<ArtifactRemoteView>;
@@ -1695,9 +1699,21 @@ const make = Effect.gen(function* () {
     return event;
   });
 
-  const subscribe = (projectId?: ProjectId) =>
-    Stream.fromPubSub(events).pipe(
-      Stream.filter((event) => projectId === undefined || event.projectId === projectId),
+  const subscribe = (projectId?: ProjectId, options?: { readonly includeReady?: boolean }) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        // Subscribed before `ready` goes out, so a client that reads on `ready` misses nothing.
+        const subscription = yield* PubSub.subscribe(events);
+        const changes = Stream.fromSubscription(subscription).pipe(
+          Stream.filter(
+            (event) =>
+              projectId === undefined || event.type === "ready" || event.projectId === projectId,
+          ),
+        );
+        return options?.includeReady === true
+          ? Stream.concat(Stream.succeed<ArtifactEvent>({ type: "ready" }), changes)
+          : changes;
+      }),
     );
 
   const getRemote = Effect.fn("ArtifactService.getRemote")(function* (projectId: ProjectId) {

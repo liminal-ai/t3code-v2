@@ -11,6 +11,7 @@ import {
   ArtifactError,
   ArtifactEvent,
   ArtifactListInput,
+  ArtifactSubscribeInput,
   ArtifactSummary,
   FORK_ARTIFACTS_RPCS,
   FORK_ARTIFACTS_RPC_SCOPES,
@@ -186,6 +187,16 @@ describe("artifact rpc surface", () => {
         ],
       ).toBe(AuthOrchestrationOperateScope);
     }
+  });
+
+  it("asks for and decodes the subscribe ready event", () => {
+    const decodeSubscribe = Schema.decodeUnknownSync(ArtifactSubscribeInput);
+    expect(decodeSubscribe({})).toEqual({});
+    expect(decodeSubscribe({ projectId: "family", includeReady: true })).toEqual({
+      projectId: "family",
+      includeReady: true,
+    });
+    expect(decodeEvent({ type: "ready" })).toEqual({ type: "ready" });
   });
 
   it("streams subscribe events", () => {

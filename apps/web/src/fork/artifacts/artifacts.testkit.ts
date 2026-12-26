@@ -7,6 +7,7 @@ import {
   artifactViewerPath,
   type ArtifactHistoryEntry,
   type ArtifactKind,
+  type ArtifactListStatus,
   type ArtifactReadResult,
   type ArtifactRemoteView,
   type ArtifactSiteFileEntry,
@@ -110,6 +111,8 @@ export function createFakeArtifactsClient(
 ) {
   const calls: FakeCall[] = [];
   const store = new Map<string, Stored>();
+  const failingLists = new Set<ArtifactListStatus>();
+  let listsHeld: Promise<void> = Promise.resolve();
   let remote: ArtifactRemoteView = {
     defaultGithubOrg: null,
     remoteUrl: null,
@@ -199,9 +202,15 @@ export function createFakeArtifactsClient(
     }));
 
   const client: ForkArtifactsClient = {
-    list: (inputProjectId, options) =>
-      record("list", { projectId: inputProjectId, ...options }, () => {
-        const status = options?.status ?? "active";
+    list: async (inputProjectId, options) => {
+      const status = options?.status ?? "active";
+      const answer = record("list", { projectId: inputProjectId, ...options }, () => {
+        if (failingLists.has(status)) {
+          throw new ArtifactRequestError({
+            code: "unavailable",
+            message: "The library could not be reached.",
+          });
+        }
         const items = [...store.values()]
           .map((entry) => entry.summary)
           .filter(
@@ -209,7 +218,10 @@ export function createFakeArtifactsClient(
               status === "all" || (item.archivedAt !== undefined) === (status === "archived"),
           );
         return { items, nextCursor: null, totalCount: items.length };
-      }),
+      });
+      await listsHeld;
+      return answer;
+    },
     get: (input) =>
       record("get", input, (): ArtifactReadResult => {
         const entry = find(input.key);
@@ -406,5 +418,21 @@ export function createFakeArtifactsClient(
     },
     summary: (key: string) => find(key).summary,
     add,
+    /** Fails every list of `status` artifacts until called again with `false`. */
+    failLists: (status: ArtifactListStatus, failing: boolean) => {
+      if (failing) failingLists.add(status);
+      else failingLists.delete(status);
+    },
+    /** Keeps every list from here on in flight until the returned function runs. */
+    holdLists: () => {
+      let release = () => {};
+      listsHeld = new Promise((resolve) => {
+        release = () => {
+          listsHeld = Promise.resolve();
+          resolve();
+        };
+      });
+      return release;
+    },
   };
 }

@@ -4,12 +4,19 @@ import {
   FORK_ARTIFACTS_WS_METHODS,
   type ArtifactPresentEvent,
 } from "@t3tools/contracts/fork/artifacts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import type * as AsyncResult from "effect/reactivity/AsyncResult";
 import type * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import * as TestClock from "effect/testing/TestClock";
 
-import { artifactSummary, makeArtifactsHarness } from "./artifacts.testkit.ts";
+import {
+  artifactSummary,
+  makeArtifactsHarness,
+  type ArtifactsEnvironmentFixture,
+} from "./artifacts.testkit.ts";
 import { createForkArtifactsEnvironmentAtoms } from "./state.ts";
 
 const M = FORK_ARTIFACTS_WS_METHODS;
@@ -17,6 +24,9 @@ const HOME = EnvironmentId.make("home");
 const AWAY = EnvironmentId.make("away");
 const FAMILY = ProjectId.make("project-family");
 const WORK = ProjectId.make("project-work");
+
+/** A presentation `follow` sends itself to learn the client has handled what came before. */
+const CAUGHT_UP = ThreadId.make("thread-caught-up");
 
 const present: ArtifactPresentEvent = {
   type: "present",
@@ -30,9 +40,12 @@ const present: ArtifactPresentEvent = {
   requestedAt: "2026-12-24T12:00:00.000Z",
 };
 
-const makeState = Effect.fn("TestForkArtifacts.makeState")(function* () {
+const makeState = Effect.fn("TestForkArtifacts.makeState")(function* (
+  home: Omit<ArtifactsEnvironmentFixture, "id" | "libraries"> = {},
+) {
   const harness = yield* makeArtifactsHarness([
     {
+      ...home,
       id: HOME,
       libraries: {
         [FAMILY]: [
@@ -46,10 +59,18 @@ const makeState = Effect.fn("TestForkArtifacts.makeState")(function* () {
     { id: AWAY, libraries: { [FAMILY]: [artifactSummary(FAMILY, "away.md")] } },
   ]);
   const presented: Array<{ environmentId: EnvironmentId; event: ArtifactPresentEvent }> = [];
+  const caughtUp = new Map<EnvironmentId, Deferred.Deferred<void>>();
   const atoms = createForkArtifactsEnvironmentAtoms(harness.runtime, harness.registry, {
     getConnection: harness.getConnection,
     fetch: harness.fetch,
-    onPresent: (environmentId, event) => presented.push({ environmentId, event }),
+    onPresent: (environmentId, event) => {
+      if (event.threadId === CAUGHT_UP) {
+        const done = caughtUp.get(environmentId);
+        if (done !== undefined) Deferred.doneUnsafe(done, Exit.void);
+        return;
+      }
+      presented.push({ environmentId, event });
+    },
   });
   const { registry } = harness;
   const mount = <A>(atom: Atom.Atom<A>) =>
@@ -65,12 +86,32 @@ const makeState = Effect.fn("TestForkArtifacts.makeState")(function* () {
       .pipe(
         Effect.map((calls) => calls.filter(({ input }) => input.projectId === projectId).length),
       );
-  /** Mounts the environment's events and waits for its stream to open. */
+  /** Waits until the client has handled every event the server sent so far. */
+  const caughtUpWith = Effect.fn("TestForkArtifacts.caughtUpWith")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const done = yield* Deferred.make<void>();
+    caughtUp.set(environmentId, done);
+    yield* harness.emit(environmentId, { ...present, threadId: CAUGHT_UP });
+    yield* Deferred.await(done);
+  });
+  /** Mounts the environment's events, waits for its stream to open, and for `ready` to land. */
   const follow = Effect.fn("TestForkArtifacts.follow")(function* (environmentId: EnvironmentId) {
     yield* mount(atoms.events(environmentId));
     yield* harness.subscribed(environmentId);
+    yield* caughtUpWith(environmentId);
   });
-  return { harness, atoms, registry, presented, mount, read, libraryReads, follow };
+  return {
+    harness,
+    atoms,
+    registry,
+    presented,
+    mount,
+    read,
+    libraryReads,
+    follow,
+    caughtUpWith,
+  };
 });
 
 describe("fork artifacts environment atoms", () => {
@@ -110,14 +151,14 @@ describe("fork artifacts environment atoms", () => {
   it.effect("reads only the changed project's library again on a change event", () =>
     Effect.gen(function* () {
       const { harness, atoms, mount, read, libraryReads, follow } = yield* makeState();
+      yield* follow(HOME);
+      yield* follow(AWAY);
       yield* mount(atoms.library(HOME, FAMILY));
       yield* mount(atoms.library(HOME, WORK));
       yield* mount(atoms.library(AWAY, FAMILY));
       yield* read(atoms.library(HOME, FAMILY));
       yield* read(atoms.library(HOME, WORK));
       yield* read(atoms.library(AWAY, FAMILY));
-      yield* follow(HOME);
-      yield* follow(AWAY);
 
       yield* harness.emit(HOME, { type: "changed", projectId: FAMILY, reason: "created" });
       yield* harness.awaitCalls(HOME, M.list, 3);
@@ -130,9 +171,9 @@ describe("fork artifacts environment atoms", () => {
   it.effect("hands a presentation to the app with its environment", () =>
     Effect.gen(function* () {
       const { harness, atoms, presented, mount, read, follow } = yield* makeState();
+      yield* follow(AWAY);
       yield* mount(atoms.library(AWAY, FAMILY));
       yield* read(atoms.library(AWAY, FAMILY));
-      yield* follow(AWAY);
       yield* harness.emit(AWAY, present);
       yield* harness.emit(AWAY, { type: "changed", projectId: FAMILY, reason: "updated" });
       // Events arrive in order, so the change landing means the presentation did.
@@ -141,29 +182,30 @@ describe("fork artifacts environment atoms", () => {
     }),
   );
 
-  it.effect(
-    "reads an environment's libraries again on reconnect, but not on its first session",
-    () =>
-      Effect.gen(function* () {
-        const { harness, atoms, mount, read, libraryReads, follow } = yield* makeState();
-        yield* mount(atoms.library(HOME, FAMILY));
-        yield* mount(atoms.library(HOME, WORK));
-        yield* mount(atoms.library(AWAY, FAMILY));
-        yield* read(atoms.library(HOME, FAMILY));
-        yield* read(atoms.library(HOME, WORK));
-        yield* read(atoms.library(AWAY, FAMILY));
-        yield* follow(HOME);
-        yield* follow(AWAY);
-        expect(yield* libraryReads(HOME, FAMILY)).toBe(1);
-        expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
+  it.effect("reads an environment's libraries again on its first session and on reconnect", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, libraryReads, follow } = yield* makeState();
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* mount(atoms.library(HOME, WORK));
+      yield* mount(atoms.library(AWAY, FAMILY));
+      yield* read(atoms.library(HOME, FAMILY));
+      yield* read(atoms.library(HOME, WORK));
+      yield* read(atoms.library(AWAY, FAMILY));
+      // Read before the stream listened, so a change in between would be lost without a read on
+      // `ready`.
+      yield* follow(HOME);
+      yield* harness.awaitCalls(HOME, M.list, 4);
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(2);
+      expect(yield* libraryReads(HOME, WORK)).toBe(2);
+      expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
 
-        yield* harness.reconnect(HOME);
-        yield* harness.subscribed(HOME);
-        yield* harness.awaitCalls(HOME, M.list, 4);
-        expect(yield* libraryReads(HOME, FAMILY)).toBe(2);
-        expect(yield* libraryReads(HOME, WORK)).toBe(2);
-        expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
-      }),
+      yield* harness.reconnect(HOME);
+      yield* harness.subscribed(HOME);
+      yield* harness.awaitCalls(HOME, M.list, 6);
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(3);
+      expect(yield* libraryReads(HOME, WORK)).toBe(3);
+      expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
+    }),
   );
 
   it.effect("drops a forgotten environment's client and reads, and keeps the others", () =>
@@ -226,10 +268,11 @@ describe("fork artifacts environment atoms", () => {
       yield* harness.awaitCalls(HOME, M.list, 4);
 
       yield* follow(HOME);
+      yield* harness.awaitCalls(HOME, M.list, 5);
       yield* harness.reconnect(HOME);
       yield* harness.subscribed(HOME);
-      yield* harness.awaitCalls(HOME, M.list, 5);
-      expect(yield* libraryReads(HOME, FAMILY)).toBe(5);
+      yield* harness.awaitCalls(HOME, M.list, 6);
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(6);
       expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
     }),
   );
@@ -259,16 +302,19 @@ describe("the archived library", () => {
       const paths = (library: { readonly items: ReadonlyArray<{ readonly path: string }> }) =>
         library.items.map((item) => item.path);
       yield* Effect.acquireRelease(
+        Effect.sync(() => harness.registry.mount(atoms.events(HOME))),
+        (unmount) => Effect.sync(unmount),
+      );
+      yield* harness.subscribed(HOME);
+      yield* Effect.acquireRelease(
         Effect.sync(() => [
           harness.registry.mount(atoms.library(HOME, FAMILY)),
           harness.registry.mount(atoms.archivedLibrary(HOME, FAMILY)),
-          harness.registry.mount(atoms.events(HOME)),
         ]),
         (unmounts) => Effect.sync(() => unmounts.forEach((unmount) => unmount())),
       );
       expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toEqual(["notes/plan.md"]);
       expect(paths(yield* read(atoms.archivedLibrary(HOME, FAMILY)))).toEqual(["old/drive.md"]);
-      yield* harness.subscribed(HOME);
 
       yield* harness.emit(HOME, { type: "changed", projectId: FAMILY, reason: "archived" });
       yield* harness.awaitCalls(HOME, M.list, 4);
@@ -277,6 +323,167 @@ describe("the archived library", () => {
           .map(({ input }) => input.status ?? "active")
           .toSorted(),
       ).toEqual(["active", "active", "archived", "archived"]);
+    }),
+  );
+});
+
+const paths = (library: { readonly items: ReadonlyArray<{ readonly path: string }> }) =>
+  library.items.map((item) => item.path);
+
+/** Moves the test clock until `done` settles, for a resubscribe that waits out a retry delay. */
+const advanceUntil = <A, E>(done: Effect.Effect<A, E>) =>
+  Effect.raceFirst(
+    done,
+    Effect.forever(TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow))),
+  );
+
+const settle = Effect.repeat(Effect.yieldNow, { times: 20 });
+
+const subscribeInputs = (
+  harness: Effect.Success<ReturnType<typeof makeArtifactsHarness>>,
+  environmentId: EnvironmentId,
+) =>
+  harness
+    .callsTo(environmentId, M.subscribe)
+    .pipe(Effect.map((calls) => calls.map(({ input }) => input)));
+
+describe.each([
+  { server: "a server that sends ready", supportsSubscribeReady: true },
+  { server: "an older server", supportsSubscribeReady: false },
+])("recovering the libraries read so far, from $server", ({ supportsSubscribeReady }) => {
+  it.effect("loads a library that failed before the first session once it connects", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, libraryReads } = yield* makeState({
+        connected: false,
+        supportsSubscribeReady,
+      });
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* mount(atoms.archivedLibrary(HOME, FAMILY));
+      yield* mount(atoms.events(HOME));
+      expect(Exit.isFailure(yield* Effect.exit(read(atoms.library(HOME, FAMILY))))).toBe(true);
+      expect(Exit.isFailure(yield* Effect.exit(read(atoms.archivedLibrary(HOME, FAMILY))))).toBe(
+        true,
+      );
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(0);
+
+      yield* harness.connect(HOME);
+      yield* harness.awaitCalls(HOME, M.list, 2);
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toEqual([
+        "notes/plan.md",
+        "pages/menu.html",
+        "photos/beach.png",
+      ]);
+      expect((yield* read(atoms.archivedLibrary(HOME, FAMILY))).items).toEqual([]);
+      expect(yield* subscribeInputs(harness, HOME)).toEqual([
+        supportsSubscribeReady ? { includeReady: true } : {},
+      ]);
+    }),
+  );
+
+  it.effect("sees a change made after a read and before the stream listened", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, follow } = yield* makeState({
+        supportsSubscribeReady,
+      });
+      yield* mount(atoms.library(HOME, FAMILY));
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).not.toContain("notes/gap.md");
+      yield* harness.createOnServer(HOME, FAMILY, "notes/gap.md");
+
+      yield* follow(HOME);
+      yield* harness.awaitCalls(HOME, M.list, 2);
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toContain("notes/gap.md");
+    }),
+  );
+
+  it.effect("sees a change made while the stream was down on the same session", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, follow } = yield* makeState({
+        supportsSubscribeReady,
+      });
+      yield* follow(HOME);
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* read(atoms.library(HOME, FAMILY));
+
+      yield* harness.failSubscriptions(HOME);
+      yield* settle;
+      yield* harness.createOnServer(HOME, FAMILY, "notes/gap.md");
+      yield* advanceUntil(harness.awaitListening(HOME, 2));
+      yield* harness.awaitCalls(HOME, M.list, 2);
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toContain("notes/gap.md");
+      expect((yield* subscribeInputs(harness, HOME)).length).toBe(2);
+    }),
+  );
+
+  it.effect("sees a change made between sessions", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, follow } = yield* makeState({
+        supportsSubscribeReady,
+      });
+      yield* follow(HOME);
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* read(atoms.library(HOME, FAMILY));
+
+      yield* harness.disconnect(HOME);
+      yield* harness.createOnServer(HOME, FAMILY, "notes/gap.md");
+      yield* harness.connect(HOME);
+      yield* harness.awaitCalls(HOME, M.list, 2);
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toContain("notes/gap.md");
+    }),
+  );
+});
+
+describe("reading on ready", () => {
+  it.effect("waits for the server to listen, not for the attempt to start", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, libraryReads } = yield* makeState();
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* read(atoms.library(HOME, FAMILY));
+      const release = yield* harness.holdSubscribes(HOME);
+
+      yield* mount(atoms.events(HOME));
+      yield* harness.awaitCalls(HOME, M.subscribe, 1);
+      // The attempt has started, but the server is not listening, so this change goes unheard.
+      yield* harness.createOnServer(HOME, FAMILY, "notes/gap.md");
+      yield* settle;
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(1);
+
+      yield* release;
+      yield* harness.awaitCalls(HOME, M.list, 2);
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toContain("notes/gap.md");
+      expect(yield* subscribeInputs(harness, HOME)).toEqual([{ includeReady: true }]);
+    }),
+  );
+
+  it.effect("reads nothing on ready before any library is read, then once per library", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, libraryReads, follow } = yield* makeState();
+      yield* follow(HOME);
+      yield* settle;
+      expect((yield* harness.callsTo(HOME, M.list)).length).toBe(0);
+
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* Effect.all([read(atoms.library(HOME, FAMILY)), read(atoms.library(HOME, FAMILY))]);
+      yield* settle;
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(1);
+    }),
+  );
+
+  it.effect("leaves a failed read failed until something asks for it again", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, registry, mount, read, libraryReads, follow } = yield* makeState();
+      yield* follow(HOME);
+      yield* harness.failLists(HOME, true);
+      yield* mount(atoms.library(HOME, FAMILY));
+      expect(Exit.isFailure(yield* Effect.exit(read(atoms.library(HOME, FAMILY))))).toBe(true);
+      yield* TestClock.adjust("30 minutes");
+      yield* settle;
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(1);
+
+      yield* harness.failLists(HOME, false);
+      atoms.refreshProject(registry, HOME, FAMILY);
+      yield* harness.awaitCalls(HOME, M.list, 2);
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toContain("notes/plan.md");
     }),
   );
 });

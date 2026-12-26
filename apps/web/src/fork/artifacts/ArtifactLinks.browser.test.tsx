@@ -271,6 +271,111 @@ describe("t3-artifact links to archived artifacts", () => {
   });
 });
 
+describe("t3-artifact links whose library cannot be read", () => {
+  const TWO_LINKS =
+    "See [Packing checklist](t3-artifact://art_travel_packing_md) and " +
+    "[the drive plan](t3-artifact://path%3Atravel%2Fdrive%20plan.md).";
+  const unavailable = (title: string) =>
+    page.getByRole("button", { name: `Retry loading artifact, ${title}` });
+
+  it("offers a retry, not missing, when the library cannot be reached", async () => {
+    using env = await setup();
+    env.fake.failLists("active", true);
+    await using _screen = await render(<Thread registry={env.registry} text={TWO_LINKS} />);
+    const chip = unavailable("Packing checklist");
+    await expect.element(chip).toBeVisible();
+    await expect.element(chip).toHaveTextContent("Packing checklist · unavailable");
+    await expect.element(unavailable("the drive plan")).toBeVisible();
+    await expect
+      .element(chip)
+      .toHaveAttribute(
+        "data-markdown-copy",
+        "[Packing checklist](t3-artifact://art_travel_packing_md)",
+      );
+    expect(page.getByText(/· missing/).elements()).toHaveLength(0);
+    // Both chips read the one library, and nothing reads it again on its own.
+    expect(env.fake.callsTo("list")).toHaveLength(1);
+    await userEvent.hover(chip);
+    await expect
+      .element(page.getByText("The Family library could not be reached. Click to retry."))
+      .toBeVisible();
+
+    env.fake.failLists("active", false);
+    const release = env.fake.holdLists();
+    await chip.click();
+    const retrying = page.getByRole("button", { name: "Retrying Packing checklist in Family" });
+    await expect.element(retrying).toBeDisabled();
+    (retrying.element() as HTMLButtonElement).click();
+    expect(env.fake.callsTo("list")).toHaveLength(2);
+    release();
+    await expect
+      .element(page.getByRole("button", { name: "Artifact, Packing checklist" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Artifact, the drive plan" }))
+      .toBeVisible();
+    expect(env.fake.callsTo("list")).toHaveLength(2);
+  });
+
+  it("offers a retry for a new artifact when a later read fails", async () => {
+    using env = await setup();
+    await using _screen = await render(
+      <Thread
+        registry={env.registry}
+        text="See [Packing checklist](t3-artifact://art_travel_packing_md) and [Hotel](t3-artifact://art_travel_hotel_md)."
+      />,
+    );
+    await expect.element(page.getByText("Hotel · missing")).toBeVisible();
+
+    env.fake.add({ path: "travel/hotel.md", title: "Hotel", content: "# Hotel\n" });
+    env.fake.failLists("active", true);
+    forkArtifactsEnvironment.refreshProject(env.registry, TEST_ENVIRONMENT_ID, TEST_PROJECT_ID);
+    const chip = unavailable("Hotel");
+    await expect.element(chip).toBeVisible();
+    await expect
+      .element(chip)
+      .toHaveAttribute("data-markdown-copy", "[Hotel](t3-artifact://art_travel_hotel_md)");
+    // The artifact the last good read held stays live.
+    await expect
+      .element(page.getByRole("button", { name: "Artifact, Packing checklist" }))
+      .toBeVisible();
+
+    env.fake.failLists("active", false);
+    await chip.click();
+    await expect.element(page.getByRole("button", { name: "Artifact, Hotel" })).toBeVisible();
+    expect(page.getByText(/· (missing|unavailable)/).elements()).toHaveLength(0);
+  });
+
+  it("offers a retry, not missing, when the archived artifacts cannot be checked", async () => {
+    using env = await setup();
+    env.fake.failLists("archived", true);
+    await using _screen = await render(
+      <Thread
+        registry={env.registry}
+        text="We dropped [Old route](t3-artifact://art_travel_old_route_md) for now."
+      />,
+    );
+    const chip = unavailable("Old route");
+    await expect.element(chip).toBeVisible();
+    await expect.element(chip).toHaveTextContent("Old route · unavailable");
+    await expect
+      .element(chip)
+      .toHaveAttribute("data-markdown-copy", "[Old route](t3-artifact://art_travel_old_route_md)");
+    expect(page.getByText(/· missing/).elements()).toHaveLength(0);
+    await userEvent.hover(chip);
+    await expect
+      .element(page.getByText("Could not check archived artifacts in Family. Click to retry."))
+      .toBeVisible();
+
+    env.fake.failLists("archived", false);
+    await chip.click();
+    const archived = page.getByRole("button", { name: "Archived artifact, Old route" });
+    await expect.element(archived).toBeVisible();
+    await archived.click();
+    await expect.element(page.getByText(/^Archived .* · Read only$/)).toBeVisible();
+  });
+});
+
 describe("Save to Artifacts", () => {
   it("promotes a chat attachment into the project library and opens it focused", async () => {
     using env = await setup();

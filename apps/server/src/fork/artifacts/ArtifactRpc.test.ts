@@ -11,6 +11,7 @@ import {
   FORK_ARTIFACTS_WS_METHODS as M,
 } from "@t3tools/contracts/fork/artifacts";
 import { WsRpcGroup } from "@t3tools/contracts/rpc";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -191,6 +192,40 @@ describe("artifact RPC wiring", () => {
         "changed:created",
         "changed:deleted",
       ]);
+    }).pipe(Effect.provide(makeArtifactStackLayer())),
+  );
+
+  it.effect("sends ready first only to a subscriber that asks for it", () =>
+    Effect.gen(function* () {
+      const client = yield* clientWith([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]);
+      const listening = yield* Deferred.make<void>();
+      const asked = yield* client[M.subscribe]({ projectId: FAMILY, includeReady: true }).pipe(
+        Stream.tap((event) =>
+          event.type === "ready" ? Deferred.succeed(listening, undefined) : Effect.void,
+        ),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      const unasked = yield* client[M.subscribe]({}).pipe(
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      // No list round trip: `ready` alone says the subscription is listening.
+      yield* Deferred.await(listening);
+      const note = yield* client[M.create]({
+        projectId: FAMILY,
+        path: "trips/packing.md",
+        content: "# Packing\n",
+        actor: PATRICK,
+      });
+
+      expect(yield* Fiber.join(asked)).toEqual([
+        { type: "ready" },
+        expect.objectContaining({ type: "changed", reason: "created", artifactKey: note.key }),
+      ]);
+      expect((yield* Fiber.join(unasked)).map((event) => event.type)).toEqual(["changed"]);
     }).pipe(Effect.provide(makeArtifactStackLayer())),
   );
 

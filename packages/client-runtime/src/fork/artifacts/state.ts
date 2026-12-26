@@ -38,13 +38,24 @@ const READ_IDLE_TTL_MS = 60_000;
 const request = <A>(load: () => Promise<A>) =>
   Effect.tryPromise({ try: load, catch: toArtifactRequestError });
 
+/** The session's server sends `ready` on `forkArtifacts.subscribe`, read from its loaded config. */
+const supportsSubscribeReady = (session: RpcSession) =>
+  session.initialConfig === undefined
+    ? Effect.succeed(false)
+    : session.initialConfig.pipe(
+        Effect.map(
+          (config) => config.environment.capabilities.forkArtifactsSubscribeReady === true,
+        ),
+        Effect.catchCause(() => Effect.succeed(false)),
+      );
+
 const parseKey = (key: string) =>
   JSON.parse(key) as [EnvironmentId, ProjectId, ...(string | null)[]];
 
 /**
  * Project Artifacts on each environment: its client, every read of a project's library, and the
  * `forkArtifacts.subscribe` stream that keeps them fresh. Each read depends on its project's
- * generation, which a `changed` event, a reconnect and a local write bump.
+ * generation, which a `changed` event, a subscribe attempt and a local write bump.
  */
 export function createForkArtifactsEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
@@ -170,6 +181,10 @@ export function createForkArtifactsEnvironmentAtoms<R, E>(
     environmentId: EnvironmentId,
     event: ArtifactEvent,
   ) => {
+    if (event.type === "ready") {
+      refreshEnvironment(target, environmentId);
+      return;
+    }
     if (event.type === "changed") {
       refreshProject(target, environmentId, event.projectId);
       return;
@@ -177,29 +192,22 @@ export function createForkArtifactsEnvironmentAtoms<R, E>(
     deps.onPresent(environmentId, event);
   };
 
-  // A new session can follow missed `changed` events, so it reads every project again. The first
-  // session of an environment follows nothing.
-  const sessions = new Map<EnvironmentId, RpcSession>();
-  const attach = (
-    target: AtomRegistry.AtomRegistry,
-    environmentId: EnvironmentId,
-    session: RpcSession,
-  ) => {
-    const previous = sessions.get(environmentId);
-    sessions.set(environmentId, session);
-    if (previous !== undefined && previous !== session) refreshEnvironment(target, environmentId);
-  };
-
+  // Every subscribe attempt, on a first, the same or a new session, can follow missed `changed`
+  // events, so each reads again every library read so far. A server that sends `ready` once it
+  // listens gets that read on `ready`; an older one gets it as the attempt starts.
   const eventsFamily = Atom.family((environmentId: EnvironmentId) =>
     runtime
       .atom((get) =>
         followStreamInEnvironment(
           environmentId,
           subscribeDynamicWithSession(FORK_ARTIFACTS_WS_METHODS.subscribe, (session) =>
-            Effect.sync(() => {
-              attach(get.registry, environmentId, session);
-              return {};
-            }),
+            supportsSubscribeReady(session).pipe(
+              Effect.map((ready) => {
+                if (ready) return { includeReady: true };
+                refreshEnvironment(get.registry, environmentId);
+                return {};
+              }),
+            ),
           ),
         ).pipe(
           Stream.tap(([, event]) =>
@@ -243,7 +251,6 @@ export function createForkArtifactsEnvironmentAtoms<R, E>(
     events: eventsFamily,
     /** Drops what an environment cached, once the app forgets it. */
     clearEnvironment: (environmentId: EnvironmentId) => {
-      sessions.delete(environmentId);
       clients.delete(environmentId);
       // Bumping the kept generations, not dropping them, reloads each read still in the registry
       // with a fresh client and leaves mounted reads wired to later refreshes and events.
