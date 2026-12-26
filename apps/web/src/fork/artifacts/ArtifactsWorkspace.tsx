@@ -597,6 +597,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
     const next = order[position + 1] ?? order[position - 1] ?? null;
     await client.delete({ projectId: target.projectId, key: artifact.key, actor });
     setDialog(null);
+    if (isArchived(artifact)) setChosenSection("archived");
     if (next && next.key !== artifact.key) selectKey(next.key);
     else setSelectedKey(null);
     refresh();
@@ -969,6 +970,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
       {restoreConflict ? (
         <RestoreConflictDialog
           artifact={restoreConflict}
+          occupiedPaths={items.map((item) => item.path)}
           onClose={() => setRestoreConflict(null)}
           onRestore={(toPath) => unarchive(restoreConflict, toPath)}
         />

@@ -1107,6 +1107,63 @@ describe("archiving", () => {
     expect(archivedRow().elements()).toHaveLength(0);
   });
 
+  it("stays in Archived after deleting the last archived artifact opened from a link", async () => {
+    using env = await setup();
+    await env.fake.client.archive({
+      projectId: TEST_PROJECT_ID,
+      key: GROCERIES,
+      actor: { kind: "user", label: "User" },
+    });
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary(GROCERIES);
+    await expect.element(heading("Grocery list")).toBeVisible();
+    await showLibrary().click();
+    await expect.element(page.getByText("1 archived")).toBeVisible();
+    await moreActions().click();
+    await page.getByRole("menuitem", { name: "Delete permanently…" }).click();
+    const confirm = page.getByRole("dialog", { name: "Delete “Grocery list” permanently?" });
+    await confirm.getByRole("button", { name: "Delete permanently" }).click();
+    await expect.element(confirm).not.toBeInTheDocument();
+    await expect.element(page.getByText("Nothing archived")).toBeVisible();
+    expect(page.getByRole("heading", { level: 1 }).elements()).toHaveLength(0);
+    await page.getByRole("button", { name: "Back to active library" }).click();
+    await expect.element(page.getByText("7 artifacts")).toBeVisible();
+    await expect.element(page.getByRole("heading", { level: 1 })).toBeVisible();
+  });
+
+  it("offers a path beside a site that took an archived artifact's folder", async () => {
+    using env = await setup([
+      { path: "converted-folder/plan.md", title: "Plan", content: "- [ ] Draft" },
+      { path: "converted-folder", title: "Converted", siteFiles: { "index.html": "<p>site</p>" } },
+    ]);
+    const plan = env.fake.summary("converted-folder/plan.md").key;
+    await env.fake.client.archive({
+      projectId: TEST_PROJECT_ID,
+      key: plan,
+      actor: { kind: "user", label: "User" },
+    });
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary(plan);
+    await expect.element(heading("Plan")).toBeVisible();
+    await page.getByRole("button", { name: "Restore", exact: true }).click();
+    const conflict = page.getByRole("dialog", { name: "Restore “Plan”" });
+    await expect
+      .element(
+        conflict.getByText(
+          "converted-folder/plan.md cannot be restored at its old path. Choose a new path to restore it.",
+        ),
+      )
+      .toBeVisible();
+    await expect.element(conflict.getByLabelText("Restore to")).toHaveValue("plan-restored.md");
+    await conflict.getByRole("button", { name: "Restore" }).click();
+    await expect.element(conflict).not.toBeInTheDocument();
+    expect(env.fake.callsTo("unarchive").map((call) => call.input)).toMatchObject([
+      { key: plan },
+      { key: plan, toPath: "plan-restored.md" },
+    ]);
+    await expect.element(page.getByText("plan-restored.md", { exact: true })).toBeVisible();
+  });
+
   it("never shows an archived artifact in an empty active library", async () => {
     using env = await setup(LIBRARY.filter((seed) => seed.path === "groceries.md"));
     await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));

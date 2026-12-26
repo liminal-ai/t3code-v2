@@ -321,7 +321,9 @@ export function createFakeArtifactsClient(
         const path = input.toPath ?? entry.summary.path;
         if (
           [...store.values()].some(
-            (other) => other.summary.archivedAt === undefined && other.summary.path === path,
+            (other) =>
+              other.summary.archivedAt === undefined &&
+              (other.summary.path === path || path.startsWith(`${other.summary.path}/`)),
           )
         ) {
           throw new ArtifactRequestError({

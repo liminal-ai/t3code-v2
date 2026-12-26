@@ -452,18 +452,26 @@ export function DeleteDialog(props: {
 
 export function RestoreConflictDialog(props: {
   readonly artifact: ArtifactSummary;
+  readonly occupiedPaths: readonly string[];
   readonly onClose: () => void;
   readonly onRestore: (toPath: string) => Promise<void>;
 }) {
   const [path, setPath] = useState(() =>
-    suggestedRestorePath(props.artifact.path, props.artifact.kind),
+    suggestedRestorePath(props.artifact.path, props.artifact.kind, props.occupiedPaths),
+  );
+  const parentTaken = props.occupiedPaths.some((occupied) =>
+    props.artifact.path.startsWith(`${occupied}/`),
   );
   const action = useAction();
   const ready = path.trim().length > 0 && path.trim() !== props.artifact.path;
   return (
     <SmallDialog
       title={`Restore “${props.artifact.title}”`}
-      description={`${props.artifact.path} is now used by another artifact. Choose a new path to restore it.`}
+      description={
+        parentTaken
+          ? `${props.artifact.path} cannot be restored at its old path. Choose a new path to restore it.`
+          : `${props.artifact.path} is now used by another artifact. Choose a new path to restore it.`
+      }
       onClose={props.onClose}
       error={action.error}
       onSubmit={() => {

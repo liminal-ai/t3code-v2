@@ -176,4 +176,17 @@ describe("archived artifacts", () => {
     expect(suggestedRestorePath(".env")).toBe(".env-restored");
     expect(suggestedRestorePath("notes")).toBe("notes-restored");
   });
+
+  it("suggests a restore path beside an artifact that now holds a parent folder", () => {
+    expect(suggestedRestorePath("converted-folder/plan.md", "markdown", ["converted-folder"])).toBe(
+      "plan-restored.md",
+    );
+    expect(suggestedRestorePath("a/b/plan.md", "markdown", ["a/b"])).toBe("a/plan-restored.md");
+    expect(suggestedRestorePath("a/b/c/plan.md", "markdown", ["a/b/c", "a/b"])).toBe(
+      "a/plan-restored.md",
+    );
+    expect(suggestedRestorePath("trip/packing.md", "markdown", ["trip/packing.md", "trips"])).toBe(
+      "trip/packing-restored.md",
+    );
+  });
 });
