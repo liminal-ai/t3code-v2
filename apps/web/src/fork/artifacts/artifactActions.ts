@@ -1,7 +1,7 @@
+import { downloadFileName } from "@t3tools/client-runtime/fork/artifacts-model";
 import type { ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
 
 import type { ArtifactsClient } from "./artifactsClient";
-import { downloadFileName } from "./model";
 
 /**
  * Downloads through a download grant, which needs no session on the page that follows it, so it

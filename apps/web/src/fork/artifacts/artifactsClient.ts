@@ -1,5 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
+import {
+  ArtifactRequestError,
+  listAllPages,
+  toArtifactRequestError,
+  uploadQuery,
+  type ArtifactUploadTarget,
+} from "@t3tools/client-runtime/fork/artifacts-helpers";
 import { subscribe } from "@t3tools/client-runtime/rpc";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
@@ -8,11 +15,9 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import {
-  ArtifactError,
-  ArtifactErrorCode,
   ArtifactSummary,
   FORK_ARTIFACTS_WS_METHODS,
   type ArtifactConnectRemoteInput,
@@ -45,15 +50,8 @@ const M = FORK_ARTIFACTS_WS_METHODS;
 const LIST_PAGE_SIZE = 500;
 const ARTIFACT_UPLOAD_PATH = "/api/artifacts/upload";
 
-export interface ArtifactUploadInput {
-  readonly projectId: ProjectId;
-  readonly path: string;
+export interface ArtifactUploadInput extends ArtifactUploadTarget {
   readonly file: Blob;
-  readonly title?: string | undefined;
-  readonly description?: string | undefined;
-  /** Unpacks a `.zip` into a site whose folder is `path`. */
-  readonly extractZip?: boolean | undefined;
-  readonly threadId?: ThreadId | undefined;
 }
 
 export interface ArtifactsClient {
@@ -80,37 +78,6 @@ export interface ArtifactsClient {
   readonly readGrantedText: (url: string) => Promise<string>;
   /** An authenticated server path (a direct or viewer link) as a full URL. */
   readonly absoluteUrl: (path: string) => string | null;
-}
-
-/** A refusal from the server, or a request that never reached it (`unavailable`). */
-export class ArtifactRequestError extends Schema.TaggedError<ArtifactRequestError>()(
-  "ArtifactRequestError",
-  {
-    code: Schema.Union([ArtifactErrorCode, Schema.Literal("unavailable")]),
-    message: Schema.String,
-    currentRevision: Schema.optional(Schema.String),
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {}
-
-const isArtifactError = Schema.is(ArtifactError);
-const isArtifactRequestError = Schema.is(ArtifactRequestError);
-
-export function toArtifactRequestError(error: unknown): ArtifactRequestError {
-  if (isArtifactRequestError(error)) return error;
-  if (isArtifactError(error)) {
-    return new ArtifactRequestError({
-      code: error.code,
-      message: error.message,
-      currentRevision: error.currentRevision,
-      cause: error,
-    });
-  }
-  const message =
-    error instanceof Error && error.message.length > 0
-      ? error.message
-      : "The server could not be reached.";
-  return new ArtifactRequestError({ code: "unavailable", message, cause: error });
 }
 
 const commands = {
@@ -219,15 +186,6 @@ function bytesToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
   }
   return btoa(binary);
-}
-
-export function uploadQuery(input: Omit<ArtifactUploadInput, "file">): URLSearchParams {
-  const params = new URLSearchParams({ projectId: input.projectId, path: input.path });
-  if (input.title) params.set("title", input.title);
-  if (input.description) params.set("description", input.description);
-  if (input.extractZip) params.set("extractZip", "1");
-  if (input.threadId) params.set("threadId", input.threadId);
-  return params;
 }
 
 function sessionRequestInit(connection: PreparedConnection): RequestInit {
@@ -342,21 +300,6 @@ async function upload(
       ...(input.threadId ? { threadId: input.threadId } : {}),
     },
   });
-}
-
-export async function listAllPages(
-  fetchPage: (cursor: string | null) => Promise<ArtifactListResult>,
-): Promise<ArtifactListResult> {
-  const items: ArtifactSummary[] = [];
-  let cursor: string | null = null;
-  let totalCount = 0;
-  do {
-    const page: ArtifactListResult = await fetchPage(cursor);
-    items.push(...page.items);
-    totalCount = page.totalCount;
-    cursor = page.nextCursor;
-  } while (cursor !== null);
-  return { items, nextCursor: null, totalCount };
 }
 
 export function liveArtifactsClient(environmentId: EnvironmentId): ArtifactsClient {

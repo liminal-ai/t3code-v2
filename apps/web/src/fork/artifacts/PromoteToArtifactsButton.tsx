@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
+import { toArtifactRequestError } from "@t3tools/client-runtime/fork/artifacts-helpers";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { LibraryBigIcon } from "lucide-react";
 import { use, useState } from "react";
@@ -11,7 +12,6 @@ import {
   openArtifactFromHome,
   useThreadArtifactsHome,
 } from "./ArtifactsHome";
-import { toArtifactRequestError } from "./artifactsClient";
 import { artifactsClient } from "./artifactsStore";
 
 /**

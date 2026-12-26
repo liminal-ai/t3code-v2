@@ -1,15 +1,15 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
+import {
+  ARTIFACT_LINK_WAIT_MS,
+  artifactLinkOutcome,
+  resolveArtifactLink,
+} from "@t3tools/client-runtime/fork/artifacts-links";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 
 import { toastManager } from "../components/ui/toast";
-import {
-  ARTIFACT_LINK_WAIT_MS,
-  artifactLinkOutcome,
-  openArtifactLink,
-  resolveArtifactLink,
-} from "../fork/artifacts/artifactLinkRoute";
+import { openArtifactLink } from "../fork/artifacts/artifactLinkRoute";
 import { useAllEnvironmentProjectSnapshotsReady, useProjects } from "../state/entities";
 
 function ArtifactLinkRouteView() {

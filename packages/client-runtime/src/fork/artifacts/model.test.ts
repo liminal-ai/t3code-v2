@@ -2,7 +2,6 @@ import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { createFakeArtifactsClient } from "./artifacts.testkit";
 import {
   ancestorPaths,
   buildFolderTree,
@@ -15,32 +14,51 @@ import {
   treeOrder,
   viewerLinkKey,
   type ArtifactTreeNode,
-} from "./model";
+} from "./model.ts";
 
 const PROJECT = ProjectId.make("project-model");
 
-async function library(): Promise<readonly ArtifactSummary[]> {
-  const { client } = createFakeArtifactsClient(
-    [
-      {
-        path: "travel/florida/drive.md",
-        title: "Drive itinerary",
-        updatedAt: "2026-12-22T00:00:00Z",
-      },
-      {
-        path: "travel/florida/companion",
-        title: "Trip Companion",
-        description: "Live map and packing list",
-        siteFiles: { "index.html": "<p>x</p>", "css/site.css": "p{}" },
-        updatedAt: "2026-12-23T00:00:00Z",
-      },
-      { path: "travel/cabin/budget.csv", title: "Cabin budget", updatedAt: "2026-12-10T00:00:00Z" },
-      { path: "groceries.md", title: "Groceries", updatedAt: "2026-12-24T00:00:00Z" },
-    ],
-    PROJECT,
-  );
-  return (await client.list(PROJECT)).items;
+function summary(
+  path: string,
+  fields: Partial<Pick<ArtifactSummary, "title" | "description" | "kind" | "updatedAt">>,
+): ArtifactSummary {
+  return {
+    key: `path:${path}`,
+    artifactId: null,
+    projectId: PROJECT,
+    path,
+    folder: path.split("/").slice(0, -1).join("/"),
+    title: path,
+    description: null,
+    kind: "markdown",
+    mimeType: "text/markdown",
+    sizeBytes: 0,
+    updatedAt: "2026-12-20T12:00:00.000Z",
+    revision: "a".repeat(40),
+    viewerPath: `/artifacts/${PROJECT}/${path}`,
+    directPath: `/api/artifacts/direct/${PROJECT}/${path}`,
+    ...fields,
+  };
 }
+
+const LIBRARY: readonly ArtifactSummary[] = [
+  summary("travel/florida/drive.md", {
+    title: "Drive itinerary",
+    updatedAt: "2026-12-22T00:00:00Z",
+  }),
+  summary("travel/florida/companion", {
+    title: "Trip Companion",
+    description: "Live map and packing list",
+    kind: "site",
+    updatedAt: "2026-12-23T00:00:00Z",
+  }),
+  summary("travel/cabin/budget.csv", {
+    title: "Cabin budget",
+    kind: "csv",
+    updatedAt: "2026-12-10T00:00:00Z",
+  }),
+  summary("groceries.md", { title: "Groceries", updatedAt: "2026-12-24T00:00:00Z" }),
+];
 
 function outline(nodes: readonly ArtifactTreeNode[]): unknown[] {
   return nodes.map((node) =>
@@ -51,8 +69,8 @@ function outline(nodes: readonly ArtifactTreeNode[]): unknown[] {
 }
 
 describe("buildFolderTree", () => {
-  it("nests folders before artifacts and keeps a site as one artifact", async () => {
-    const tree = buildFolderTree(await library());
+  it("nests folders before artifacts and keeps a site as one artifact", () => {
+    const tree = buildFolderTree(LIBRARY);
     expect(outline(tree)).toEqual([
       {
         "travel (3)": [
@@ -72,23 +90,23 @@ describe("buildFolderTree", () => {
 });
 
 describe("search and order", () => {
-  it("matches every word against the title, path, and description", async () => {
-    const items = await library();
+  it("matches every word against the title, path, and description", () => {
     const titles = (query: string) =>
-      items.filter((artifact) => matchesQuery(artifact, query)).map((artifact) => artifact.title);
+      LIBRARY.filter((artifact) => matchesQuery(artifact, query)).map((artifact) => artifact.title);
     expect(titles("packing")).toEqual(["Trip Companion"]);
     expect(titles("florida drive")).toEqual(["Drive itinerary"]);
     expect(titles("CABIN")).toEqual(["Cabin budget"]);
     expect(titles("")).toHaveLength(4);
   });
 
-  it("lists the most recently updated first", async () => {
-    expect(byRecent(await library()).map((artifact) => artifact.title)).toEqual([
+  it("lists the most recently updated first", () => {
+    expect(byRecent(LIBRARY).map((artifact) => artifact.title)).toEqual([
       "Groceries",
       "Trip Companion",
       "Drive itinerary",
       "Cabin budget",
     ]);
+    expect(LIBRARY[0]!.title).toBe("Drive itinerary");
   });
 });
 
@@ -98,8 +116,8 @@ describe("artifact details", () => {
     expect(isEditedOnDisk("4f2a9c1")).toBe(false);
   });
 
-  it("downloads a site as a zip named for its folder", async () => {
-    const site = (await library()).find((artifact) => artifact.kind === "site")!;
+  it("downloads a site as a zip named for its folder", () => {
+    const site = LIBRARY.find((artifact) => artifact.kind === "site")!;
     expect(downloadFileName(site)).toBe("companion.zip");
   });
 

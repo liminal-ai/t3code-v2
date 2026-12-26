@@ -1,4 +1,20 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
+import { toArtifactRequestError } from "@t3tools/client-runtime/fork/artifacts-helpers";
+import {
+  csvTable,
+  decodeBase64Text,
+  delimiterOf,
+  folderSegments,
+  formatBytes,
+  formatJson,
+  isEditableKind,
+  isEditedOnDisk,
+  parseNumberCell,
+  splitTitle,
+  timeAgo,
+  typeLabel,
+  type TableDelimiter,
+} from "@t3tools/client-runtime/fork/artifacts-model";
 import type { ArtifactReadResult, ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
 import { setMarkdownTaskChecked } from "@t3tools/shared/markdownTaskEdits";
 import {
@@ -20,22 +36,6 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
 import { cn } from "~/lib/utils";
 import { ArtifactIcon } from "./ArtifactIcon";
-import { toArtifactRequestError } from "./artifactsClient";
-import {
-  csvTable,
-  decodeBase64Text,
-  delimiterOf,
-  folderSegments,
-  formatBytes,
-  formatJson,
-  isEditableKind,
-  isEditedOnDisk,
-  parseNumberCell,
-  splitTitle,
-  timeAgo,
-  typeLabel,
-  type TableDelimiter,
-} from "./model";
 import { ArtifactFrame } from "./SiteArtifact";
 
 const PdfViewer = lazy(() => import("~/components/files/PdfViewer"));

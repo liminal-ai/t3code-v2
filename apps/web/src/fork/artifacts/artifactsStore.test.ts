@@ -1,4 +1,4 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ArtifactPresentEvent } from "@t3tools/contracts/fork/artifacts";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import type * as Atom from "effect/reactivity/Atom";
@@ -12,7 +12,6 @@ import {
 } from "./artifacts.testkit";
 import {
   artifactViewAtom,
-  canPresent,
   closeArtifacts,
   handleArtifactEvent,
   libraryAtom,
@@ -26,7 +25,6 @@ import {
 
 const PATRICK = ThreadId.make("thread-patrick");
 const GROCERIES = ThreadId.make("thread-groceries");
-const OTHER_ENVIRONMENT = EnvironmentId.make("environment-other");
 
 const present = (threadId = PATRICK): ArtifactPresentEvent => ({
   type: "present",
@@ -56,23 +54,6 @@ async function settled<A>(
 }
 
 describe("artifact_show presentation", () => {
-  it("opens only over the visible thread on screen, and never over an open library", () => {
-    const onPatrick = {
-      open: false,
-      foregroundThread: { environmentId: TEST_ENVIRONMENT_ID, threadId: PATRICK },
-    };
-    expect(canPresent(onPatrick, TEST_ENVIRONMENT_ID, present(), true)).toBe(true);
-    expect(canPresent(onPatrick, TEST_ENVIRONMENT_ID, present(), false)).toBe(false);
-    expect(canPresent(onPatrick, TEST_ENVIRONMENT_ID, present(GROCERIES), true)).toBe(false);
-    expect(canPresent(onPatrick, OTHER_ENVIRONMENT, present(), true)).toBe(false);
-    expect(canPresent({ ...onPatrick, open: true }, TEST_ENVIRONMENT_ID, present(), true)).toBe(
-      false,
-    );
-    expect(
-      canPresent({ open: false, foregroundThread: null }, TEST_ENVIRONMENT_ID, present(), true),
-    ).toBe(false);
-  });
-
   it("opens the presented artifact with who showed it", () => {
     setForegroundThread({ environmentId: TEST_ENVIRONMENT_ID, threadId: PATRICK });
     expect(presentArtifact(TEST_ENVIRONMENT_ID, present())).toBe(true);

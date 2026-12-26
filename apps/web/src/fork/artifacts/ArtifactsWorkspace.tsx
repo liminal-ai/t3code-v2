@@ -1,5 +1,17 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { toArtifactRequestError } from "@t3tools/client-runtime/fork/artifacts-helpers";
+import { findArtifactByKey } from "@t3tools/client-runtime/fork/artifacts-links";
+import {
+  ancestorPaths,
+  buildFolderTree,
+  byRecent,
+  isEditedOnDisk,
+  matchesQuery,
+  PATH_KEY_PREFIX,
+  timeAgo,
+  treeOrder,
+} from "@t3tools/client-runtime/fork/artifacts-model";
 import type {
   ArtifactActor,
   ArtifactHistoryEntry,
@@ -49,7 +61,6 @@ import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
 import { downloadArtifact } from "./artifactActions";
-import { findArtifactByKey } from "./artifactLinks";
 import { ArtifactDocument } from "./ArtifactDocument";
 import {
   DeleteDialog,
@@ -61,7 +72,6 @@ import {
   type NewArtifactRequest,
 } from "./ArtifactDialogs";
 import { ArtifactsHomeContext } from "./ArtifactsHome";
-import { toArtifactRequestError } from "./artifactsClient";
 import { ArtifactsNav, type LibraryView } from "./ArtifactsNav";
 import {
   artifactHistoryAtom,
@@ -75,16 +85,6 @@ import {
   useArtifactsStore,
   type ArtifactsTarget,
 } from "./artifactsStore";
-import {
-  ancestorPaths,
-  buildFolderTree,
-  byRecent,
-  isEditedOnDisk,
-  matchesQuery,
-  PATH_KEY_PREFIX,
-  timeAgo,
-  treeOrder,
-} from "./model";
 import { SiteFilesPanel } from "./SiteArtifact";
 
 const EMPTY_LIBRARY: readonly ArtifactSummary[] = [];

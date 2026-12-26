@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
+import { folderLabel, type ArtifactTreeNode } from "@t3tools/client-runtime/fork/artifacts-model";
 import type { ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
 import { ChevronRightIcon, FolderIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react";
 
@@ -6,7 +7,6 @@ import { Button } from "~/components/ui/button";
 import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
 import { cn } from "~/lib/utils";
 import { ArtifactIcon } from "./ArtifactIcon";
-import { folderLabel, type ArtifactTreeNode } from "./model";
 
 export type LibraryView = "folders" | "recent";
 

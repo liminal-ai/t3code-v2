@@ -90,7 +90,7 @@ export function matchesQuery(
 export function byRecent<T extends Pick<ArtifactSummary, "updatedAt">>(
   artifacts: readonly T[],
 ): readonly T[] {
-  return artifacts.toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return [...artifacts].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 export type ArtifactTreeNode =
@@ -124,7 +124,7 @@ export function buildFolderTree(
   const byName = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base" });
   return [
     ...Array.from(folders)
-      .toSorted(([a], [b]) => byName(a, b))
+      .sort(([a], [b]) => byName(a, b))
       .map(([name, members]): ArtifactTreeNode => {
         const first = members[0]!;
         return {
@@ -138,7 +138,7 @@ export function buildFolderTree(
           children: buildFolderTree(members, depth + 1),
         };
       }),
-    ...leaves.toSorted((a, b) =>
+    ...leaves.sort((a, b) =>
       a.type === "artifact" && b.type === "artifact"
         ? byName(a.artifact.title, b.artifact.title)
         : 0,

@@ -1,14 +1,15 @@
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { artifactViewerPath, type ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { artifactLinkOutcome, resolveArtifactLink } from "./artifactLinkRoute";
-import { createFakeArtifactsClient } from "./artifacts.testkit";
 import {
   artifactLinkHref,
+  artifactLinkOutcome,
   artifactMarkdownLink,
   findArtifactByKey,
   parseArtifactLinkHref,
-} from "./artifactLinks";
+  resolveArtifactLink,
+} from "./links.ts";
 
 describe("parseArtifactLinkHref", () => {
   it("decodes the percent-encoded path keys and artifact ids agents write", () => {
@@ -43,13 +44,25 @@ describe("artifactMarkdownLink", () => {
 });
 
 describe("findArtifactByKey", () => {
-  const { client } = createFakeArtifactsClient(
-    [{ path: "travel/drive.md" }, { path: "notes/loose.txt", untracked: true }],
-    ProjectId.make("project-links"),
-  );
+  const item = (path: string, artifactId: string | null): ArtifactSummary => ({
+    key: artifactId ?? `path:${path}`,
+    artifactId,
+    projectId: ProjectId.make("project-links"),
+    path,
+    folder: path.split("/").slice(0, -1).join("/"),
+    title: path,
+    description: null,
+    kind: "markdown",
+    mimeType: "text/markdown",
+    sizeBytes: 0,
+    updatedAt: "2026-12-20T12:00:00.000Z",
+    revision: "a".repeat(40),
+    viewerPath: artifactViewerPath("project-links", path, artifactId),
+    directPath: "",
+  });
+  const items = [item("travel/drive.md", "art_travel_drive_md"), item("notes/loose.txt", null)];
 
-  it("finds an artifact by id, by path key, or by bare path", async () => {
-    const { items } = await client.list(ProjectId.make("project-links"));
+  it("finds an artifact by id, by path key, or by bare path", () => {
     expect(findArtifactByKey(items, "art_travel_drive_md")?.path).toBe("travel/drive.md");
     expect(findArtifactByKey(items, "path:travel/drive.md")?.path).toBe("travel/drive.md");
     expect(findArtifactByKey(items, "path:notes/loose.txt")?.key).toBe("path:notes/loose.txt");
@@ -57,6 +70,19 @@ describe("findArtifactByKey", () => {
     expect(findArtifactByKey(items, "art_gone")).toBeNull();
   });
 });
+
+const MCP_PROJECT = ProjectId.make("mcp:6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b");
+
+/** The params a router reads from a viewer path: each segment decoded once. */
+function viewerParams(viewerPath: string) {
+  const url = new URL(viewerPath, "http://localhost");
+  const [, , projectSegment = "", ...pathSegments] = url.pathname.split("/");
+  return {
+    projectId: decodeURIComponent(projectSegment),
+    path: pathSegments.map(decodeURIComponent).join("/"),
+    id: url.searchParams.get("id"),
+  };
+}
 
 describe("resolveArtifactLink", () => {
   const projects = [
@@ -70,6 +96,11 @@ describe("resolveArtifactLink", () => {
       id: ProjectId.make("project-family"),
       environmentId: EnvironmentId.make("env-b"),
       title: "Family",
+    },
+    {
+      id: MCP_PROJECT,
+      environmentId: EnvironmentId.make("env-b"),
+      title: "Agent project",
     },
   ];
 
@@ -102,6 +133,49 @@ describe("resolveArtifactLink", () => {
     expect(
       resolveArtifactLink(projects, { projectId: "project-elsewhere", path: "a.md", id: null }),
     ).toBeNull();
+  });
+
+  it("opens the viewer link of an mcp:<uuid> project once the router decodes its segment", () => {
+    const viewerPath = artifactViewerPath(MCP_PROJECT, "notes/plan b.md", "art_1");
+    expect(viewerPath).toContain("/artifacts/mcp%3A");
+    expect(resolveArtifactLink(projects, viewerParams(viewerPath))).toEqual({
+      environmentId: "env-b",
+      projectId: MCP_PROJECT,
+      projectName: "Agent project",
+      artifactKey: "art_1",
+    });
+    expect(
+      resolveArtifactLink(
+        projects,
+        viewerParams(artifactViewerPath(MCP_PROJECT, "notes/plan b.md")),
+      )?.artifactKey,
+    ).toBe("path:notes/plan b.md");
+  });
+
+  it("matches the decoded id exactly and never decodes it again", () => {
+    const encoded = encodeURIComponent(MCP_PROJECT);
+    expect(
+      resolveArtifactLink(projects, { projectId: encoded, path: "a.md", id: null }),
+    ).toBeNull();
+    expect(
+      resolveArtifactLink(projects, {
+        projectId: decodeURIComponent(encodeURIComponent(encoded)),
+        path: "a.md",
+        id: null,
+      }),
+    ).toBeNull();
+  });
+
+  it("opens in the first environment whose copy of the project is not scratch", () => {
+    const shared = ProjectId.make("project-shared");
+    const candidates = [
+      { id: shared, environmentId: EnvironmentId.make("env-a"), title: "A", isScratch: true },
+      { id: shared, environmentId: EnvironmentId.make("env-b"), title: "B" },
+      { id: shared, environmentId: EnvironmentId.make("env-c"), title: "C" },
+    ];
+    expect(
+      resolveArtifactLink(candidates, { projectId: shared, path: "a.md", id: null }),
+    ).toMatchObject({ environmentId: "env-b", projectName: "B" });
   });
 });
 
