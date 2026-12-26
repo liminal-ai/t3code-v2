@@ -45,17 +45,16 @@ const reloadAll = async () => {
 
 vi.mock(import("~/state/query"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useEnvironmentQuery: ((atom: unknown) => {
+  useEnvironmentQueryData: ((atom: unknown) => {
     const owner = state.owners.get(atom) ?? "thread";
     state.queried.push(owner);
-    const data = useSyncExternalStore(
+    return useSyncExternalStore(
       (listener) => {
         state.listeners.add(listener);
         return () => state.listeners.delete(listener);
       },
       () => state.cardSees.get(owner) ?? null,
     );
-    return { data, refresh: () => {} };
   }) as never,
 }));
 vi.mock(import("~/state/session"), async (importOriginal) => ({
@@ -97,9 +96,9 @@ vi.mock(import("~/state/use-atom-command"), async () => {
   };
 });
 
-vi.mock(import("./forkSettingsState"), async (importOriginal) => ({
+vi.mock(import("@t3tools/client-runtime/fork/fork-settings"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useRefreshAndWait: (() => () => state.reload()) as never,
+  refreshAndWait: (() => state.reload()) as never,
 }));
 vi.mock(import("~/state/server"), async (importOriginal) => {
   const original = await importOriginal();
@@ -137,12 +136,7 @@ vi.mock(import("~/state/threads"), async (importOriginal) => {
   };
 });
 
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import {
-  instanceSettingsQuery,
-  threadSettingsSignal,
-  threadSettingsQuery,
-} from "./forkSettingsState";
+import { forkSettings } from "~/state/forkSettings";
 import { LimbaseInstanceCompaction } from "./LimbaseInstanceCompaction";
 import { LimbaseCompactionRow } from "./LimbaseCompactionRow";
 
@@ -176,7 +170,7 @@ const limbaseThread = (
 
 const ownThread = (id: string) => {
   const threadId = ThreadId.make(id);
-  state.owners.set(threadSettingsQuery({ environmentId, input: { threadId } }), id);
+  state.owners.set(forkSettings.thread({ environmentId, input: { threadId } }), id);
   return threadId;
 };
 
@@ -475,7 +469,7 @@ it("warns that a down to of 300k or more turns cold return off", async () => {
 it("edits the instance's compaction only on an instance with a Limbase home", async () => {
   reset({});
   state.owners.set(
-    instanceSettingsQuery({ environmentId, input: { instanceId } }),
+    forkSettings.instance({ environmentId, input: { instanceId } }),
     "claudeLimbase",
   );
   publish("claudeLimbase", {
@@ -687,36 +681,4 @@ it("says what to change, and what Limbase keeps, when the model no longer fits a
       "Compact at (500k) must fit the model's 200k window. Limbase keeps 500k → 150k until you change it.",
     );
   await expect.element(compactionRow()).toHaveAccessibleName("Limbase compaction: 500k to 150k");
-});
-
-it("refreshes the card when its thread switches model or ends a turn, not when it is renamed", () => {
-  const shell = (overrides: Partial<EnvironmentThreadShell> = {}) =>
-    ({
-      title: "Thread",
-      providerInstanceId: ProviderInstanceId.make("claudeLimbase"),
-      modelSelection: { instanceId: ProviderInstanceId.make("claudeLimbase"), model: "a" },
-      activeProviderThreadId: null,
-      latestRun: null,
-      ...overrides,
-    }) as EnvironmentThreadShell;
-  const run = (ended: boolean) =>
-    ({
-      runId: "run-1",
-      status: ended ? "completed" : "running",
-      completedAt: ended ? "2026-11-24T00:00:00.000Z" : null,
-    }) as never;
-  const before = threadSettingsSignal(shell({ latestRun: run(false) }), false);
-  expect(threadSettingsSignal(shell({ latestRun: run(false), title: "Renamed" }), false)).toBe(
-    before,
-  );
-  expect(threadSettingsSignal(shell({ latestRun: run(true) }), false)).not.toBe(before);
-  const picked = shell({
-    latestRun: run(false),
-    modelSelection: { instanceId: ProviderInstanceId.make("claudeLimbase"), model: "b" },
-  });
-  expect(threadSettingsSignal(picked, true)).not.toBe(before);
-  expect(
-    threadSettingsSignal(picked, false),
-    "a picked model refreshes the card again once the server has it",
-  ).not.toBe(threadSettingsSignal(picked, true));
 });

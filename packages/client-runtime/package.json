@@ -303,7 +303,10 @@
     "./composer-editor/inline-context-references": "./src/composerEditor/inlineContextReferences.ts",
     "./composer-editor/selection": "./src/composerEditor/selection.ts",
     "./composer-editor/attachment-insertion": "./src/composerEditor/attachmentInsertion.ts",
-    "./composer-editor/markdown-math": "./src/composerEditor/markdownMath.ts"
+    "./composer-editor/markdown-math": "./src/composerEditor/markdownMath.ts",
+    "./fork/fork-settings": "./src/fork/threadSettings/forkSettings.ts",
+    "./fork/limbase-compaction": "./src/fork/threadSettings/limbaseCompaction.ts",
+    "./fork/acknowledged-writes": "./src/fork/threadSettings/acknowledgedWrites.ts"
   },
   "dependencies": {
     "@pierre/diffs": "catalog:",

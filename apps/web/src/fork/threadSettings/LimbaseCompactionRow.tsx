@@ -1,31 +1,32 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import {
-  formatTokens,
-  type LimbaseCompactionPatch,
-  type LimbaseCompactionThreadView,
-} from "@t3tools/contracts/fork/forkSettings";
-import { ArrowRightIcon, ChevronRightIcon } from "lucide-react";
-
-import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../../components/ui/popover";
-import { cn } from "../../lib/utils";
-import { useEnvironmentScope } from "../../state/session";
-import { useAtomCommand } from "../../state/use-atom-command";
-import { THREAD_DETAILS_FOOT_ROW_CLASS } from "../threadDetailsFootStyles";
-import { setThreadSettings, threadSettingsQuery, useThreadOnLimbase } from "./forkSettingsState";
-import {
-  type CompactionDrafts,
-  LimbaseCompactionFields,
-  useCompactionDrafts,
-} from "./LimbaseCompactionFields";
+import { THREAD_SETTINGS_WRITE_SCOPE } from "@t3tools/client-runtime/fork/fork-settings";
 import {
   threadBlankHint,
   threadBlockingMessages,
   threadNotices,
   threadPlaceholders,
   threadPolicyShown,
-} from "./limbaseCompaction";
+} from "@t3tools/client-runtime/fork/limbase-compaction";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  formatTokens,
+  type LimbaseCompactionPatch,
+  type LimbaseCompactionThreadView,
+} from "@t3tools/contracts/fork/forkSettings";
+import { useAtomValue } from "@effect/atom-react";
+import { ArrowRightIcon, ChevronRightIcon } from "lucide-react";
+
+import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../../components/ui/popover";
+import { cn } from "../../lib/utils";
+import { useEnvironmentScope } from "../../state/session";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { forkSettings } from "../../state/forkSettings";
+import { THREAD_DETAILS_FOOT_ROW_CLASS } from "../threadDetailsFootStyles";
+import {
+  type CompactionDrafts,
+  LimbaseCompactionFields,
+  useCompactionDrafts,
+} from "./LimbaseCompactionFields";
 import { useAcknowledgedWrites, type WriteStatus } from "./useAcknowledgedWrites";
 
 /** One foot row of the details card on a Limbase thread. It opens the thread's compaction fields. */
@@ -33,7 +34,7 @@ export function LimbaseCompactionRow(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
 }) {
-  const onLimbase = useThreadOnLimbase(props.environmentId, props.threadId);
+  const onLimbase = useAtomValue(forkSettings.threadOnLimbase(props.environmentId, props.threadId));
   if (!onLimbase) return null;
   return (
     <OwnedLimbaseCompactionRow
@@ -48,10 +49,11 @@ function OwnedLimbaseCompactionRow(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
 }) {
-  const canOperate = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
-  const save = useAtomCommand(setThreadSettings, { reportFailure: false });
+  const canOperate = useEnvironmentScope(props.environmentId, THREAD_SETTINGS_WRITE_SCOPE);
+  const save = useAtomCommand(forkSettings.setThread, { reportFailure: false });
   const { data, status, write } = useAcknowledgedWrites(
-    threadSettingsQuery({
+    `${props.environmentId}:${props.threadId}`,
+    forkSettings.thread({
       environmentId: props.environmentId,
       input: { threadId: props.threadId },
     }),
