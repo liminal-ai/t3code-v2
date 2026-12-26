@@ -408,15 +408,14 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                               stream,
                               Stream.fromEffect(options.onComplete(session)).pipe(Stream.drain),
                             );
-                      return completedStream.pipe(
-                        Stream.ensuring(
-                          options?.onAttemptEnd === undefined
-                            ? completeObservation
-                            : completeObservation.pipe(Effect.andThen(options.onAttemptEnd())),
-                        ),
-                      );
+                      return completedStream.pipe(Stream.ensuring(completeObservation));
                     }),
                   ).pipe(
+                    // Outside `unwrap`, so an attempt interrupted while it sets up ends too.
+                    (attempt) =>
+                      options?.onAttemptEnd === undefined
+                        ? attempt
+                        : attempt.pipe(Stream.ensuring(options.onAttemptEnd())),
                     Stream.tapCause((cause) =>
                       options?.onDefect !== undefined &&
                       cause.reasons.some(

@@ -382,6 +382,10 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
       EnvironmentSupervisor.EnvironmentSupervisor,
       supervisorOf(environmentId),
     );
+  const deliveryPauses = new Map<
+    EnvironmentId,
+    { readonly held: Deferred.Deferred<void>; readonly resume: Deferred.Deferred<void> }
+  >();
   const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
     environmentId,
     stream,
@@ -390,6 +394,17 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
       stream,
       EnvironmentSupervisor.EnvironmentSupervisor,
       supervisorOf(environmentId),
+    ).pipe(
+      Stream.tap(() =>
+        Effect.suspend(() => {
+          const pause = deliveryPauses.get(environmentId);
+          if (pause === undefined) return Effect.void;
+          deliveryPauses.delete(environmentId);
+          return Deferred.succeed(pause.held, undefined).pipe(
+            Effect.andThen(Deferred.await(pause.resume)),
+          );
+        }),
+      ),
     );
   const runtime = Atom.runtime(
     Layer.mergeAll(
@@ -498,6 +513,20 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
         Effect.andThen(Deferred.succeed(gate, undefined)),
         Effect.asVoid,
       );
+    }),
+    /**
+     * Holds the next event the client takes from the environment's streams before it handles it,
+     * as a busy client would, until `resume` runs. `paused` waits until one is held.
+     */
+    pauseDelivery: Effect.fn("TestForkArtifacts.pauseDelivery")(function* (
+      environmentId: EnvironmentId,
+    ) {
+      const pause = { held: yield* Deferred.make<void>(), resume: yield* Deferred.make<void>() };
+      deliveryPauses.set(environmentId, pause);
+      return {
+        paused: Deferred.await(pause.held),
+        resume: Deferred.succeed(pause.resume, undefined).pipe(Effect.asVoid),
+      };
     }),
     /** Fails the next `count` subscribes with a transport error before they listen. */
     failNextSubscribes: (environmentId: EnvironmentId, count: number) =>

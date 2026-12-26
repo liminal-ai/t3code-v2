@@ -26,7 +26,7 @@ import {
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
-import { runStream, subscribe, refreshVcsBranch } from "./client.ts";
+import { runStream, subscribe, subscribeDynamicWithInput, refreshVcsBranch } from "./client.ts";
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
@@ -373,6 +373,35 @@ describe("environment RPC", () => {
       expect(ended).toBe(1);
       yield* Fiber.interrupt(fiber);
       expect(ended, "interrupting the subscription ended its attempt").toBe(2);
+    }),
+  );
+
+  it.effect("ends an attempt interrupted while it builds its input", () =>
+    Effect.gen(function* () {
+      const building = yield* Deferred.make<void>();
+      let ended = 0;
+      const { activeSession, supervisor } = yield* makeHarness();
+      yield* SubscriptionRef.set(
+        activeSession,
+        Option.some(session({} as unknown as WsRpcProtocolClient)),
+      );
+      const fiber = yield* subscribeDynamicWithInput(
+        WS_METHODS.subscribeServerLifecycle,
+        () => Deferred.succeed(building, undefined).pipe(Effect.andThen(Effect.never)),
+        {
+          onAttemptEnd: () =>
+            Effect.sync(() => {
+              ended += 1;
+            }),
+        },
+      ).pipe(
+        Stream.runDrain,
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(building);
+      yield* Fiber.interrupt(fiber);
+      expect(ended).toBe(1);
     }),
   );
 

@@ -474,6 +474,35 @@ describe("reading on ready", () => {
     }),
   );
 
+  it.effect("ignores a ready left over from a session that was replaced", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, libraryReads } = yield* makeState();
+      const releaseFirst = yield* harness.holdSubscribes(HOME);
+      yield* mount(atoms.events(HOME));
+      yield* harness.awaitCalls(HOME, M.subscribe, 1);
+
+      // The first session's `ready` reaches the client, which is busy until after the switch.
+      const delivery = yield* harness.pauseDelivery(HOME);
+      yield* releaseFirst;
+      yield* delivery.paused;
+      const releaseSecond = yield* harness.holdSubscribes(HOME);
+      yield* harness.reconnect(HOME);
+      yield* harness.awaitCalls(HOME, M.subscribe, 2);
+
+      // Opened while the second session's subscribe is opening, so it waits for that `ready`.
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* harness.createOnServer(HOME, FAMILY, "notes/gap.md");
+      yield* delivery.resume;
+      yield* settle;
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(0);
+
+      yield* releaseSecond;
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toContain("notes/gap.md");
+      yield* settle;
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(1);
+    }),
+  );
+
   it.effect("lets a waiting read go when the subscribe fails before ready", () =>
     Effect.gen(function* () {
       const { harness, atoms, mount, read, libraryReads } = yield* makeState();

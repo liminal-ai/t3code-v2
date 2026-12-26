@@ -13,7 +13,7 @@ import * as Stream from "effect/Stream";
 
 import type { PreparedConnection } from "../../connection/model.ts";
 import type { EnvironmentRegistry } from "../../connection/registry.ts";
-import { subscribeDynamicWithSession } from "../../rpc/client.ts";
+import { subscribeDynamicWithInput } from "../../rpc/client.ts";
 import type { RpcSession } from "../../rpc/session.ts";
 import { followStreamInEnvironment } from "../../state/runtime.ts";
 import { createForkArtifactsClientFactory, type ForkArtifactsClient } from "./client.ts";
@@ -248,21 +248,26 @@ export function createForkArtifactsEnvironmentAtoms<R, E>(
   const eventsFamily = Atom.family((environmentId: EnvironmentId) =>
     runtime
       .atom((get) => {
+        // The open attempt's gate, and its input, which tells its `ready` from a stale one.
         let activeGate: Deferred.Deferred<void> | undefined;
+        let activeInput: object | undefined;
         const release = () => {
-          releaseReadyGate(environmentId, activeGate);
+          if (activeGate !== undefined) releaseReadyGate(environmentId, activeGate);
           activeGate = undefined;
+          activeInput = undefined;
         };
         return followStreamInEnvironment(
           environmentId,
-          subscribeDynamicWithSession(
+          subscribeDynamicWithInput(
             FORK_ARTIFACTS_WS_METHODS.subscribe,
             (session) =>
               supportsSubscribeReady(session).pipe(
                 Effect.map((ready) => {
                   if (ready) {
+                    const input = { includeReady: true };
                     activeGate = openReadyGate(environmentId);
-                    return { includeReady: true };
+                    activeInput = input;
+                    return input;
                   }
                   release();
                   refreshEnvironment(get.registry, environmentId);
@@ -272,8 +277,10 @@ export function createForkArtifactsEnvironmentAtoms<R, E>(
             { onAttemptEnd: () => Effect.sync(release) },
           ),
         ).pipe(
-          Stream.tap(([, event]) =>
+          Stream.tap(([input, event]) =>
             Effect.sync(() => {
+              // A `ready` still buffered from an attempt that has ended says nothing of this one.
+              if (event.type === "ready" && input !== activeInput) return;
               handleEvent(get.registry, environmentId, event);
               // After the refresh: a released read can resume at once and count as read before
               // `ready`, which would read it twice.
