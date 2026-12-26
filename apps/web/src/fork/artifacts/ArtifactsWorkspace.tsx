@@ -5,7 +5,9 @@ import { findArtifactByKey } from "@t3tools/client-runtime/fork/artifacts-links"
 import {
   ancestorPaths,
   buildFolderTree,
+  byArchivedRecent,
   byRecent,
+  isArchived,
   isEditedOnDisk,
   matchesQuery,
   PATH_KEY_PREFIX,
@@ -20,6 +22,8 @@ import type {
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   CloudIcon,
@@ -70,12 +74,13 @@ import {
   DetailsDialog,
   GithubBackupDialog,
   NewArtifactDialog,
+  RestoreConflictDialog,
   type ArtifactDetailsChange,
   type GithubBackupActions,
   type NewArtifactRequest,
 } from "./ArtifactDialogs";
 import { ArtifactsHomeContext } from "./ArtifactsHome";
-import { ArtifactsNav, type LibraryView } from "./ArtifactsNav";
+import { ArtifactsNav, type LibrarySection, type LibraryView } from "./ArtifactsNav";
 import {
   closeArtifacts,
   initialLibraryOpen,
@@ -211,6 +216,7 @@ function SelectedArtifact(props: {
   readonly onSiteFiles: (open: boolean) => void;
   readonly onSave: (text: string, expectedRevision: string) => Promise<void>;
   readonly onRestore: (entry: ArtifactHistoryEntry) => void;
+  readonly onUnarchive: () => void;
   readonly onBackToCurrent: () => void;
   readonly onReload: () => void;
   readonly onDownload: () => void;
@@ -248,6 +254,7 @@ function SelectedArtifact(props: {
     );
   }
   const { read, frameUrl } = value;
+  const archived = isArchived(artifact);
   const banner: ReactNode = viewing ? (
     <div
       role="status"
@@ -259,14 +266,29 @@ function SelectedArtifact(props: {
         {timeAgo(viewing.authoredAt, props.nowMs)}
       </span>
       <span className="flex-1" />
-      <Button size="xs" variant="outline" onClick={() => props.onRestore(viewing)}>
-        Restore this version
-      </Button>
+      {archived ? null : (
+        <Button size="xs" variant="outline" onClick={() => props.onRestore(viewing)}>
+          Restore this version
+        </Button>
+      )}
       <Button size="xs" variant="ghost" onClick={props.onBackToCurrent}>
-        Back to current
+        {archived ? "Back to archived version" : "Back to current"}
       </Button>
     </div>
-  ) : null;
+  ) : artifact.archivedAt === undefined ? null : (
+    <div
+      role="status"
+      className="mb-5 flex flex-wrap items-center gap-2 rounded-lg border bg-muted/50 px-3 py-2 text-sm"
+    >
+      <ArchiveIcon aria-hidden className="size-4 text-muted-foreground" />
+      <span>Archived {timeAgo(artifact.archivedAt, props.nowMs)} · Read only</span>
+      <span className="flex-1" />
+      <Button size="xs" variant="outline" onClick={props.onUnarchive}>
+        <ArchiveRestoreIcon />
+        Restore
+      </Button>
+    </div>
+  );
   return (
     <>
       <ArtifactDocument
@@ -275,6 +297,7 @@ function SelectedArtifact(props: {
         frameUrl={frameUrl}
         viewingRevision={viewing?.sha ?? null}
         projectName={target.projectName}
+        archived={archived}
         presentedBy={props.presentedBy}
         fullWidth={props.fullWidth}
         nowMs={props.nowMs}
@@ -308,10 +331,17 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
   const listed = Option.getOrNull(AsyncResult.value(library));
   const items = listed?.items ?? EMPTY_LIBRARY;
   const loading = listed === null && !AsyncResult.isFailure(library);
+  const archivedLibrary = useAtomValue(
+    forkArtifactsEnvironment.archivedLibrary(target.environmentId, target.projectId),
+  );
+  const archivedListed = Option.getOrNull(AsyncResult.value(archivedLibrary));
+  const archivedItems = archivedListed?.items ?? EMPTY_LIBRARY;
+  const archivedLoading = archivedListed === null && !AsyncResult.isFailure(archivedLibrary);
   const narrow = useMediaQuery("(max-width: 719px)");
   const [nowMs] = useState(Date.now);
   const [query, setQuery] = useState("");
   const [view, setView] = useState<LibraryView>("folders");
+  const [chosenSection, setChosenSection] = useState<LibrarySection | null>(null);
   const [navOpen, setNavOpen] = useState(() => initialLibraryOpen(target, narrow));
   const [fullWidth, setFullWidth] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string | null>(
@@ -323,6 +353,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
   const [viewing, setViewing] = useState<ArtifactHistoryEntry | null>(null);
   const [siteFilesOpen, setSiteFilesOpen] = useState(false);
   const [dialog, setDialog] = useState<DialogName | null>(null);
+  const [restoreConflict, setRestoreConflict] = useState<ArtifactSummary | null>(null);
   const stageRef = useRef<HTMLElement>(null);
 
   const restoredRef = useRef<{
@@ -347,13 +378,32 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
     restoredRef.current = { stage, anchor, scrollTop: stage.scrollTop };
   };
 
-  const filtered = items.filter((artifact) => matchesQuery(artifact, query));
-  const tree = view === "folders" ? buildFolderTree(filtered) : null;
-  const order = tree ? treeOrder(tree) : byRecent(filtered);
-  const chosen = selectedKey === null ? null : findArtifactByKey(items, selectedKey);
-  const selected = chosen ?? byRecent(items)[0] ?? null;
+  const activeChosen = selectedKey === null ? null : findArtifactByKey(items, selectedKey);
+  const archivedChosen =
+    selectedKey === null || activeChosen !== null
+      ? null
+      : findArtifactByKey(archivedItems, selectedKey);
+  const chosen = activeChosen ?? archivedChosen;
+  // An active miss may still be archived, so nothing stands in for it until both lists answer.
+  const resolving = selectedKey !== null && chosen === null && (loading || archivedLoading);
+  const section: LibrarySection = chosenSection ?? (archivedChosen ? "archived" : "active");
+  const sectionItems = section === "archived" ? archivedItems : items;
+  const filtered = sectionItems.filter((artifact) => matchesQuery(artifact, query));
+  const tree = section === "active" && view === "folders" ? buildFolderTree(filtered) : null;
+  const order = tree
+    ? treeOrder(tree)
+    : section === "archived"
+      ? byArchivedRecent(filtered)
+      : byRecent(filtered);
+  const selected = resolving
+    ? null
+    : (chosen ??
+      (section === "archived" ? byArchivedRecent(archivedItems)[0] : undefined) ??
+      byRecent(items)[0] ??
+      null);
   const linkedMissing =
     listed !== null &&
+    !resolving &&
     target.artifactKey !== null &&
     selectedKey === target.artifactKey &&
     chosen === null;
@@ -389,6 +439,15 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
   const select = (artifact: ArtifactSummary) => {
     selectKey(artifact.key);
     if (narrow) setNavOpen(false);
+  };
+
+  const showSection = (next: LibrarySection) => {
+    setChosenSection(next);
+    setQuery("");
+    const first = next === "archived" ? byArchivedRecent(archivedItems)[0] : byRecent(items)[0];
+    if (first && (selected === null || isArchived(selected) !== (next === "archived"))) {
+      selectKey(first.key);
+    }
   };
 
   const step = (delta: 1 | -1) => {
@@ -544,6 +603,51 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
     notify(`Deleted ${artifact.title}`, `Removed from ${target.projectName}.`);
   };
 
+  const unarchive = async (artifact: ArtifactSummary, toPath?: string) => {
+    const restored = await client.unarchive({
+      projectId: target.projectId,
+      key: artifact.key,
+      ...(toPath === undefined ? {} : { toPath }),
+      actor,
+    });
+    setRestoreConflict(null);
+    setChosenSection("active");
+    setQuery("");
+    selectKey(restored.key);
+    refresh();
+    notify(`Restored ${restored.title}`, restored.path);
+  };
+
+  const restoreFromArchive = (artifact: ArtifactSummary) => {
+    void unarchive(artifact).catch((error) => {
+      if (toArtifactRequestError(error).code === "already_exists") setRestoreConflict(artifact);
+      else notifyFailure(`Could not restore ${artifact.title}`, error);
+    });
+  };
+
+  const archive = (artifact: ArtifactSummary) => {
+    const next = order[position + 1] ?? order[position - 1] ?? null;
+    void client
+      .archive({ projectId: target.projectId, key: artifact.key, actor })
+      .then((archived) => {
+        selectKey(next && next.key !== artifact.key ? next.key : archived.key);
+        refresh();
+        const id = toastManager.add({
+          type: "success",
+          title: `Archived ${artifact.title}`,
+          description: "Kept in Archived. Links still open it.",
+          actionProps: {
+            children: "Undo",
+            onClick: () => {
+              toastManager.close(id);
+              restoreFromArchive(archived);
+            },
+          },
+        });
+      })
+      .catch((error) => notifyFailure(`Could not archive ${artifact.title}`, error));
+  };
+
   const github: GithubBackupActions = {
     setDefaultOrg: async (org) => {
       await client.setDefaultGithubOrg(org);
@@ -651,10 +755,17 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
                       Inspect site files
                     </MenuItem>
                   ) : null}
-                  <MenuItem onClick={() => setDialog("details")}>
-                    <PencilIcon />
-                    Rename, move, or details
-                  </MenuItem>
+                  {isArchived(selected) ? (
+                    <MenuItem onClick={() => restoreFromArchive(selected)}>
+                      <ArchiveRestoreIcon />
+                      Restore to library
+                    </MenuItem>
+                  ) : (
+                    <MenuItem onClick={() => setDialog("details")}>
+                      <PencilIcon />
+                      Rename, move, or details
+                    </MenuItem>
+                  )}
                   <MenuItem onClick={() => download(selected, viewing?.sha ?? null)}>
                     <DownloadIcon />
                     {selected.kind === "site" ? "Download .zip" : "Download"}
@@ -673,9 +784,15 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
                     GitHub backup
                   </MenuItem>
                   <MenuSeparator />
+                  {isArchived(selected) ? null : (
+                    <MenuItem onClick={() => archive(selected)}>
+                      <ArchiveIcon />
+                      Archive
+                    </MenuItem>
+                  )}
                   <MenuItem variant="destructive" onClick={() => setDialog("delete")}>
                     <Trash2Icon />
-                    Delete from project…
+                    {isArchived(selected) ? "Delete permanently…" : "Delete from project…"}
                   </MenuItem>
                 </MenuPopup>
               </Menu>
@@ -729,8 +846,12 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
                 className={
                   narrow ? "absolute inset-y-0 start-0 z-20 bg-popover shadow-xl" : undefined
                 }
-                total={items.length}
-                loading={loading}
+                section={section}
+                onSection={showSection}
+                total={sectionItems.length}
+                archivedCount={archivedItems.length}
+                loading={section === "archived" ? archivedLoading : loading}
+                nowMs={nowMs}
                 query={query}
                 onQuery={setQuery}
                 view={view}
@@ -774,6 +895,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
                     onSiteFiles={setSiteFilesOpen}
                     onSave={(text, expectedRevision) => save(selected, text, expectedRevision)}
                     onRestore={(entry) => restore(selected, entry)}
+                    onUnarchive={() => restoreFromArchive(selected)}
                     onBackToCurrent={() => setViewing(null)}
                     onReload={refresh}
                     onDownload={() => download(selected, viewing?.sha ?? null)}
@@ -790,7 +912,7 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
                       </Button>
                     </div>
                   </div>
-                ) : loading ? (
+                ) : loading || resolving ? (
                   <p className="p-8 text-sm text-muted-foreground" role="status">
                     Loading {target.projectName} artifacts…
                   </p>
@@ -826,6 +948,13 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
           projectName={target.projectName}
           onClose={() => setDialog(null)}
           onDelete={() => remove(selected)}
+        />
+      ) : null}
+      {restoreConflict ? (
+        <RestoreConflictDialog
+          artifact={restoreConflict}
+          onClose={() => setRestoreConflict(null)}
+          onRestore={(toPath) => unarchive(restoreConflict, toPath)}
         />
       ) : null}
       {dialog === "new" ? (

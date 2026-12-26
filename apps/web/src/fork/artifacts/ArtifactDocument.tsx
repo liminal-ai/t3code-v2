@@ -238,6 +238,8 @@ export interface ArtifactDocumentProps {
   /** Set while a past commit is on screen, which is read only. */
   readonly viewingRevision: string | null;
   readonly projectName: string;
+  /** Archived artifacts read like any other but take no edits until restored. */
+  readonly archived: boolean;
   readonly presentedBy: string | null;
   readonly fullWidth: boolean;
   readonly nowMs: number;
@@ -253,7 +255,7 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
   const { artifact, read } = props;
   const kind = artifact.kind;
   const stored = textOf(read);
-  const current = props.viewingRevision === null;
+  const current = props.viewingRevision === null && !props.archived;
   const editable = current && isEditableKind(kind) && stored !== null && read.truncated !== true;
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
@@ -301,7 +303,8 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
   const markdown = kind === "markdown" && text !== null ? splitTitle(text) : null;
   const tall = kind === "site" || kind === "pdf" || kind === "html";
   const folders = folderSegments(artifact.folder);
-  const eyebrow = `Artifact · ${[props.projectName, ...folders].join(" / ")}`;
+  const place = [props.projectName, ...folders].join(" / ");
+  const eyebrow = props.archived ? `Archived artifact · ${place}` : `Artifact · ${place}`;
 
   const body = (() => {
     if (draft !== null) {
@@ -400,13 +403,20 @@ export function ArtifactDocument(props: ArtifactDocumentProps) {
           <Tooltip>
             <TooltipTrigger
               render={
-                <p className="min-w-0 truncate text-3xs font-semibold tracking-widest text-primary uppercase" />
+                <p
+                  className={cn(
+                    "min-w-0 truncate text-3xs font-semibold tracking-widest uppercase",
+                    props.archived ? "text-muted-foreground" : "text-primary",
+                  )}
+                />
               }
             >
               {eyebrow}
             </TooltipTrigger>
             <TooltipPopup>
-              Saved in {props.projectName}'s artifact library, separate from project files.
+              {props.archived
+                ? `Archived in ${props.projectName}'s artifact library. Restore it to bring it back to the active library.`
+                : `Saved in ${props.projectName}'s artifact library, separate from project files.`}
             </TooltipPopup>
           </Tooltip>
           {props.presentedBy ? (

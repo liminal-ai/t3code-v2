@@ -1,7 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import { useAtomValue } from "@effect/atom-react";
 import { toArtifactRequestError } from "@t3tools/client-runtime/fork/artifacts-helpers";
-import { folderLabel, joinArtifactPath } from "@t3tools/client-runtime/fork/artifacts-model";
+import {
+  folderLabel,
+  isArchived,
+  joinArtifactPath,
+  suggestedRestorePath,
+} from "@t3tools/client-runtime/fork/artifacts-model";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ArtifactRemoteView, ArtifactSummary } from "@t3tools/contracts/fork/artifacts";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -415,9 +420,14 @@ export function DeleteDialog(props: {
   readonly onDelete: () => Promise<void>;
 }) {
   const action = useAction();
+  const archived = isArchived(props.artifact);
   return (
     <SmallDialog
-      title={`Delete “${props.artifact.title}”?`}
+      title={
+        archived
+          ? `Delete “${props.artifact.title}” permanently?`
+          : `Delete “${props.artifact.title}”?`
+      }
       description={`Removes it from ${props.projectName} for every thread. Its Git history keeps the old versions.`}
       onClose={props.onClose}
       error={action.error}
@@ -427,14 +437,46 @@ export function DeleteDialog(props: {
           disabled={action.busy}
           onClick={() => void action.run(props.onDelete)}
         >
-          {action.busy ? "Deleting…" : "Delete from project"}
+          {action.busy ? "Deleting…" : archived ? "Delete permanently" : "Delete from project"}
         </Button>
       }
     >
       <p className="text-sm text-muted-foreground">
-        Chat links to it will show it as missing. You can restore it later from the project's Git
-        history.
+        {archived
+          ? "It leaves Archived, and chat links to it will show it as missing."
+          : "Chat links to it will show it as missing. Archive it instead if you want to keep links working and restore it later."}
       </p>
+    </SmallDialog>
+  );
+}
+
+export function RestoreConflictDialog(props: {
+  readonly artifact: ArtifactSummary;
+  readonly onClose: () => void;
+  readonly onRestore: (toPath: string) => Promise<void>;
+}) {
+  const [path, setPath] = useState(() =>
+    suggestedRestorePath(props.artifact.path, props.artifact.kind),
+  );
+  const action = useAction();
+  const ready = path.trim().length > 0 && path.trim() !== props.artifact.path;
+  return (
+    <SmallDialog
+      title={`Restore “${props.artifact.title}”`}
+      description={`${props.artifact.path} is now used by another artifact. Choose a new path to restore it.`}
+      onClose={props.onClose}
+      error={action.error}
+      onSubmit={() => {
+        if (!ready || action.busy) return;
+        void action.run(() => props.onRestore(path.trim()));
+      }}
+      footer={
+        <Button type="submit" disabled={!ready || action.busy}>
+          {action.busy ? "Restoring…" : "Restore"}
+        </Button>
+      }
+    >
+      <TextField label="Restore to" value={path} onChange={setPath} />
     </SmallDialog>
   );
 }
