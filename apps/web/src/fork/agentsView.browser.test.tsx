@@ -643,7 +643,7 @@ describe("narrowest widths", () => {
     mockApp([shell("plain-thread", false), shell("lead-agent", true)]);
     for (const mode of ["inbox", "agents"] as const) {
       storage.set(SIDEBAR_MODE_STORAGE_KEY, JSON.stringify(mode));
-      const width = resolveSidebarModeMinimumWidth(mode, 0, 16);
+      const width = resolveSidebarModeMinimumWidth(mode, { full: 0, compact: 0 }, 16);
       await using screen = await render(
         <SidebarProvider>
           <div style={{ width }}>

@@ -432,9 +432,13 @@ export function AppSidebarLayout({
   // A clamped drag may not change width, so viewport changes need a separate subscription.
   const viewportWidth = useSyncExternalStore(subscribeToViewportWidth, readViewportWidth);
   const [brandWidth, setBrandWidth] = useState(0);
+  const [compactBrandWidth, setCompactBrandWidth] = useState(0);
   const interfaceFontSize = useClientSettings((settings) => settings.fontSizeInterface);
-  // Inbox and Agents each remember a width.
-  const sidebarModeWidth = useSidebarModeWidth({ brandWidth, interfaceFontSize });
+  // Inbox and Agents each remember a width, and Agents may drop the brand's suffix to stay narrow.
+  const sidebarModeWidth = useSidebarModeWidth({
+    brand: { full: brandWidth, compact: compactBrandWidth },
+    interfaceFontSize,
+  });
   const sidebarMinimumWidth = sidebarModeWidth.minimumWidth;
   const sidebarMaximumWidth = resolveThreadSidebarMaximumWidth(viewportWidth, sidebarMinimumWidth);
   const isWindowFullscreen = useSyncExternalStore(
@@ -464,10 +468,16 @@ export function AppSidebarLayout({
         {showSidebar ? (
           <>
             <SidebarBrandWidthProbe isElectron={isElectron} onWidthChange={setBrandWidth} />
+            <SidebarBrandWidthProbe
+              compact
+              isElectron={isElectron}
+              onWidthChange={setCompactBrandWidth}
+            />
             <Sidebar
               side="left"
               collapsible="offcanvas"
               data-app-sidebar=""
+              data-sidebar-brand={sidebarModeWidth.compactBrand ? "compact" : undefined}
               {...sidebarArea}
               role="navigation"
               aria-label={gt`Threads`}

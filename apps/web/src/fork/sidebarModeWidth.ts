@@ -17,29 +17,35 @@ const AGENTS_SIDEBAR_DEFAULT_WIDTH = 14 * 16;
 const INBOX_SIDEBAR_MIN_WIDTH_REM = 14;
 const AGENTS_SIDEBAR_MIN_WIDTH_REM = 12.5;
 
-// Rows and header controls are sized in rem, and the brand row must still fit.
-const minimumWidthAt =
-  (rem: number) =>
-  (brandWidth: number, interfaceFontSize: number): number =>
-    Math.max(rem * 16, rem * interfaceFontSize, Math.ceil(brandWidth));
+/** The brand row's width with the "Code" suffix and with the mark alone. */
+interface SidebarBrandWidths {
+  readonly full: number;
+  readonly compact: number;
+}
 
-/** Inbox keeps upstream's width key and default; Agents is a narrower roster with its own. */
+// Rows and header controls are sized in rem.
+const remFloor = (rem: number, interfaceFontSize: number): number =>
+  Math.max(rem * 16, rem * interfaceFontSize);
+
+/** Inbox keeps upstream's width key, default and brand row; Agents is a narrower roster with its own. */
 const SIDEBAR_MODE_WIDTHS: Record<
   SidebarMode,
   {
     readonly storageKey: string;
     readonly initialWidth: (stored: number | null) => number;
-    readonly minimumWidth: (brandWidth: number, interfaceFontSize: number) => number;
+    readonly minimumWidth: (brand: SidebarBrandWidths, interfaceFontSize: number) => number;
+    readonly compactBrand: (brand: SidebarBrandWidths, interfaceFontSize: number) => boolean;
   }
 > = {
   inbox: {
     storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
     initialWidth: resolveInitialThreadSidebarWidth,
-    minimumWidth: (brandWidth, interfaceFontSize) =>
+    minimumWidth: (brand, interfaceFontSize) =>
       Math.max(
-        resolveThreadSidebarMinimumWidth(brandWidth, interfaceFontSize),
-        minimumWidthAt(INBOX_SIDEBAR_MIN_WIDTH_REM)(brandWidth, interfaceFontSize),
+        resolveThreadSidebarMinimumWidth(brand.full, interfaceFontSize),
+        remFloor(INBOX_SIDEBAR_MIN_WIDTH_REM, interfaceFontSize),
       ),
+    compactBrand: () => false,
   },
   agents: {
     storageKey: AGENTS_SIDEBAR_WIDTH_STORAGE_KEY,
@@ -47,17 +53,22 @@ const SIDEBAR_MODE_WIDTHS: Record<
       stored === null
         ? AGENTS_SIDEBAR_DEFAULT_WIDTH
         : Math.max(AGENTS_SIDEBAR_MIN_WIDTH_REM * 16, stored),
-    minimumWidth: minimumWidthAt(AGENTS_SIDEBAR_MIN_WIDTH_REM),
+    minimumWidth: (brand, interfaceFontSize) =>
+      Math.max(remFloor(AGENTS_SIDEBAR_MIN_WIDTH_REM, interfaceFontSize), Math.ceil(brand.compact)),
+    // Beside the macOS traffic lights the full brand row is wider than the roster's floor, so
+    // Agents shows the mark alone rather than taking Inbox's width.
+    compactBrand: (brand, interfaceFontSize) =>
+      brand.full > remFloor(AGENTS_SIDEBAR_MIN_WIDTH_REM, interfaceFontSize),
   },
 };
 
-/** The narrowest a view may be at this brand width and interface font size. */
+/** The narrowest a view may be at these brand widths and interface font size. */
 export function resolveSidebarModeMinimumWidth(
   mode: SidebarMode,
-  brandWidth: number,
+  brand: SidebarBrandWidths,
   interfaceFontSize: number,
 ): number {
-  return SIDEBAR_MODE_WIDTHS[mode].minimumWidth(brandWidth, interfaceFontSize);
+  return SIDEBAR_MODE_WIDTHS[mode].minimumWidth(brand, interfaceFontSize);
 }
 
 function readStoredWidth(mode: SidebarMode): number {
@@ -72,7 +83,7 @@ function readStoredWidth(mode: SidebarMode): number {
 
 /** Each mode's width, remembered on its own; the rail resizes and resets only the shown mode's. */
 export function useSidebarModeWidth(input: {
-  readonly brandWidth: number;
+  readonly brand: SidebarBrandWidths;
   readonly interfaceFontSize: number;
 }) {
   const [mode] = useSidebarMode();
@@ -80,10 +91,11 @@ export function useSidebarModeWidth(input: {
     inbox: readStoredWidth("inbox"),
     agents: readStoredWidth("agents"),
   }));
-  const { storageKey, initialWidth, minimumWidth } = SIDEBAR_MODE_WIDTHS[mode];
+  const { storageKey, initialWidth, minimumWidth, compactBrand } = SIDEBAR_MODE_WIDTHS[mode];
   return {
     width: widthByMode[mode],
-    minimumWidth: minimumWidth(input.brandWidth, input.interfaceFontSize),
+    minimumWidth: minimumWidth(input.brand, input.interfaceFontSize),
+    compactBrand: compactBrand(input.brand, input.interfaceFontSize),
     storageKey,
     setWidth: (width: number) => setWidthByMode((current) => ({ ...current, [mode]: width })),
     resetWidth: () => {
