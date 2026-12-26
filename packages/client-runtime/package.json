@@ -108,6 +108,8 @@
     "./fork/artifacts-model": "./src/fork/artifacts/model.ts",
     "./fork/artifacts-links": "./src/fork/artifacts/links.ts",
     "./fork/artifacts-helpers": "./src/fork/artifacts/helpers.ts",
+    "./fork/artifacts-client": "./src/fork/artifacts/client.ts",
+    "./fork/artifacts-state": "./src/fork/artifacts/state.ts",
     "./scheduled-task-webhook": "./src/scheduledTaskWebhook.ts",
     "./scheduled-task-send-mode": "./src/scheduledTaskSendMode.ts",
     "./scheduled-task-templates": "./src/scheduledTaskTemplates.ts",

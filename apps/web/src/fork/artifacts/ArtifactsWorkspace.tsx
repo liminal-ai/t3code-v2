@@ -60,6 +60,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
+import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
 import { downloadArtifact } from "./artifactActions";
 import { ArtifactDocument } from "./ArtifactDocument";
 import {
@@ -74,13 +75,8 @@ import {
 import { ArtifactsHomeContext } from "./ArtifactsHome";
 import { ArtifactsNav, type LibraryView } from "./ArtifactsNav";
 import {
-  artifactHistoryAtom,
-  artifactsClient,
-  artifactViewAtom,
   closeArtifacts,
-  libraryAtom,
   projectScope,
-  refreshProjectArtifacts,
   rememberSelection,
   useArtifactsStore,
   type ArtifactsTarget,
@@ -151,7 +147,11 @@ function HistoryList(props: {
   readonly onView: (entry: ArtifactHistoryEntry | null) => void;
 }) {
   const result = useAtomValue(
-    artifactHistoryAtom(props.target.environmentId, props.target.projectId, props.artifactKey),
+    forkArtifactsEnvironment.history(
+      props.target.environmentId,
+      props.target.projectId,
+      props.artifactKey,
+    ),
   );
   if (AsyncResult.isFailure(result)) {
     return <p className="px-2 py-1.5 text-sm text-muted-foreground">History is unavailable.</p>;
@@ -209,7 +209,12 @@ function SelectedArtifact(props: {
 }) {
   const { target, artifact, viewing } = props;
   const result = useAtomValue(
-    artifactViewAtom(target.environmentId, target.projectId, artifact.key, viewing?.sha ?? null),
+    forkArtifactsEnvironment.view(
+      target.environmentId,
+      target.projectId,
+      artifact.key,
+      viewing?.sha ?? null,
+    ),
   );
   const value = Option.getOrNull(AsyncResult.value(result));
   if (value === null && AsyncResult.isFailure(result)) {
@@ -287,9 +292,11 @@ function SelectedArtifact(props: {
 
 export default function ArtifactsWorkspace({ target }: { readonly target: ArtifactsTarget }) {
   const registry = useContext(RegistryContext);
-  const client = artifactsClient(target.environmentId);
+  const client = forkArtifactsEnvironment.clientFor(target.environmentId);
   const scope = projectScope(target.environmentId, target.projectId);
-  const library = useAtomValue(libraryAtom(target.environmentId, target.projectId));
+  const library = useAtomValue(
+    forkArtifactsEnvironment.library(target.environmentId, target.projectId),
+  );
   const listed = Option.getOrNull(AsyncResult.value(library));
   const items = listed?.items ?? EMPTY_LIBRARY;
   const loading = listed === null && !AsyncResult.isFailure(library);
@@ -339,7 +346,8 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
     ...(target.threadId === null ? {} : { threadId: target.threadId }),
   };
   const backLabel = target.threadTitle ? `Back to ${target.threadTitle}` : "Close";
-  const refresh = () => refreshProjectArtifacts(registry, target.environmentId, target.projectId);
+  const refresh = () =>
+    forkArtifactsEnvironment.refreshProject(registry, target.environmentId, target.projectId);
 
   const selectKey = (key: string) => {
     setSelectedKey(key);

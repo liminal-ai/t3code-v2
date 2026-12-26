@@ -1,0 +1,359 @@
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSettingsWriteScope,
+  type AuthSessionState,
+} from "@t3tools/contracts/auth";
+import { type EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import {
+  ArtifactError,
+  FORK_ARTIFACTS_WS_METHODS,
+  type ArtifactEvent,
+  type ArtifactSummary,
+} from "@t3tools/contracts/fork/artifacts";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+
+import {
+  AVAILABLE_CONNECTION_STATE,
+  PrimaryConnectionTarget,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+} from "../../connection/model.ts";
+import * as EnvironmentRegistry from "../../connection/registry.ts";
+import * as EnvironmentSupervisor from "../../connection/supervisor.ts";
+import * as RpcHttp from "../../rpc/http.ts";
+import type { RpcSession } from "../../rpc/session.ts";
+
+const M = FORK_ARTIFACTS_WS_METHODS;
+const isArtifactError = Schema.is(ArtifactError);
+
+const FULL_SCOPES = [
+  AuthOrchestrationReadScope,
+  AuthOrchestrationOperateScope,
+  AuthSettingsWriteScope,
+];
+
+export const artifactSummary = (
+  projectId: ProjectId,
+  path: string,
+  overrides: Partial<ArtifactSummary> = {},
+): ArtifactSummary => {
+  const key = `art_${path.replace(/\W/g, "_")}`;
+  const kind = path.endsWith(".html") ? "html" : path.endsWith(".png") ? "image" : "markdown";
+  return {
+    key,
+    artifactId: key,
+    projectId,
+    path,
+    folder: path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "",
+    title: path,
+    description: null,
+    kind,
+    mimeType: kind === "html" ? "text/html" : kind === "image" ? "image/png" : "text/markdown",
+    sizeBytes: 10,
+    updatedAt: "2026-12-24T12:00:00.000Z",
+    revision: "rev-1",
+    viewerPath: `/artifacts/${projectId}/${path}?id=${key}`,
+    directPath: `/api/artifacts/direct/${projectId}/${path}?id=${key}`,
+    ...overrides,
+  };
+};
+
+export interface ArtifactsEnvironmentFixture {
+  readonly id: EnvironmentId;
+  readonly scopes?: ReadonlyArray<string>;
+  /** The connection the artifacts client sees; a bearer one by default. */
+  readonly authorization?: PreparedConnection["httpAuthorization"];
+  /** Each project's library on this environment. */
+  readonly libraries?: Readonly<Record<string, ReadonlyArray<ArtifactSummary>>>;
+  /** The most items the server answers in one page. */
+  readonly pageSize?: number;
+}
+
+export interface ServerCall {
+  readonly environmentId: EnvironmentId;
+  readonly method: string;
+  readonly input: Record<string, unknown>;
+}
+
+export interface FetchCall {
+  readonly url: string;
+  readonly init: RequestInit | undefined;
+}
+
+interface FakeSession {
+  readonly session: RpcSession;
+  /** Opens when the session's `forkArtifacts.subscribe` stream starts. */
+  readonly subscribed: Deferred.Deferred<void>;
+  readonly events: Array<Queue.Queue<ArtifactEvent>>;
+}
+
+/**
+ * Environments whose sessions answer `forkArtifacts.*` from in-memory libraries, with each
+ * session's events under the test's control and every request recorded.
+ */
+export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(function* (
+  fixtures: ReadonlyArray<ArtifactsEnvironmentFixture>,
+  respond: (url: string, init: RequestInit | undefined) => Response = () =>
+    new Response(null, { status: 404 }),
+) {
+  const calls = yield* SubscriptionRef.make<ReadonlyArray<ServerCall>>([]);
+  const fetchCalls: FetchCall[] = [];
+  const connections = new Map<EnvironmentId, PreparedConnection | null>();
+  const supervisors = new Map<
+    EnvironmentId,
+    EnvironmentSupervisor.EnvironmentSupervisor["Service"]
+  >();
+  const sessionRefs = new Map<
+    EnvironmentId,
+    SubscriptionRef.SubscriptionRef<Option.Option<RpcSession>>
+  >();
+  const currentSessions = new Map<EnvironmentId, FakeSession>();
+  const sessionsByHost = new Map<string, ReadonlyArray<string>>();
+
+  const makeSession = Effect.fn("TestForkArtifacts.makeSession")(function* (
+    fixture: ArtifactsEnvironmentFixture,
+  ) {
+    const libraries = new Map(
+      Object.entries(fixture.libraries ?? {}).map(([projectId, items]) => [projectId, [...items]]),
+    );
+    const subscribed = yield* Deferred.make<void>();
+    const events: Array<Queue.Queue<ArtifactEvent>> = [];
+    const find = (input: Record<string, unknown>) =>
+      libraries.get(String(input.projectId))?.find((item) => item.key === input.key);
+    const answer =
+      (method: string, reply: (input: Record<string, unknown>) => unknown) =>
+      (input: Record<string, unknown>) =>
+        SubscriptionRef.update(calls, (all) => [
+          ...all,
+          { environmentId: fixture.id, method, input },
+        ]).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              const value = reply(input);
+              return isArtifactError(value) ? Effect.fail(value) : Effect.succeed(value);
+            }),
+          ),
+        );
+    const notFound = () => new ArtifactError({ code: "not_found", message: "Not found." });
+    const client = {
+      [M.list]: answer(M.list, (input) => {
+        const items = libraries.get(String(input.projectId)) ?? [];
+        const size = Math.min(Number(input.limit), fixture.pageSize ?? Infinity);
+        const start = input.cursor === undefined ? 0 : Number(input.cursor);
+        const end = start + size;
+        return {
+          items: items.slice(start, end),
+          nextCursor: end < items.length ? String(end) : null,
+          totalCount: items.length,
+        };
+      }),
+      [M.get]: answer(M.get, (input) => {
+        const artifact = find(input);
+        if (artifact === undefined) return notFound();
+        return {
+          artifact,
+          revision: artifact.revision,
+          ...(input.includeContent === false ? {} : { content: `# ${artifact.title}` }),
+        };
+      }),
+      [M.deliveryGrant]: answer(M.deliveryGrant, (input) => {
+        const artifact = find(input);
+        if (artifact === undefined) return notFound();
+        return {
+          relativeUrl: `/api/artifacts/serve/token-${artifact.key}/${artifact.path}`,
+          expiresAt: "2026-12-24T12:15:00.000Z",
+          entryFileName: artifact.path,
+        };
+      }),
+      [M.create]: answer(M.create, (input) => {
+        const created = artifactSummary(
+          ProjectId.make(String(input.projectId)),
+          String(input.path),
+        );
+        libraries.set(String(input.projectId), [
+          ...(libraries.get(String(input.projectId)) ?? []),
+          created,
+        ]);
+        return created;
+      }),
+      [M.update]: answer(M.update, (input) => {
+        const artifact = find(input);
+        if (artifact === undefined) return notFound();
+        if (input.expectedRevision !== undefined && input.expectedRevision !== artifact.revision) {
+          return new ArtifactError({
+            code: "revision_conflict",
+            message: "The artifact changed since it was read.",
+            currentRevision: artifact.revision,
+          });
+        }
+        return artifact;
+      }),
+      [M.subscribe]: () =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const queue = yield* Queue.unbounded<ArtifactEvent>();
+            events.push(queue);
+            yield* Deferred.succeed(subscribed, undefined);
+            return Stream.fromQueue(queue);
+          }),
+        ),
+    };
+    return {
+      session: { client, closed: Effect.never } as unknown as RpcSession,
+      subscribed,
+      events,
+    } satisfies FakeSession;
+  });
+
+  for (const fixture of fixtures) {
+    const host = `${fixture.id}.example.test`;
+    sessionsByHost.set(host, fixture.scopes ?? FULL_SCOPES);
+    const target = new PrimaryConnectionTarget({
+      environmentId: fixture.id,
+      label: fixture.id,
+      httpBaseUrl: `https://${host}`,
+      wsBaseUrl: `wss://${host}`,
+    });
+    const prepared: PreparedConnection = {
+      environmentId: fixture.id,
+      label: fixture.id,
+      httpBaseUrl: `https://${host}`,
+      socketUrl: `wss://${host}/ws`,
+      httpAuthorization: { _tag: "Bearer", token: `bearer-${fixture.id}` },
+      target,
+    };
+    // Session state always loads over the bearer: a DPoP session needs the relay's signer, which
+    // the harness does not have, so only the client sees `authorization`.
+    connections.set(
+      fixture.id,
+      fixture.authorization === undefined
+        ? prepared
+        : { ...prepared, httpAuthorization: fixture.authorization },
+    );
+    const fake = yield* makeSession(fixture);
+    currentSessions.set(fixture.id, fake);
+    const sessionRef = yield* SubscriptionRef.make(Option.some(fake.session));
+    sessionRefs.set(fixture.id, sessionRef);
+    supervisors.set(
+      fixture.id,
+      EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target,
+        state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+          ...AVAILABLE_CONNECTION_STATE,
+          phase: "connected",
+        }),
+        session: sessionRef,
+        prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]),
+    );
+  }
+
+  const supervisorOf = (environmentId: EnvironmentId) => supervisors.get(environmentId)!;
+  const sessionState = (scopes: ReadonlyArray<string>) =>
+    ({
+      authenticated: true,
+      auth: {
+        policy: "remote-reachable",
+        bootstrapMethods: [],
+        sessionMethods: [],
+        sessionCookieName: "t3_session",
+      },
+      scopes,
+      permissions: scopes,
+    }) as AuthSessionState;
+  const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (environmentId, effect) =>
+    Effect.provideService(
+      effect,
+      EnvironmentSupervisor.EnvironmentSupervisor,
+      supervisorOf(environmentId),
+    );
+  const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
+    environmentId,
+    stream,
+  ) =>
+    Stream.provideService(
+      stream,
+      EnvironmentSupervisor.EnvironmentSupervisor,
+      supervisorOf(environmentId),
+    );
+  const runtime = Atom.runtime(
+    Layer.mergeAll(
+      Layer.succeed(
+        EnvironmentRegistry.EnvironmentRegistry,
+        EnvironmentRegistry.EnvironmentRegistry.of({
+          run,
+          followStream,
+        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+      ),
+      RpcHttp.layerRemoteHttpClient(async (input) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        return Response.json(sessionState(sessionsByHost.get(url.host) ?? []));
+      }),
+      Layer.succeed(Clock.Clock, yield* Clock.Clock),
+    ),
+  );
+  const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
+    Effect.sync(() => registry.dispose()),
+  );
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    fetchCalls.push({ url, init });
+    return respond(url, init);
+  }) as typeof globalThis.fetch;
+
+  const callsTo = (environmentId: EnvironmentId, method: string) =>
+    SubscriptionRef.get(calls).pipe(
+      Effect.map((all) =>
+        all.filter((call) => call.environmentId === environmentId && call.method === method),
+      ),
+    );
+
+  return {
+    runtime,
+    registry,
+    fetch,
+    fetchCalls,
+    getConnection: (environmentId: EnvironmentId) => connections.get(environmentId) ?? null,
+    callsTo,
+    /** Waits until the environment has had `count` calls to `method`. */
+    awaitCalls: (environmentId: EnvironmentId, method: string, count: number) =>
+      SubscriptionRef.changes(calls).pipe(
+        Stream.filter(
+          (all) =>
+            all.filter((call) => call.environmentId === environmentId && call.method === method)
+              .length >= count,
+        ),
+        Stream.runHead,
+      ),
+    /** Waits until the environment's current session has its event stream open. */
+    subscribed: (environmentId: EnvironmentId) =>
+      Deferred.await(currentSessions.get(environmentId)!.subscribed),
+    emit: (environmentId: EnvironmentId, event: ArtifactEvent) =>
+      Effect.forEach(currentSessions.get(environmentId)!.events, (queue) =>
+        Queue.offer(queue, event),
+      ),
+    /** Drops the environment's session and attaches a new one, as a reconnect does. */
+    reconnect: Effect.fn("TestForkArtifacts.reconnect")(function* (environmentId: EnvironmentId) {
+      const fixture = fixtures.find(({ id }) => id === environmentId)!;
+      const ref = sessionRefs.get(environmentId)!;
+      yield* SubscriptionRef.set(ref, Option.none());
+      const next = yield* makeSession(fixture);
+      currentSessions.set(environmentId, next);
+      yield* SubscriptionRef.set(ref, Option.some(next.session));
+    }),
+  };
+});

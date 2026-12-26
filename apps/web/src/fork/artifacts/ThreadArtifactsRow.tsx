@@ -6,9 +6,9 @@ import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import { cn } from "~/lib/utils";
+import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
 import { THREAD_DETAILS_FOOT_ROW_CLASS } from "../threadDetailsFootStyles";
 import { openArtifactFromHome, useThreadArtifactsHome, type ArtifactsHome } from "./ArtifactsHome";
-import { libraryAtom } from "./artifactsStore";
 
 export function ThreadArtifactsRow(props: {
   readonly environmentId: EnvironmentId;
@@ -23,7 +23,9 @@ export function ArtifactsFootRow(props: {
   readonly home: ArtifactsHome;
   readonly className?: string | undefined;
 }) {
-  const library = useAtomValue(libraryAtom(props.home.environmentId, props.home.projectId));
+  const library = useAtomValue(
+    forkArtifactsEnvironment.library(props.home.environmentId, props.home.projectId),
+  );
   const count = Option.getOrNull(AsyncResult.value(library))?.totalCount ?? 0;
   return (
     <button

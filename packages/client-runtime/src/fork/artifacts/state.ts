@@ -1,0 +1,243 @@
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import {
+  FORK_ARTIFACTS_WS_METHODS,
+  type ArtifactEvent,
+  type ArtifactPresentEvent,
+  type ArtifactReadResult,
+} from "@t3tools/contracts/fork/artifacts";
+import * as Effect from "effect/Effect";
+import * as Atom from "effect/reactivity/Atom";
+import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import * as Stream from "effect/Stream";
+
+import type { PreparedConnection } from "../../connection/model.ts";
+import type { EnvironmentRegistry } from "../../connection/registry.ts";
+import { subscribeDynamicWithSession } from "../../rpc/client.ts";
+import type { RpcSession } from "../../rpc/session.ts";
+import { followStreamInEnvironment } from "../../state/runtime.ts";
+import { createForkArtifactsClientFactory, type ForkArtifactsClient } from "./client.ts";
+import { toArtifactRequestError } from "./helpers.ts";
+import { servesFromGrant } from "./model.ts";
+
+export interface ForkArtifactsEnvironmentDeps {
+  /** The environment's prepared connection, or `null` while it has none. */
+  readonly getConnection: (environmentId: EnvironmentId) => PreparedConnection | null;
+  readonly fetch: typeof globalThis.fetch;
+  /** An agent's `artifact_show`. The client decides whether to open it, as only it knows what is on screen. */
+  readonly onPresent: (environmentId: EnvironmentId, event: ArtifactPresentEvent) => void;
+}
+
+export interface ArtifactView {
+  readonly read: ArtifactReadResult;
+  readonly frameUrl: string | null;
+}
+
+const LIBRARY_IDLE_TTL_MS = 5 * 60_000;
+const READ_IDLE_TTL_MS = 60_000;
+
+const request = <A>(load: () => Promise<A>) =>
+  Effect.tryPromise({ try: load, catch: toArtifactRequestError });
+
+const parseKey = (key: string) =>
+  JSON.parse(key) as [EnvironmentId, ProjectId, ...(string | null)[]];
+
+/**
+ * Project Artifacts on each environment: its client, every read of a project's library, and the
+ * `forkArtifacts.subscribe` stream that keeps them fresh. Each read depends on its project's
+ * generation, which a `changed` event, a reconnect and a local write bump.
+ */
+export function createForkArtifactsEnvironmentAtoms<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
+  registry: AtomRegistry.AtomRegistry,
+  deps: ForkArtifactsEnvironmentDeps,
+) {
+  const liveClient = createForkArtifactsClientFactory({
+    runtime,
+    registry,
+    getConnection: deps.getConnection,
+    fetch: deps.fetch,
+  });
+  const clients = new Map<EnvironmentId, ForkArtifactsClient>();
+  const cachedClient = (environmentId: EnvironmentId) => {
+    let client = clients.get(environmentId);
+    if (client === undefined) {
+      client = liveClient(environmentId);
+      clients.set(environmentId, client);
+    }
+    return client;
+  };
+  let clientFactory = cachedClient;
+  const client = (environmentId: EnvironmentId) => clientFactory(environmentId);
+
+  // Each project read so far, so a reconnect or a removal reaches every one of them.
+  const generations = new Map<EnvironmentId, Map<ProjectId, Atom.Writable<number>>>();
+  const generation = (environmentId: EnvironmentId, projectId: ProjectId) => {
+    let projects = generations.get(environmentId);
+    if (projects === undefined) {
+      projects = new Map();
+      generations.set(environmentId, projects);
+    }
+    let atom = projects.get(projectId);
+    if (atom === undefined) {
+      atom = Atom.make(0).pipe(Atom.keepAlive);
+      projects.set(projectId, atom);
+    }
+    return atom;
+  };
+  const bump = (target: AtomRegistry.AtomRegistry, atom: Atom.Writable<number>) =>
+    target.update(atom, (count) => count + 1);
+  const refreshEnvironment = (target: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) => {
+    for (const atom of generations.get(environmentId)?.values() ?? []) bump(target, atom);
+  };
+  const refreshProject = (
+    target: AtomRegistry.AtomRegistry,
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+  ) => bump(target, generation(environmentId, projectId));
+
+  const libraryFamily = Atom.family((key: string) =>
+    Atom.make((get) => {
+      const [environmentId, projectId] = parseKey(key);
+      get(generation(environmentId, projectId));
+      return request(() => client(environmentId).list(projectId));
+    }).pipe(Atom.setIdleTTL(LIBRARY_IDLE_TTL_MS)),
+  );
+
+  const viewFamily = Atom.family((key: string) =>
+    Atom.make((get) => {
+      const [environmentId, projectId, artifactKey, revision] = parseKey(key) as [
+        EnvironmentId,
+        ProjectId,
+        string,
+        string | null,
+      ];
+      get(generation(environmentId, projectId));
+      const artifacts = client(environmentId);
+      const at = revision === null ? {} : { revision };
+      return request(async (): Promise<ArtifactView> => {
+        const head = await artifacts.get({
+          projectId,
+          key: artifactKey,
+          ...at,
+          includeContent: false,
+        });
+        const kind = head.artifact.kind;
+        const withContent =
+          kind !== "site" && kind !== "image" && kind !== "pdf" && kind !== "binary";
+        const [read, frameUrl] = await Promise.all([
+          withContent ? artifacts.get({ projectId, key: artifactKey, ...at }) : head,
+          servesFromGrant(kind)
+            ? artifacts.deliveryUrl({ projectId, key: artifactKey, ...at })
+            : Promise.resolve(null),
+        ]);
+        return { read, frameUrl };
+      });
+    }).pipe(Atom.setIdleTTL(READ_IDLE_TTL_MS)),
+  );
+
+  const historyFamily = Atom.family((key: string) =>
+    Atom.make((get) => {
+      const [environmentId, projectId, artifactKey] = parseKey(key) as [
+        EnvironmentId,
+        ProjectId,
+        string,
+      ];
+      get(generation(environmentId, projectId));
+      return request(() =>
+        client(environmentId).history({ projectId, key: artifactKey, limit: 100 }),
+      );
+    }).pipe(Atom.setIdleTTL(READ_IDLE_TTL_MS)),
+  );
+
+  const remoteFamily = Atom.family((key: string) =>
+    Atom.make((get) => {
+      const [environmentId, projectId] = parseKey(key);
+      get(generation(environmentId, projectId));
+      return request(() => client(environmentId).getRemote(projectId));
+    }).pipe(Atom.setIdleTTL(READ_IDLE_TTL_MS)),
+  );
+
+  const handleEvent = (
+    target: AtomRegistry.AtomRegistry,
+    environmentId: EnvironmentId,
+    event: ArtifactEvent,
+  ) => {
+    if (event.type === "changed") {
+      refreshProject(target, environmentId, event.projectId);
+      return;
+    }
+    deps.onPresent(environmentId, event);
+  };
+
+  // A new session can follow missed `changed` events, so it reads every project again. The first
+  // session of an environment follows nothing.
+  const sessions = new Map<EnvironmentId, RpcSession>();
+  const attach = (
+    target: AtomRegistry.AtomRegistry,
+    environmentId: EnvironmentId,
+    session: RpcSession,
+  ) => {
+    const previous = sessions.get(environmentId);
+    sessions.set(environmentId, session);
+    if (previous !== undefined && previous !== session) refreshEnvironment(target, environmentId);
+  };
+
+  const eventsFamily = Atom.family((environmentId: EnvironmentId) =>
+    runtime
+      .atom((get) =>
+        followStreamInEnvironment(
+          environmentId,
+          subscribeDynamicWithSession(FORK_ARTIFACTS_WS_METHODS.subscribe, (session) =>
+            Effect.sync(() => {
+              attach(get.registry, environmentId, session);
+              return {};
+            }),
+          ),
+        ).pipe(
+          Stream.tap(([, event]) =>
+            Effect.sync(() => handleEvent(get.registry, environmentId, event)),
+          ),
+        ),
+      )
+      .pipe(Atom.withLabel(`fork-artifacts:events:${environmentId}`)),
+  );
+
+  return {
+    clientFor: client,
+    /** Routes every environment's requests to `factory` until disposed, for tests. */
+    provideClient: (factory: (environmentId: EnvironmentId) => ForkArtifactsClient): Disposable => {
+      const previous = clientFactory;
+      clientFactory = factory;
+      return {
+        [Symbol.dispose]: () => {
+          clientFactory = previous;
+        },
+      };
+    },
+    library: (environmentId: EnvironmentId, projectId: ProjectId) =>
+      libraryFamily(JSON.stringify([environmentId, projectId])),
+    view: (
+      environmentId: EnvironmentId,
+      projectId: ProjectId,
+      key: string,
+      revision: string | null,
+    ) => viewFamily(JSON.stringify([environmentId, projectId, key, revision])),
+    history: (environmentId: EnvironmentId, projectId: ProjectId, key: string) =>
+      historyFamily(JSON.stringify([environmentId, projectId, key])),
+    remote: (environmentId: EnvironmentId, projectId: ProjectId) =>
+      remoteFamily(JSON.stringify([environmentId, projectId])),
+    /** Reads every view of the project again, after a write or an edit made outside T3. */
+    refreshProject,
+    handleEvent,
+    /** The environment's artifact events; mount it once per connected environment. */
+    events: eventsFamily,
+    /** Drops what an environment cached, once the app forgets it. */
+    clearEnvironment: (environmentId: EnvironmentId) => {
+      // Bumping first makes a read still in the registry load again instead of keeping old data.
+      refreshEnvironment(registry, environmentId);
+      generations.delete(environmentId);
+      sessions.delete(environmentId);
+      clients.delete(environmentId);
+    },
+  };
+}

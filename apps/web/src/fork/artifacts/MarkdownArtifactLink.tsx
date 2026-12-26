@@ -16,13 +16,13 @@ import { use } from "react";
 import { ContextChip, ContextChipLabel, type ContextChipKind } from "~/components/ContextChip";
 import { UnresolvedChip } from "~/components/contextChipParts";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
 import { ArtifactIcon } from "./ArtifactIcon";
 import {
   ArtifactsHomeContext,
   openArtifactFromHome,
   useThreadArtifactsHome,
 } from "./ArtifactsHome";
-import { libraryAtom } from "./artifactsStore";
 
 const CHIP_KINDS: Record<ArtifactKind, ContextChipKind> = {
   markdown: "file",
@@ -48,7 +48,9 @@ export function MarkdownArtifactLink(props: {
   const contextHome = use(ArtifactsHomeContext);
   const threadHome = useThreadArtifactsHome(contextHome ? null : props.threadRef);
   const home = contextHome ?? threadHome;
-  const library = useAtomValue(home ? libraryAtom(home.environmentId, home.projectId) : NO_LIBRARY);
+  const library = useAtomValue(
+    home ? forkArtifactsEnvironment.library(home.environmentId, home.projectId) : NO_LIBRARY,
+  );
   const items = Option.getOrNull(AsyncResult.value(library))?.items ?? null;
   const artifact = items ? findArtifactByKey(items, link.key) : null;
   const title = props.label ?? artifact?.title ?? link.key;

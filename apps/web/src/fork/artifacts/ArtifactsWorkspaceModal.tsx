@@ -1,40 +1,18 @@
 import { RegistryContext, useAtomMount } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import * as Effect from "effect/Effect";
-import * as Atom from "effect/reactivity/Atom";
-import * as Stream from "effect/Stream";
 import { lazy, Suspense, useContext, useEffect } from "react";
 
 import { Dialog } from "~/components/ui/dialog";
-import { connectionAtomRuntime } from "~/connection/runtime";
 import { useConnectedEnvironmentIds } from "~/state/environments";
-import { liveArtifactEvents } from "./artifactsClient";
-import {
-  closeArtifacts,
-  handleArtifactEvent,
-  refreshProjectArtifacts,
-  setForegroundThread,
-  useArtifactsStore,
-} from "./artifactsStore";
+import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
+import { closeArtifacts, setForegroundThread, useArtifactsStore } from "./artifactsStore";
 
 const ArtifactsWorkspace = lazy(() => import("./ArtifactsWorkspace"));
 
-/** One subscription per environment, shared by every view of its artifacts. */
-const artifactEventsAtom = Atom.family((environmentId: EnvironmentId) =>
-  connectionAtomRuntime
-    .atom((get) =>
-      liveArtifactEvents(environmentId).pipe(
-        Stream.tap((event) =>
-          Effect.sync(() => handleArtifactEvent(get.registry, environmentId, event)),
-        ),
-      ),
-    )
-    .pipe(Atom.withLabel(`fork-artifacts:events:${environmentId}`)),
-);
-
 function ArtifactEvents(props: { readonly environmentId: EnvironmentId }) {
-  useAtomMount(artifactEventsAtom(props.environmentId));
+  // One subscription per environment, shared by every view of its artifacts.
+  useAtomMount(forkArtifactsEnvironment.events(props.environmentId));
   return null;
 }
 
@@ -64,7 +42,11 @@ export function ArtifactsWorkspaceModal(props: {
     () =>
       useArtifactsStore.subscribe((state, previous) => {
         if (state.session === previous.session || state.target === null) return;
-        refreshProjectArtifacts(registry, state.target.environmentId, state.target.projectId);
+        forkArtifactsEnvironment.refreshProject(
+          registry,
+          state.target.environmentId,
+          state.target.projectId,
+        );
       }),
     [registry],
   );

@@ -1,0 +1,188 @@
+import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  FORK_ARTIFACTS_WS_METHODS,
+  type ArtifactPresentEvent,
+} from "@t3tools/contracts/fork/artifacts";
+import * as Effect from "effect/Effect";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
+import type * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+
+import { artifactSummary, makeArtifactsHarness } from "./artifacts.testkit.ts";
+import { createForkArtifactsEnvironmentAtoms } from "./state.ts";
+
+const M = FORK_ARTIFACTS_WS_METHODS;
+const HOME = EnvironmentId.make("home");
+const AWAY = EnvironmentId.make("away");
+const FAMILY = ProjectId.make("project-family");
+const WORK = ProjectId.make("project-work");
+
+const present: ArtifactPresentEvent = {
+  type: "present",
+  projectId: FAMILY,
+  threadId: ThreadId.make("thread-patrick"),
+  artifactKey: "art_travel_drive_md",
+  path: "travel/drive.md",
+  title: "Drive itinerary",
+  kind: "markdown",
+  presentedBy: { kind: "agent", label: "Patrick" },
+  requestedAt: "2026-12-24T12:00:00.000Z",
+};
+
+const makeState = Effect.fn("TestForkArtifacts.makeState")(function* () {
+  const harness = yield* makeArtifactsHarness([
+    {
+      id: HOME,
+      libraries: {
+        [FAMILY]: [
+          artifactSummary(FAMILY, "notes/plan.md"),
+          artifactSummary(FAMILY, "pages/menu.html"),
+          artifactSummary(FAMILY, "photos/beach.png"),
+        ],
+        [WORK]: [artifactSummary(WORK, "roadmap.md")],
+      },
+    },
+    { id: AWAY, libraries: { [FAMILY]: [artifactSummary(FAMILY, "away.md")] } },
+  ]);
+  const presented: Array<{ environmentId: EnvironmentId; event: ArtifactPresentEvent }> = [];
+  const atoms = createForkArtifactsEnvironmentAtoms(harness.runtime, harness.registry, {
+    getConnection: harness.getConnection,
+    fetch: harness.fetch,
+    onPresent: (environmentId, event) => presented.push({ environmentId, event }),
+  });
+  const { registry } = harness;
+  const mount = <A>(atom: Atom.Atom<A>) =>
+    Effect.acquireRelease(
+      Effect.sync(() => registry.mount(atom)),
+      (unmount) => Effect.sync(unmount),
+    );
+  const read = <A, E>(atom: Atom.Atom<AsyncResult.AsyncResult<A, E>>) =>
+    AtomRegistry.getResult(registry, atom, { suspendOnWaiting: true });
+  const libraryReads = (environmentId: EnvironmentId, projectId: ProjectId) =>
+    harness
+      .callsTo(environmentId, M.list)
+      .pipe(
+        Effect.map((calls) => calls.filter(({ input }) => input.projectId === projectId).length),
+      );
+  /** Mounts the environment's events and waits for its stream to open. */
+  const follow = Effect.fn("TestForkArtifacts.follow")(function* (environmentId: EnvironmentId) {
+    yield* mount(atoms.events(environmentId));
+    yield* harness.subscribed(environmentId);
+  });
+  return { harness, atoms, registry, presented, mount, read, libraryReads, follow };
+});
+
+describe("fork artifacts environment atoms", () => {
+  it.effect("keeps each environment's and project's library apart", () =>
+    Effect.gen(function* () {
+      const { atoms, read } = yield* makeState();
+      const paths = (library: { readonly items: ReadonlyArray<{ readonly path: string }> }) =>
+        library.items.map((item) => item.path);
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toEqual([
+        "notes/plan.md",
+        "pages/menu.html",
+        "photos/beach.png",
+      ]);
+      expect(paths(yield* read(atoms.library(HOME, WORK)))).toEqual(["roadmap.md"]);
+      expect(paths(yield* read(atoms.library(AWAY, FAMILY)))).toEqual(["away.md"]);
+    }),
+  );
+
+  it.effect("opens a document with its content, and a page with a short-lived frame URL", () =>
+    Effect.gen(function* () {
+      const { atoms, read } = yield* makeState();
+      expect(yield* read(atoms.view(HOME, FAMILY, "art_notes_plan_md", null))).toMatchObject({
+        read: { content: "# notes/plan.md" },
+        frameUrl: null,
+      });
+      const page = yield* read(atoms.view(HOME, FAMILY, "art_pages_menu_html", null));
+      expect(page.read.content).toBe("# pages/menu.html");
+      expect(page.frameUrl).toBe(
+        "https://home.example.test/api/artifacts/serve/token-art_pages_menu_html/pages/menu.html",
+      );
+      const photo = yield* read(atoms.view(HOME, FAMILY, "art_photos_beach_png", null));
+      expect(photo.read.content).toBeUndefined();
+      expect(photo.frameUrl).toContain("/serve/");
+    }),
+  );
+
+  it.effect("reads only the changed project's library again on a change event", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, libraryReads, follow } = yield* makeState();
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* mount(atoms.library(HOME, WORK));
+      yield* mount(atoms.library(AWAY, FAMILY));
+      yield* read(atoms.library(HOME, FAMILY));
+      yield* read(atoms.library(HOME, WORK));
+      yield* read(atoms.library(AWAY, FAMILY));
+      yield* follow(HOME);
+      yield* follow(AWAY);
+
+      yield* harness.emit(HOME, { type: "changed", projectId: FAMILY, reason: "created" });
+      yield* harness.awaitCalls(HOME, M.list, 3);
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(2);
+      expect(yield* libraryReads(HOME, WORK)).toBe(1);
+      expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
+    }),
+  );
+
+  it.effect("hands a presentation to the app with its environment", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, presented, mount, read, follow } = yield* makeState();
+      yield* mount(atoms.library(AWAY, FAMILY));
+      yield* read(atoms.library(AWAY, FAMILY));
+      yield* follow(AWAY);
+      yield* harness.emit(AWAY, present);
+      yield* harness.emit(AWAY, { type: "changed", projectId: FAMILY, reason: "updated" });
+      // Events arrive in order, so the change landing means the presentation did.
+      yield* harness.awaitCalls(AWAY, M.list, 2);
+      expect(presented).toEqual([{ environmentId: AWAY, event: present }]);
+    }),
+  );
+
+  it.effect(
+    "reads an environment's libraries again on reconnect, but not on its first session",
+    () =>
+      Effect.gen(function* () {
+        const { harness, atoms, mount, read, libraryReads, follow } = yield* makeState();
+        yield* mount(atoms.library(HOME, FAMILY));
+        yield* mount(atoms.library(HOME, WORK));
+        yield* mount(atoms.library(AWAY, FAMILY));
+        yield* read(atoms.library(HOME, FAMILY));
+        yield* read(atoms.library(HOME, WORK));
+        yield* read(atoms.library(AWAY, FAMILY));
+        yield* follow(HOME);
+        yield* follow(AWAY);
+        expect(yield* libraryReads(HOME, FAMILY)).toBe(1);
+        expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
+
+        yield* harness.reconnect(HOME);
+        yield* harness.subscribed(HOME);
+        yield* harness.awaitCalls(HOME, M.list, 4);
+        expect(yield* libraryReads(HOME, FAMILY)).toBe(2);
+        expect(yield* libraryReads(HOME, WORK)).toBe(2);
+        expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
+      }),
+  );
+
+  it.effect("drops a forgotten environment's client and reads, and keeps the others", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, libraryReads } = yield* makeState();
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* mount(atoms.library(AWAY, FAMILY));
+      yield* read(atoms.library(HOME, FAMILY));
+      yield* read(atoms.library(AWAY, FAMILY));
+      const home = atoms.clientFor(HOME);
+      const away = atoms.clientFor(AWAY);
+      expect(atoms.clientFor(HOME)).toBe(home);
+
+      atoms.clearEnvironment(HOME);
+      expect(atoms.clientFor(HOME)).not.toBe(home);
+      expect(atoms.clientFor(AWAY)).toBe(away);
+      yield* harness.awaitCalls(HOME, M.list, 2);
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(2);
+      expect(yield* libraryReads(AWAY, FAMILY)).toBe(1);
+    }),
+  );
+});

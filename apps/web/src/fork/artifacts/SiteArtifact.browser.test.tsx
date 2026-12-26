@@ -12,8 +12,9 @@ import {
   TEST_ENVIRONMENT_ID,
   TEST_PROJECT_ID,
 } from "./artifacts.testkit";
+import { forkArtifactsEnvironment } from "~/state/forkArtifacts";
 import { ArtifactsWorkspaceModal } from "./ArtifactsWorkspaceModal";
-import { openArtifacts, provideArtifactsClient, resetArtifactsStore } from "./artifactsStore";
+import { openArtifacts, resetArtifactsStore } from "./artifactsStore";
 import { ARTIFACT_FRAME_SANDBOX } from "./SiteArtifact";
 
 async function openSite() {
@@ -30,7 +31,7 @@ async function openSite() {
       },
     },
   ]);
-  const client = provideArtifactsClient(() => fake.client);
+  const client = forkArtifactsEnvironment.provideClient(() => fake.client);
   openArtifacts({
     environmentId: TEST_ENVIRONMENT_ID,
     projectId: TEST_PROJECT_ID,
