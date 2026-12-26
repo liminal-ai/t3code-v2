@@ -2392,3 +2392,44 @@ it.effect("follows a link made before a move to the artifact once it is archived
     }),
   ),
 );
+
+it.effect(
+  "an archived artifact's history follows its archive folder, not a new file at its old path",
+  () =>
+    withService(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const plan = yield* h.create("notes/plan.md", "# Plan\n");
+        assert(plan.artifactId !== null);
+        yield* h.service.archive({ projectId: FAMILY, key: plan.key, actor: LEE });
+        const commitByHand = (file: string, text: string) =>
+          Effect.gen(function* () {
+            yield* h.writeOutOfBand(file, text);
+            yield* h.gitText("family", ["add", "-f", "--", file]);
+            yield* h.gitText("family", [
+              "-c",
+              "user.name=Hand",
+              "-c",
+              "user.email=hand@t3.local",
+              "commit",
+              "-q",
+              "-m",
+              `by hand: ${file}`,
+            ]);
+            return yield* h.gitText("family", ["rev-parse", "HEAD"]);
+          });
+        const archivedEdit = yield* commitByHand(
+          `${archiveFolderOf(plan.artifactId)}/plan.md`,
+          "# Plan\n\nedited in the archive\n",
+        );
+        const replacement = yield* commitByHand("notes/plan.md", "# Someone else's plan\n");
+
+        const shas = yield* shasOf(h.service, plan.key);
+        expect(shas[0]).toBe(archivedEdit);
+        expect(shas).not.toContain(replacement);
+        expect((yield* h.service.get({ projectId: FAMILY, key: plan.key })).revision).toBe(
+          archivedEdit,
+        );
+      }),
+    ),
+);

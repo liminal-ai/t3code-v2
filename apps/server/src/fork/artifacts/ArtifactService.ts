@@ -560,7 +560,7 @@ const make = Effect.gen(function* () {
     });
 
   const revisionOf = (ctx: ProjectContext, sources: RevisionSources, resolved: Resolved) => {
-    const { path: artifactPath } = resolved.scanned;
+    const artifactPath = resolved.storagePath;
     const committed = ArtifactGit.artifactCommits(sources.history, {
       artifactId: resolved.artifactId,
       path: artifactPath,
@@ -1097,7 +1097,7 @@ const make = Effect.gen(function* () {
     const meta = yield* readMeta(ctx);
     const limit = input.limit ?? DEFAULT_HISTORY_LIMIT;
     const ref = yield* resolveKey(ctx, meta, input.key).pipe(
-      Effect.map((resolved) => ({ artifactId: resolved.artifactId, path: resolved.logicalPath })),
+      Effect.map((resolved) => ({ artifactId: resolved.artifactId, path: resolved.storagePath })),
       Effect.catchIf(
         (error) => error.code === "not_found" && !isArtifactId(input.key),
         () =>
