@@ -174,22 +174,26 @@ function installSceneHooks({ page, cli, ids }) {
     await click(x, y, options);
     if ((options?.button ?? "left") === "left") await park();
   };
-  const drag = async (source, { dx = 0, target } = {}) => {
+  // A row drag reads slowly enough to follow. The rail drag is quick and leaves the cursor on the
+  // rail, so the hover that follows it starts on time.
+  const ROW_DRAG = { approach: 20, travel: 40, holdMs: 350, settleMs: 400, park: true };
+  const RAIL_DRAG = { approach: 12, travel: 20, holdMs: 100, settleMs: 150, park: false };
+  const drag = async (source, { dx = 0, target, pace }) => {
     const from = await page.locator(source).first().boundingBox();
     const to = target ? await page.locator(target).first().boundingBox() : null;
     const x = from.x + from.width / 2;
     const y = from.y + from.height / 2;
-    await page.mouse.move(x, y, { steps: 20 });
+    await page.mouse.move(x, y, { steps: pace.approach });
     await page.mouse.down();
     await page.mouse.move(x + 8, y, { steps: 5 });
     await page.waitForTimeout(180);
     await page.mouse.move(to ? to.x + to.width / 2 : x + dx, to ? to.y + to.height / 2 : y, {
-      steps: 40,
+      steps: pace.travel,
     });
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(pace.holdMs);
     await page.mouse.up();
-    await page.waitForTimeout(400);
-    await park();
+    await page.waitForTimeout(pace.settleMs);
+    if (pace.park) await park();
   };
   const hooks = {
     F8: async () => {
@@ -200,8 +204,8 @@ function installSceneHooks({ page, cli, ids }) {
       );
       await page.waitForTimeout(600);
     },
-    F9: () => drag(row("Infra lead"), { target: row("Platform lead") }),
-    F10: () => drag(RESIZE, { dx: -80 }),
+    F9: () => drag(row("Infra lead"), { target: row("Platform lead"), pace: ROW_DRAG }),
+    F10: () => drag(RESIZE, { dx: -80, pace: RAIL_DRAG }),
     F12: park,
   };
   const press = page.keyboard.press.bind(page.keyboard);
@@ -281,9 +285,9 @@ export default {
       ready: RESIZE,
       highlight: [SIDEBAR, INBOX],
       steps: [
-        { atMs: 1200, action: "press", key: "F10" },
-        { atMs: 3600, action: "hover", target: INBOX },
-        { atMs: 5700, action: "press", key: "F12" },
+        { atMs: 300, action: "press", key: "F10" },
+        { atMs: 2200, action: "hover", target: INBOX },
+        { atMs: 5600, action: "press", key: "F12" },
       ],
       tailMs: 1000,
     },
