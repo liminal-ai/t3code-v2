@@ -403,5 +403,6 @@ export function createFakeArtifactsClient(
       entry.summary = { ...entry.summary, revision, sizeBytes: content.length };
     },
     summary: (key: string) => find(key).summary,
+    add,
   };
 }

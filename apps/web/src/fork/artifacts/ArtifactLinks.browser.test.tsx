@@ -207,6 +207,35 @@ describe("t3-artifact links to archived artifacts", () => {
       .toHaveAttribute("aria-current", "true");
   });
 
+  it("opens the latest archived artifact a path link names when several held that path", async () => {
+    using env = await setup();
+    env.fake.add({
+      path: "travel/trip.md",
+      title: "First trip plan",
+      content: "# First trip plan\n",
+      archivedAt: "2026-12-20T12:00:00.000Z",
+    });
+    env.fake.add({
+      path: "travel/trip.md",
+      title: "Second trip plan",
+      content: "# Second trip plan\n",
+      archivedAt: "2026-12-24T12:00:00.000Z",
+    });
+    await using _screen = await render(
+      <Thread
+        registry={env.registry}
+        text="The [trip plan](t3-artifact://path%3Atravel%2Ftrip.md) is archived."
+      />,
+    );
+    const chip = page.getByRole("button", { name: "Archived artifact, trip plan" });
+    await userEvent.hover(chip);
+    await expect
+      .element(page.getByText("Archived artifact in Family · travel/trip.md"))
+      .toBeVisible();
+    await chip.click();
+    await expect.element(heading("Second trip plan")).toBeVisible();
+  });
+
   it("turns back into an ordinary chip once restored", async () => {
     using env = await setup();
     await using _screen = await render(

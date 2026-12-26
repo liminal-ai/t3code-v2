@@ -69,6 +69,28 @@ describe("findArtifactByKey", () => {
     expect(findArtifactByKey(items, "notes/loose.txt")?.path).toBe("notes/loose.txt");
     expect(findArtifactByKey(items, "art_gone")).toBeNull();
   });
+
+  it("resolves a path held by several archived artifacts to the latest archived, as the server does", () => {
+    const archived = (artifactId: string, archivedAt: string) => ({
+      ...item("travel/drive.md", artifactId),
+      archivedAt,
+    });
+    const older = archived("art_a_older", "2026-12-20T00:00:00.000Z");
+    const newer = archived("art_b_newer", "2026-12-24T00:00:00.000Z");
+    const tied = archived("art_c_tied", "2026-12-24T00:00:00.000Z");
+    const archivedItems = [older, newer, tied];
+    expect(findArtifactByKey(archivedItems, "path:travel/drive.md")?.artifactId).toBe(
+      "art_b_newer",
+    );
+    expect(findArtifactByKey(archivedItems, "travel/drive.md")?.artifactId).toBe("art_b_newer");
+    expect(findArtifactByKey([tied, newer, older], "travel/drive.md")?.artifactId).toBe(
+      "art_b_newer",
+    );
+    expect(findArtifactByKey(archivedItems, "art_a_older")?.artifactId).toBe("art_a_older");
+    const active = item("travel/drive.md", "art_z_active");
+    expect(findArtifactByKey([...archivedItems, active], "path:travel/drive.md")).toBe(active);
+    expect(findArtifactByKey([...archivedItems, active], "travel/drive.md")).toBe(active);
+  });
 });
 
 const MCP_PROJECT = ProjectId.make("mcp:6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b");
