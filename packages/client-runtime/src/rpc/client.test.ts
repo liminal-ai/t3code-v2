@@ -320,6 +320,62 @@ describe("environment RPC", () => {
     ),
   );
 
+  it.effect("ends each attempt before its retry waits, and when interrupted", () =>
+    Effect.gen(function* () {
+      const started = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const;
+      let attempts = 0;
+      let ended = 0;
+      const client = {
+        [WS_METHODS.subscribeServerLifecycle]: () => {
+          attempts += 1;
+          const opened = Stream.fromEffect(
+            Deferred.succeed(started[attempts === 1 ? 0 : 1], undefined),
+          ).pipe(Stream.drain);
+          return attempts === 1
+            ? opened.pipe(
+                Stream.concat(
+                  Stream.fail(
+                    new RpcClientError.RpcClientError({
+                      reason: new RpcClientError.RpcClientDefect({
+                        message: "stream failed",
+                        cause: new Error("stream failed"),
+                      }),
+                    }),
+                  ),
+                ),
+              )
+            : opened.pipe(Stream.concat(Stream.never));
+        },
+      } as unknown as WsRpcProtocolClient;
+      const { activeSession, supervisor } = yield* makeHarness();
+      yield* SubscriptionRef.set(activeSession, Option.some(session(client)));
+      const fiber = yield* subscribe(
+        WS_METHODS.subscribeServerLifecycle,
+        {},
+        {
+          onAttemptEnd: () =>
+            Effect.sync(() => {
+              ended += 1;
+            }),
+        },
+      ).pipe(
+        Stream.runDrain,
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(started[0]);
+      yield* Effect.repeat(Effect.yieldNow, { times: 10 });
+      expect(ended, "the failed attempt ended before its retry delay").toBe(1);
+      expect(attempts).toBe(1);
+
+      yield* TestClock.adjust("2 seconds");
+      yield* Deferred.await(started[1]);
+      expect(ended).toBe(1);
+      yield* Fiber.interrupt(fiber);
+      expect(ended, "interrupting the subscription ended its attempt").toBe(2);
+    }),
+  );
+
   it.effect("resubscribes on the same session after a stream chunk fails to decode", () =>
     // Mirrors RpcClient, which decodes each chunk with `Effect.orDie`.
     resumesOnTheSameSession(

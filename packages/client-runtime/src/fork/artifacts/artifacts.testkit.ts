@@ -119,6 +119,8 @@ interface FakeServer {
   readonly listFailure: Ref.Ref<ArtifactError | null>;
   /** While set, a subscribe waits here before it listens, as a slow `PubSub.subscribe` does. */
   readonly subscribeGate: Ref.Ref<Deferred.Deferred<void> | null>;
+  /** How many subscribes from here on fail with a transport error before they listen. */
+  readonly subscribeFailures: Ref.Ref<number>;
   /** How many subscribe streams have started listening, over every session. */
   readonly listening: SubscriptionRef.SubscriptionRef<number>;
   current: FakeSession | null;
@@ -267,6 +269,11 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
             yield* record(M.subscribe, input);
             const gate = yield* Ref.get(server.subscribeGate);
             if (gate !== null) yield* Deferred.await(gate);
+            if (
+              (yield* Ref.getAndUpdate(server.subscribeFailures, (n) => Math.max(0, n - 1))) > 0
+            ) {
+              return yield* transportLost();
+            }
             const queue = yield* Effect.acquireRelease(
               Queue.unbounded<ArtifactEvent, RpcClientError.RpcClientError>().pipe(
                 Effect.tap((queue) => Effect.sync(() => events.add(queue))),
@@ -331,6 +338,7 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
       ),
       listFailure: yield* Ref.make<ArtifactError | null>(null),
       subscribeGate: yield* Ref.make<Deferred.Deferred<void> | null>(null),
+      subscribeFailures: yield* Ref.make(0),
       listening: yield* SubscriptionRef.make(0),
       current: null,
     };
@@ -491,6 +499,9 @@ export const makeArtifactsHarness = Effect.fn("TestForkArtifacts.makeHarness")(f
         Effect.asVoid,
       );
     }),
+    /** Fails the next `count` subscribes with a transport error before they listen. */
+    failNextSubscribes: (environmentId: EnvironmentId, count: number) =>
+      Ref.set(servers.get(environmentId)!.subscribeFailures, count),
     /** Ends each open event stream with a transport error while the session stays up. */
     failSubscriptions: (environmentId: EnvironmentId) =>
       Effect.forEach([...(servers.get(environmentId)!.current?.events ?? [])], (queue) =>

@@ -454,6 +454,50 @@ describe("reading on ready", () => {
     }),
   );
 
+  it.effect("reads a library opened while the subscribe is opening once, after ready", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, libraryReads } = yield* makeState();
+      const release = yield* harness.holdSubscribes(HOME);
+      yield* mount(atoms.events(HOME));
+      yield* harness.awaitCalls(HOME, M.subscribe, 1);
+
+      // A cold load: the Thread Details row or a chip mounts while the subscribe is in flight.
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* harness.createOnServer(HOME, FAMILY, "notes/gap.md");
+      yield* settle;
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(0);
+
+      yield* release;
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toContain("notes/gap.md");
+      yield* settle;
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(1);
+    }),
+  );
+
+  it.effect("lets a waiting read go when the subscribe fails before ready", () =>
+    Effect.gen(function* () {
+      const { harness, atoms, mount, read, libraryReads } = yield* makeState();
+      const release = yield* harness.holdSubscribes(HOME);
+      yield* mount(atoms.events(HOME));
+      yield* harness.awaitCalls(HOME, M.subscribe, 1);
+      yield* mount(atoms.library(HOME, FAMILY));
+      yield* harness.failNextSubscribes(HOME, 1);
+      yield* harness.failLists(HOME, true);
+
+      yield* release;
+      // The read goes ahead rather than hanging, and fails while the server cannot list.
+      expect(Exit.isFailure(yield* Effect.exit(read(atoms.library(HOME, FAMILY))))).toBe(true);
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(1);
+
+      // It read while nothing listened, so the resubscribe's `ready` reads it again.
+      yield* harness.failLists(HOME, false);
+      yield* advanceUntil(harness.awaitListening(HOME, 1));
+      yield* harness.awaitCalls(HOME, M.list, 2);
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toContain("notes/plan.md");
+      expect(yield* libraryReads(HOME, FAMILY)).toBe(2);
+    }),
+  );
+
   it.effect("reads nothing when the attempt is interrupted while its config loads", () =>
     Effect.gen(function* () {
       const { harness, atoms, mount, read, libraryReads } = yield* makeState({
