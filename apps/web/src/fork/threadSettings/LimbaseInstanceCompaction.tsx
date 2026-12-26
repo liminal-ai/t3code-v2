@@ -1,5 +1,14 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
-import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import {
+  INSTANCE_SETTINGS_WRITE_SCOPE,
+  limbaseHomeOf,
+} from "@t3tools/client-runtime/fork/fork-settings";
+import {
+  instanceBlockingMessages,
+  instancePlaceholders,
+  resolveInstanceCompaction,
+  warningNotices,
+} from "@t3tools/client-runtime/fork/limbase-compaction";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   LimbaseCompactionInstanceView,
@@ -8,16 +17,10 @@ import type {
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 import { SettingsRow } from "../../components/settings/settingsLayout";
+import { forkSettings } from "../../state/forkSettings";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { instanceSettingsQuery, limbaseHomeOf, setInstanceSettings } from "./forkSettingsState";
 import { LimbaseCompactionFields, useCompactionDrafts } from "./LimbaseCompactionFields";
-import {
-  instanceBlockingMessages,
-  instancePlaceholders,
-  resolveInstanceCompaction,
-  warningNotices,
-} from "./limbaseCompaction";
 import { useAcknowledgedWrites, type WriteStatus } from "./useAcknowledgedWrites";
 
 const DESCRIPTIONS = {
@@ -46,10 +49,11 @@ function LimbaseInstanceCompactionRows(props: {
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId;
 }) {
-  const canManage = useEnvironmentScope(props.environmentId, AuthProvidersManageScope);
-  const save = useAtomCommand(setInstanceSettings, { reportFailure: false });
+  const canManage = useEnvironmentScope(props.environmentId, INSTANCE_SETTINGS_WRITE_SCOPE);
+  const save = useAtomCommand(forkSettings.setInstance, { reportFailure: false });
   const { data, status, write } = useAcknowledgedWrites(
-    instanceSettingsQuery({
+    `${props.environmentId}:${props.instanceId}`,
+    forkSettings.instance({
       environmentId: props.environmentId,
       input: { instanceId: props.instanceId },
     }),

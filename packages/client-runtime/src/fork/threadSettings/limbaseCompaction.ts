@@ -6,8 +6,11 @@ import {
   formatTokens,
   type LimbaseCompaction,
   type LimbaseCompactionDefaults,
+  type LimbaseCompactionPatch,
   type LimbaseCompactionThreadView,
   type LimbaseProfileName,
+  parseTokenAmount,
+  patchLimbaseCompaction,
   resolveLimbaseCompaction,
   type ResolvedAmount,
   type ResolvedCompaction,
@@ -136,3 +139,108 @@ export const threadNotices = (
     ...warningNotices(resolveThreadCompaction(view, view.value)),
   ];
 };
+
+const UNREADABLE = "Write tokens, like 700k, or a share of the window, like 70%.";
+
+type ByField = Partial<Record<CompactionField, string>>;
+
+/** Each field's uncommitted text and its refusal, for one owner, and the value they were typed on. */
+export interface CompactionDrafts {
+  readonly seen: LimbaseCompaction;
+  readonly drafts: ByField;
+  readonly refusals: ByField;
+}
+
+const withEntry = (current: ByField, field: CompactionField, text: string | null): ByField => {
+  const next = { ...current };
+  if (text === null) delete next[field];
+  else next[field] = text;
+  return next;
+};
+
+export const trackCompactionDrafts = (value: LimbaseCompaction): CompactionDrafts => ({
+  seen: value,
+  drafts: {},
+  refusals: {},
+});
+
+/**
+ * A field's draft and refusal go when its own saved value changes; saving one field keeps the
+ * other's. Returns `state` itself while the saved value is the same.
+ */
+export function observeCompactionValue(
+  state: CompactionDrafts,
+  value: LimbaseCompaction,
+): CompactionDrafts {
+  if (JSON.stringify(state.seen) === JSON.stringify(value)) return state;
+  const changed = COMPACTION_FIELDS.map(({ field }) => field).filter(
+    (field) => JSON.stringify(state.seen[field]) !== JSON.stringify(value[field]),
+  );
+  const drop = (current: ByField) =>
+    changed.reduce((next, field) => withEntry(next, field, null), current);
+  return { seen: value, drafts: drop(state.drafts), refusals: drop(state.refusals) };
+}
+
+export const withCompactionDraft = (
+  state: CompactionDrafts,
+  field: CompactionField,
+  text: string | null,
+): CompactionDrafts => ({ ...state, drafts: withEntry(state.drafts, field, text) });
+
+export const withCompactionRefusal = (
+  state: CompactionDrafts,
+  field: CompactionField,
+  message: string | null,
+): CompactionDrafts => ({ ...state, refusals: withEntry(state.refusals, field, message) });
+
+export const hasCompactionRefusal = (state: CompactionDrafts) =>
+  Object.keys(state.refusals).length > 0;
+
+/** What the field shows: its draft, else its own saved value, else blank. */
+export const compactionFieldText = (
+  state: CompactionDrafts,
+  value: LimbaseCompaction,
+  field: CompactionField,
+) => {
+  const own = value[field];
+  return state.drafts[field] ?? (own === undefined ? "" : formatTokenAmount(own));
+};
+
+export type CompactionCommit =
+  /** The text is the saved value: drop the field's draft and refusal. */
+  | { readonly kind: "unchanged" }
+  /** Keep the draft and show why it cannot be saved. */
+  | { readonly kind: "refused"; readonly message: string }
+  /** Keep the draft while the patch saves. */
+  | { readonly kind: "save"; readonly patch: LimbaseCompactionPatch };
+
+export function planCompactionCommit(input: {
+  readonly value: LimbaseCompaction;
+  readonly field: CompactionField;
+  readonly text: string;
+  readonly blockingMessages: (next: LimbaseCompaction) => ReadonlyArray<string>;
+}): CompactionCommit {
+  const { value, field, text } = input;
+  const own = value[field];
+  if (text.trim() === (own === undefined ? "" : formatTokenAmount(own)))
+    return { kind: "unchanged" };
+  const amount = text.trim() === "" ? undefined : parseTokenAmount(text);
+  if (text.trim() !== "" && amount === undefined) return { kind: "refused", message: UNREADABLE };
+  const patch = { [field]: amount ?? null };
+  const blocking = input.blockingMessages(patchLimbaseCompaction(value, patch));
+  if (blocking.length > 0) return { kind: "refused", message: blocking.join(" ") };
+  return { kind: "save", patch };
+}
+
+/** Each field's refusal, then the notices, once per text. */
+export const compactionMessages = (
+  state: CompactionDrafts,
+  notices: ReadonlyArray<CompactionNotice>,
+): ReadonlyArray<CompactionNotice> =>
+  [
+    ...COMPACTION_FIELDS.flatMap(({ field }) => {
+      const refusal = state.refusals[field];
+      return refusal === undefined ? [] : [{ tone: "error" as const, text: refusal }];
+    }),
+    ...notices,
+  ].filter((message, index, all) => all.findIndex(({ text }) => text === message.text) === index);
