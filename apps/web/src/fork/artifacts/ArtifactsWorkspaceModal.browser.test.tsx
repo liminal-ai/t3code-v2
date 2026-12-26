@@ -11,6 +11,7 @@ import { ToastProvider } from "~/components/ui/toast";
 import { render } from "../../../test/render";
 import {
   createFakeArtifactsClient,
+  STORAGE_PATH,
   TEST_ENVIRONMENT_ID,
   TEST_PROJECT_ID,
   type FakeArtifactSeed,
@@ -521,6 +522,25 @@ describe("a link to an artifact that is gone", () => {
     await page.getByRole("button", { name: /^Drive itinerary/ }).click();
     await expect.element(heading("The drive to Florida")).toBeVisible();
     expect(page.getByText(/no longer in Family/).elements()).toHaveLength(0);
+  });
+});
+
+describe("a library whose list cannot be read", () => {
+  it("shows the read error, without server paths, and tries again", async () => {
+    using env = await setup();
+    env.fake.failLists("active", true, "storage_error");
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary();
+    await expect.element(page.getByText("The artifact library could not be loaded")).toBeVisible();
+    await expect
+      .element(page.getByText("The artifact files could not be read on this server."))
+      .toBeVisible();
+    expect(dialog().element().textContent).not.toContain(STORAGE_PATH);
+    expect(page.getByText("Nothing here yet").elements()).toHaveLength(0);
+
+    env.fake.failLists("active", false);
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect.element(heading("Grocery list")).toBeVisible();
   });
 });
 

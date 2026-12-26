@@ -19,6 +19,7 @@ import type {
   ArtifactHistoryEntry,
   ArtifactSummary,
 } from "@t3tools/contracts/fork/artifacts";
+import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import {
@@ -95,6 +96,14 @@ import {
   type ReadingAnchor,
 } from "./readingPosition";
 import { SiteFilesPanel } from "./SiteArtifact";
+
+/** Why a read failed, in words safe to show: a storage error's message can name server paths. */
+function readErrorDetail(cause: Cause.Cause<unknown>): string {
+  const error = toArtifactRequestError(Cause.squash(cause));
+  return error.code === "storage_error"
+    ? "The artifact files could not be read on this server."
+    : error.message;
+}
 
 const EMPTY_LIBRARY: readonly ArtifactSummary[] = [];
 const IGNORE_ARROWS =
@@ -231,14 +240,12 @@ function SelectedArtifact(props: {
     ),
   );
   const value = Option.getOrNull(AsyncResult.value(result));
-  if (value === null && AsyncResult.isFailure(result)) {
+  if (value === null && AsyncResult.isFailure(result) && !result.waiting) {
     return (
       <div className="grid h-full place-items-center p-8 text-center">
         <div>
           <p className="font-serif text-2xl">This artifact could not be opened</p>
-          <p className="mt-2 text-sm text-muted-foreground">
-            {toArtifactRequestError(result.cause).message}
-          </p>
+          <p className="mt-2 text-sm text-muted-foreground">{readErrorDetail(result.cause)}</p>
           <Button className="mt-4" variant="outline" onClick={props.onReload}>
             Try again
           </Button>
@@ -321,6 +328,24 @@ function SelectedArtifact(props: {
   );
 }
 
+function ReadFailure(props: {
+  readonly title: string;
+  readonly cause: Cause.Cause<unknown>;
+  readonly onRetry: () => void;
+}) {
+  return (
+    <div className="grid h-full place-items-center p-8 text-center">
+      <div>
+        <p className="font-serif text-2xl">{props.title}</p>
+        <p className="mt-2 text-sm text-muted-foreground">{readErrorDetail(props.cause)}</p>
+        <Button className="mt-4" variant="outline" onClick={props.onRetry}>
+          Try again
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export default function ArtifactsWorkspace({ target }: { readonly target: ArtifactsTarget }) {
   const registry = useContext(RegistryContext);
   const client = forkArtifactsEnvironment.clientFor(target.environmentId);
@@ -330,13 +355,14 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
   );
   const listed = Option.getOrNull(AsyncResult.value(library));
   const items = listed?.items ?? EMPTY_LIBRARY;
-  const loading = listed === null && !AsyncResult.isFailure(library);
+  // A failure being read again is still loading; only a settled one shows as failed.
+  const activeFailed = AsyncResult.isFailure(library) && !library.waiting;
   const archivedLibrary = useAtomValue(
     forkArtifactsEnvironment.archivedLibrary(target.environmentId, target.projectId),
   );
   const archivedListed = Option.getOrNull(AsyncResult.value(archivedLibrary));
   const archivedItems = archivedListed?.items ?? EMPTY_LIBRARY;
-  const archivedLoading = archivedListed === null && !AsyncResult.isFailure(archivedLibrary);
+  const archivedFailed = AsyncResult.isFailure(archivedLibrary) && !archivedLibrary.waiting;
   const narrow = useMediaQuery("(max-width: 719px)");
   const [nowMs] = useState(Date.now);
   const [query, setQuery] = useState("");
@@ -384,6 +410,13 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
       ? null
       : findArtifactByKey(archivedItems, selectedKey);
   const chosen = activeChosen ?? archivedChosen;
+  // A link opened onto a list being read again waits for that read before it decides anything.
+  const loading =
+    (listed === null && !activeFailed) ||
+    (selectedKey !== null && chosen === null && library.waiting);
+  const archivedLoading =
+    (archivedListed === null && !archivedFailed) ||
+    (selectedKey !== null && chosen === null && archivedLibrary.waiting);
   // An active miss may still be archived, so nothing stands in for it until both lists answer.
   const resolving = selectedKey !== null && chosen === null && (loading || archivedLoading);
   const section: LibrarySection = chosenSection ?? (archivedChosen ? "archived" : "active");
@@ -395,17 +428,30 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
     : section === "archived"
       ? byArchivedRecent(filtered)
       : byRecent(filtered);
-  const selected = resolving
-    ? null
-    : section === "archived"
-      ? (archivedChosen ?? byArchivedRecent(archivedItems)[0] ?? null)
-      : (activeChosen ?? byRecent(items)[0] ?? null);
+  const linksHere =
+    target.artifactKey !== null && selectedKey === target.artifactKey && chosen === null;
+  // A list that failed cannot say the linked artifact is gone, so its read error shows instead.
+  const linkedFailure =
+    linksHere && !resolving
+      ? activeFailed
+        ? library.cause
+        : archivedFailed
+          ? archivedLibrary.cause
+          : null
+      : null;
+  const selected =
+    resolving || linkedFailure !== null
+      ? null
+      : section === "archived"
+        ? (archivedChosen ?? byArchivedRecent(archivedItems)[0] ?? null)
+        : (activeChosen ?? byRecent(items)[0] ?? null);
   const linkedMissing =
     listed !== null &&
+    archivedListed !== null &&
+    !activeFailed &&
+    !archivedFailed &&
     !resolving &&
-    target.artifactKey !== null &&
-    selectedKey === target.artifactKey &&
-    chosen === null;
+    linksHere;
   const position = selected ? order.findIndex((artifact) => artifact.key === selected.key) : -1;
   const folders = Array.from(new Set(items.map((artifact) => artifact.folder).filter(Boolean)));
   const autoOpen = new Set(selected ? ancestorPaths(selected.folder) : []);
@@ -901,22 +947,28 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
                     onReload={refresh}
                     onDownload={() => download(selected, viewing?.sha ?? null)}
                   />
-                ) : listed === null && AsyncResult.isFailure(library) ? (
-                  <div className="grid h-full place-items-center p-8 text-center">
-                    <div>
-                      <p className="font-serif text-2xl">The library could not be reached</p>
-                      <p className="mt-2 text-sm text-muted-foreground">
-                        {toArtifactRequestError(library.cause).message}
-                      </p>
-                      <Button className="mt-4" variant="outline" onClick={refresh}>
-                        Try again
-                      </Button>
-                    </div>
-                  </div>
+                ) : linkedFailure !== null ? (
+                  <ReadFailure
+                    title="This artifact could not be opened"
+                    cause={linkedFailure}
+                    onRetry={refresh}
+                  />
+                ) : listed === null && activeFailed ? (
+                  <ReadFailure
+                    title="The artifact library could not be loaded"
+                    cause={library.cause}
+                    onRetry={refresh}
+                  />
                 ) : loading || resolving || (section === "archived" && archivedLoading) ? (
                   <p className="p-8 text-sm text-muted-foreground" role="status">
                     Loading {target.projectName} artifacts…
                   </p>
+                ) : section === "archived" && archivedListed === null && archivedFailed ? (
+                  <ReadFailure
+                    title="Archived artifacts could not be loaded"
+                    cause={archivedLibrary.cause}
+                    onRetry={refresh}
+                  />
                 ) : section === "archived" ? (
                   <div className="grid h-full place-items-center p-8 text-center">
                     <div>

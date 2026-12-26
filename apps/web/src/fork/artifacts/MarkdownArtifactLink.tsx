@@ -1,5 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@effect/atom-react";
 import type { ArtifactRequestError } from "@t3tools/client-runtime/fork/artifacts-helpers";
 import {
   artifactMarkdownLink,
@@ -11,8 +11,8 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
-import { ArchiveIcon, LibraryBigIcon, RefreshCwIcon } from "lucide-react";
-import { use, useContext } from "react";
+import { ArchiveIcon, LibraryBigIcon } from "lucide-react";
+import { use } from "react";
 
 import { ContextChip, ContextChipLabel, type ContextChipKind } from "~/components/ContextChip";
 import { UnresolvedChip } from "~/components/contextChipParts";
@@ -48,7 +48,6 @@ export function MarkdownArtifactLink(props: {
   const contextHome = use(ArtifactsHomeContext);
   const threadHome = useThreadArtifactsHome(contextHome ? null : props.threadRef);
   const home = contextHome ?? threadHome;
-  const registry = useContext(RegistryContext);
   const library = useAtomValue(
     home ? forkArtifactsEnvironment.library(home.environmentId, home.projectId) : NO_LIBRARY,
   );
@@ -79,42 +78,14 @@ export function MarkdownArtifactLink(props: {
       />
     );
   }
-  // A read that failed says nothing about the artifact, so the chip offers to read again.
-  if (artifact === null && (activeFailed || archivedFailed)) {
-    const retrying =
-      (activeFailed && library.waiting) || (archivedFailed && archivedLibrary.waiting);
-    return (
-      <SharedTooltipTrigger
-        render={
-          <ContextChip
-            state="unresolved"
-            render={<button type="button" disabled={retrying} />}
-            aria-label={
-              retrying
-                ? `Retrying ${title} in ${home.projectName}`
-                : `Retry loading artifact, ${title}`
-            }
-            data-markdown-copy={copyMarkdown}
-            onClick={() =>
-              forkArtifactsEnvironment.refreshProject(registry, home.environmentId, home.projectId)
-            }
-          >
-            <RefreshCwIcon aria-hidden className={retrying ? "animate-spin" : undefined} />
-            <ContextChipLabel>{`${title} · unavailable`}</ContextChipLabel>
-          </ContextChip>
-        }
-        label={
-          archivedFailed
-            ? `Could not check archived artifacts in ${home.projectName}. Click to retry.`
-            : `The ${home.projectName} library could not be reached. Click to retry.`
-        }
-      />
-    );
-  }
+  // Only two settled reads that both lack the key show it as gone. A failed or stale read keeps
+  // the link live: opening it reads the project again, and the library shows any read error.
   if (
     items !== null &&
     archivedItems !== null &&
     artifact === null &&
+    !activeFailed &&
+    !archivedFailed &&
     !library.waiting &&
     !archivedLibrary.waiting
   ) {
