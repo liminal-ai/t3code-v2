@@ -234,3 +234,49 @@ describe("fork artifacts environment atoms", () => {
     }),
   );
 });
+
+describe("the archived library", () => {
+  it.effect("lists archived artifacts and reads again with the library on every change", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeArtifactsHarness([
+        {
+          id: HOME,
+          libraries: {
+            [FAMILY]: [
+              artifactSummary(FAMILY, "notes/plan.md"),
+              artifactSummary(FAMILY, "old/drive.md", { archivedAt: "2026-12-25T00:00:00.000Z" }),
+            ],
+          },
+        },
+      ]);
+      const atoms = createForkArtifactsEnvironmentAtoms(harness.runtime, harness.registry, {
+        getConnection: harness.getConnection,
+        fetch: harness.fetch,
+        onPresent: () => {},
+      });
+      const read = <A, E>(atom: Atom.Atom<AsyncResult.AsyncResult<A, E>>) =>
+        AtomRegistry.getResult(harness.registry, atom, { suspendOnWaiting: true });
+      const paths = (library: { readonly items: ReadonlyArray<{ readonly path: string }> }) =>
+        library.items.map((item) => item.path);
+      yield* Effect.acquireRelease(
+        Effect.sync(() => [
+          harness.registry.mount(atoms.library(HOME, FAMILY)),
+          harness.registry.mount(atoms.archivedLibrary(HOME, FAMILY)),
+          harness.registry.mount(atoms.events(HOME)),
+        ]),
+        (unmounts) => Effect.sync(() => unmounts.forEach((unmount) => unmount())),
+      );
+      expect(paths(yield* read(atoms.library(HOME, FAMILY)))).toEqual(["notes/plan.md"]);
+      expect(paths(yield* read(atoms.archivedLibrary(HOME, FAMILY)))).toEqual(["old/drive.md"]);
+      yield* harness.subscribed(HOME);
+
+      yield* harness.emit(HOME, { type: "changed", projectId: FAMILY, reason: "archived" });
+      yield* harness.awaitCalls(HOME, M.list, 4);
+      expect(
+        (yield* harness.callsTo(HOME, M.list))
+          .map(({ input }) => input.status ?? "active")
+          .toSorted(),
+      ).toEqual(["active", "active", "archived", "archived"]);
+    }),
+  );
+});

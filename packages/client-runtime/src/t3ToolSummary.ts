@@ -147,6 +147,8 @@ const ARTIFACT_SUMMARIES: Record<
   "artifact-move": ["Moved", "Tried to move", "artifact", "artifacts"],
   "artifact-delete": ["Deleted", "Tried to delete", "artifact", "artifacts"],
   "artifact-restore": ["Restored", "Tried to restore", "artifact", "artifacts"],
+  "artifact-archive": ["Archived", "Tried to archive", "artifact", "artifacts"],
+  "artifact-unarchive": ["Unarchived", "Tried to unarchive", "artifact", "artifacts"],
   "artifact-show": ["Showed", "Tried to show", "artifact", "artifacts"],
 };
 
@@ -2732,6 +2734,8 @@ export function summarizeT3ToolCalls(
     case "artifact-move":
     case "artifact-delete":
     case "artifact-restore":
+    case "artifact-archive":
+    case "artifact-unarchive":
     case "artifact-show": {
       label = artifactSummaryLabel(action, countEntities(entityIds("key")), done);
       break;

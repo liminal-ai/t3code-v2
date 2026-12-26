@@ -1000,6 +1000,8 @@ function summaryActionPriority(action: ToolGroupAction | T3McpToolSummaryAction)
     case "artifact-move":
     case "artifact-delete":
     case "artifact-restore":
+    case "artifact-archive":
+    case "artifact-unarchive":
       return 0;
     case "other":
     case "update":

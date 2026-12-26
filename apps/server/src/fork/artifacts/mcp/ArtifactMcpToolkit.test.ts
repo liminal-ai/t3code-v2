@@ -761,6 +761,70 @@ describe("artifact MCP toolkit", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("archives out of ordinary listings, reads archived ones, and unarchives", () =>
+    Effect.gen(function* () {
+      const events = yield* recordEvents;
+      const note = yield* write(A, { action: "create", path: "travel/drive.md", content: "v1\n" });
+      yield* write(A, { action: "update", key: note.key, content: "v2\n" });
+      yield* write(A, { action: "create", path: "travel/keep.md", content: "keep\n" });
+
+      const archived = yield* manage(A, { action: "archive", key: note.key });
+      assert(archived.action === "archive");
+      expect(archived).toMatchObject({ key: note.key, path: "travel/drive.md" });
+      expect(archived.archivedAt).toBeDefined();
+
+      const keys = (page: { readonly items: ReadonlyArray<{ readonly key: string }> }) =>
+        page.items.map((item) => item.key);
+      const active = yield* list(A, {});
+      expect(active.items.map((item) => item.path)).toEqual(["travel/keep.md"]);
+      const onlyArchived = yield* list(A, { status: "archived" });
+      expect(keys(onlyArchived)).toEqual([note.key]);
+      expect(onlyArchived.items[0]?.archivedAt).toBe(archived.archivedAt);
+      expect((yield* list(A, { status: "all" })).totalCount).toBe(2);
+
+      const reading = yield* read(A, { key: note.key, includeHistory: true });
+      expect([reading.content, reading.archivedAt]).toEqual(["v2\n", archived.archivedAt]);
+      expect(reading.history?.map((entry) => entry.message)).toEqual([
+        "Archive travel/drive.md",
+        "Update travel/drive.md",
+        "Create travel/drive.md",
+      ]);
+      expect((yield* read(A, { key: note.key, revision: note.revision })).content).toBe("v1\n");
+      expect(
+        (yield* failed(A, "artifact_write", { action: "update", key: note.key, content: "x" }))
+          .code,
+      ).toBe("invalid_input");
+
+      yield* write(A, { action: "create", path: "travel/drive.md", content: "new\n" });
+      expect(
+        (yield* failed(A, "artifact_manage", { action: "unarchive", key: note.key })).code,
+      ).toBe("already_exists");
+      const restored = yield* manage(A, {
+        action: "unarchive",
+        key: note.key,
+        toPath: "travel/drive-restored.md",
+      });
+      assert(restored.action === "unarchive");
+      expect([restored.key, restored.path, restored.archivedAt]).toEqual([
+        note.key,
+        "travel/drive-restored.md",
+        undefined,
+      ]);
+      expect((yield* list(A, { status: "archived" })).items).toEqual([]);
+      expect((yield* failed(A, "artifact_manage", { action: "archive", key: "travel" })).code).toBe(
+        "invalid_input",
+      );
+      expect(
+        events.flatMap((event) =>
+          event.type === "changed" && (event.reason === "archived" || event.reason === "unarchived")
+            ? [event.reason]
+            : [],
+        ),
+      ).toEqual(["archived", "unarchived"]);
+      expect(presents(events)).toEqual([]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("shows existing and new artifacts only in the calling thread", () =>
     Effect.gen(function* () {
       const events = yield* recordEvents;

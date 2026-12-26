@@ -8,7 +8,11 @@ import type * as PlatformError from "effect/PlatformError";
 
 const META_DIR = ".t3-artifacts";
 export const META_FILE = `${META_DIR}/meta.json`;
+const ARCHIVE_DIR = `${META_DIR}/archive`;
 export const SITE_ENTRY = "index.html";
+
+const ARTIFACT_ID_PATTERN = /^art_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const isArtifactId = (key: string) => ARTIFACT_ID_PATTERN.test(key);
 
 const RESERVED_SEGMENTS = new Set([".git", META_DIR]);
 const MAX_SEGMENT_LENGTH = 255;
@@ -57,6 +61,24 @@ export const baseNameOf = (relativePath: string) =>
 
 export const isSameOrInside = (relativePath: string, folder: string) =>
   folder === "" || relativePath === folder || relativePath.startsWith(`${folder}/`);
+
+export const archiveDirForId = (artifactId: string) => `${ARCHIVE_DIR}/${artifactId}`;
+
+export const archiveStoragePath = (artifactId: string, logicalPath: string) =>
+  `${archiveDirForId(artifactId)}/${baseNameOf(logicalPath)}`;
+
+export const parseArchiveStoragePath = (storagePath: string) => {
+  const prefix = `${ARCHIVE_DIR}/`;
+  if (!storagePath.startsWith(prefix)) return null;
+  const rest = storagePath.slice(prefix.length);
+  const slash = rest.indexOf("/");
+  if (slash < 0) return null;
+  const artifactId = rest.slice(0, slash);
+  const inside = normalizeArtifactRelativePath(rest.slice(slash + 1));
+  return isArtifactId(artifactId) && inside.ok && inside.path === rest.slice(slash + 1)
+    ? { artifactId, inside: inside.path }
+    : null;
+};
 
 const PROJECT_ID_UNSAFE = /[/\\\s\u0000-\u001f\u007f]/;
 const PROJECT_SEGMENT_PLAIN_BYTE = /^[A-Za-z0-9._-]$/;
@@ -179,6 +201,61 @@ export const assertContainedNoSymlinkEscape = Effect.fn(
     }
   }
 });
+
+export const assertContainedArchivePath = Effect.fn("ArtifactPaths.assertContainedArchivePath")(
+  function* (
+    rootDir: string,
+    storagePath: string,
+    artifactId: string,
+    options?: { readonly forWrite?: boolean },
+  ) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const escape = (message: string) => new ArtifactError({ code: "invalid_path", message });
+    const parsed = parseArchiveStoragePath(storagePath);
+    if (parsed === null || parsed.artifactId !== artifactId) {
+      return yield* escape(`${storagePath} is not in the archive of ${artifactId}.`);
+    }
+    let current = rootDir;
+    for (const segment of archiveDirForId(artifactId).split("/")) {
+      current = path.join(current, segment);
+      const info = yield* lstatOption(fs, current).pipe(
+        Effect.mapError(toStorageError("Could not inspect the archive")),
+      );
+      if (Option.isNone(info)) return;
+      if (info.value.type !== "Directory") {
+        return yield* escape("The archive folder is not a plain folder.");
+      }
+    }
+    const archiveReal = yield* fs
+      .realPath(current)
+      .pipe(Effect.mapError(toStorageError("Could not resolve the archive folder")));
+    for (const segment of parsed.inside.split("/")) {
+      current = path.join(current, segment);
+      const info = yield* lstatOption(fs, current).pipe(
+        Effect.mapError(toStorageError("Could not inspect the path")),
+      );
+      if (Option.isNone(info)) return;
+      if (info.value.type !== "SymbolicLink") continue;
+      if (options?.forWrite === true) {
+        return yield* escape("The path goes through a symbolic link, which T3 will not write to.");
+      }
+      const real = yield* fs.realPath(current).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ArtifactError({
+              code: "invalid_path",
+              message: "The path goes through a broken symbolic link.",
+              cause,
+            }),
+        ),
+      );
+      if (real !== archiveReal && !real.startsWith(`${archiveReal}${path.sep}`)) {
+        return yield* escape("The path goes through a link out of its archive folder.");
+      }
+    }
+  },
+);
 
 interface KindEntry {
   readonly kind: ArtifactKind;

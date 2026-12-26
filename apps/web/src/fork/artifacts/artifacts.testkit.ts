@@ -188,9 +188,15 @@ export function createFakeArtifactsClient(
     }));
 
   const client: ForkArtifactsClient = {
-    list: (inputProjectId) =>
-      record("list", { projectId: inputProjectId }, () => {
-        const items = [...store.values()].map((entry) => entry.summary);
+    list: (inputProjectId, options) =>
+      record("list", { projectId: inputProjectId, ...options }, () => {
+        const status = options?.status ?? "active";
+        const items = [...store.values()]
+          .map((entry) => entry.summary)
+          .filter(
+            (item) =>
+              status === "all" || (item.archivedAt !== undefined) === (status === "archived"),
+          );
         return { items, nextCursor: null, totalCount: items.length };
       }),
     get: (input) =>
@@ -287,6 +293,30 @@ export function createFakeArtifactsClient(
           `Restore ${input.revision.slice(0, 7)}`,
           entry.versions.get(input.revision),
         );
+      }),
+    archive: (input) =>
+      record("archive", input, () => {
+        const entry = find(input.key);
+        entry.summary = { ...entry.summary, archivedAt: new Date().toISOString() };
+        return commit(entry, `Archive ${entry.summary.path}`, entry.content);
+      }),
+    unarchive: (input) =>
+      record("unarchive", input, () => {
+        const entry = find(input.key);
+        const path = input.toPath ?? entry.summary.path;
+        if (
+          [...store.values()].some(
+            (other) => other.summary.archivedAt === undefined && other.summary.path === path,
+          )
+        ) {
+          throw new ArtifactRequestError({
+            code: "already_exists",
+            message: `${path} already exists. Choose another path to restore.`,
+          });
+        }
+        const { archivedAt: _archivedAt, ...active } = entry.summary;
+        entry.summary = { ...active, path, folder: path.split("/").slice(0, -1).join("/") };
+        return commit(entry, `Restore ${path} from archive`, entry.content);
       }),
     promote: (input) =>
       record("promote", input, () =>

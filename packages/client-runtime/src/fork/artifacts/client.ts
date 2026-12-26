@@ -4,6 +4,7 @@ import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttach
 import {
   ArtifactSummary,
   FORK_ARTIFACTS_WS_METHODS,
+  type ArtifactArchiveInput,
   type ArtifactConnectRemoteInput,
   type ArtifactCreateInput,
   type ArtifactCreateRemoteInput,
@@ -14,6 +15,7 @@ import {
   type ArtifactHistoryEntry,
   type ArtifactHistoryInput,
   type ArtifactListResult,
+  type ArtifactListStatus,
   type ArtifactMoveInput,
   type ArtifactMoveResult,
   type ArtifactPromoteInput,
@@ -21,6 +23,7 @@ import {
   type ArtifactRemoteView,
   type ArtifactRestoreInput,
   type ArtifactSyncRemoteInput,
+  type ArtifactUnarchiveInput,
   type ArtifactUpdateInput,
 } from "@t3tools/contracts/fork/artifacts";
 import type * as Effect from "effect/Effect";
@@ -57,8 +60,14 @@ export interface ArtifactUploadInput extends ArtifactUploadTarget {
 }
 
 export interface ForkArtifactsClient {
-  /** Every artifact in the project, read page by page so a large library is never cut short. */
-  readonly list: (projectId: ProjectId) => Promise<ArtifactListResult>;
+  /**
+   * Every artifact in the project, read page by page so a large library is never cut short.
+   * Active ones unless `status` says otherwise.
+   */
+  readonly list: (
+    projectId: ProjectId,
+    options?: { readonly status?: ArtifactListStatus },
+  ) => Promise<ArtifactListResult>;
   readonly get: (input: ArtifactGetInput) => Promise<ArtifactReadResult>;
   readonly history: (input: ArtifactHistoryInput) => Promise<readonly ArtifactHistoryEntry[]>;
   /** A short-lived URL for a sandboxed frame or a download, resolved against the server. */
@@ -68,6 +77,8 @@ export interface ForkArtifactsClient {
   readonly move: (input: ArtifactMoveInput) => Promise<ArtifactMoveResult>;
   readonly delete: (input: ArtifactDeleteInput) => Promise<ArtifactDeleteResult>;
   readonly restore: (input: ArtifactRestoreInput) => Promise<ArtifactSummary>;
+  readonly archive: (input: ArtifactArchiveInput) => Promise<ArtifactSummary>;
+  readonly unarchive: (input: ArtifactUnarchiveInput) => Promise<ArtifactSummary>;
   readonly promote: (input: ArtifactPromoteInput) => Promise<ArtifactSummary>;
   readonly upload: (input: ArtifactUploadInput) => Promise<ArtifactSummary>;
   readonly getRemote: (projectId: ProjectId) => Promise<ArtifactRemoteView>;
@@ -181,6 +192,14 @@ export function createForkArtifactsClientFactory<R, E>(
     restore: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:fork-artifacts:restore",
       tag: M.restore,
+    }),
+    archive: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:fork-artifacts:archive",
+      tag: M.archive,
+    }),
+    unarchive: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:fork-artifacts:unarchive",
+      tag: M.unarchive,
     }),
     promote: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:fork-artifacts:promote",
@@ -314,10 +333,11 @@ export function createForkArtifactsClientFactory<R, E>(
       return connection === null ? null : resolveAssetUrl(connection.httpBaseUrl, path);
     };
     return {
-      list: (projectId) =>
+      list: (projectId, options) =>
         listAllPages((cursor) =>
           run(environmentId, "list", {
             projectId,
+            ...(options?.status === undefined ? {} : { status: options.status }),
             limit: LIST_PAGE_SIZE,
             ...(cursor === null ? {} : { cursor }),
           }),
@@ -335,6 +355,8 @@ export function createForkArtifactsClientFactory<R, E>(
       move: (input) => run(environmentId, "move", input),
       delete: (input) => run(environmentId, "delete", input),
       restore: (input) => run(environmentId, "restore", input),
+      archive: (input) => run(environmentId, "archive", input),
+      unarchive: (input) => run(environmentId, "unarchive", input),
       promote: (input) => run(environmentId, "promote", input),
       upload: (input) => upload(environmentId, input),
       getRemote: (projectId) => run(environmentId, "getRemote", { projectId }),

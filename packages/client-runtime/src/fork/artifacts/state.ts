@@ -103,6 +103,14 @@ export function createForkArtifactsEnvironmentAtoms<R, E>(
     }).pipe(Atom.setIdleTTL(LIBRARY_IDLE_TTL_MS)),
   );
 
+  const archivedLibraryFamily = Atom.family((key: string) =>
+    Atom.make((get) => {
+      const [environmentId, projectId] = parseKey(key);
+      get(generation(environmentId, projectId));
+      return request(() => client(environmentId).list(projectId, { status: "archived" }));
+    }).pipe(Atom.setIdleTTL(LIBRARY_IDLE_TTL_MS)),
+  );
+
   const viewFamily = Atom.family((key: string) =>
     Atom.make((get) => {
       const [environmentId, projectId, artifactKey, revision] = parseKey(key) as [
@@ -216,6 +224,8 @@ export function createForkArtifactsEnvironmentAtoms<R, E>(
     },
     library: (environmentId: EnvironmentId, projectId: ProjectId) =>
       libraryFamily(JSON.stringify([environmentId, projectId])),
+    archivedLibrary: (environmentId: EnvironmentId, projectId: ProjectId) =>
+      archivedLibraryFamily(JSON.stringify([environmentId, projectId])),
     view: (
       environmentId: EnvironmentId,
       projectId: ProjectId,

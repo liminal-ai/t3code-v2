@@ -67,10 +67,14 @@ const siteFileContent = ({
   siteFile: relativePath,
 });
 
+const archivedAtOf = (artifact: ArtifactSummary) =>
+  artifact.archivedAt === undefined ? {} : { archivedAt: artifact.archivedAt };
+
 const savedOf = (artifact: ArtifactSummary) => ({
   ...refOf(artifact),
   revision: artifact.revision,
   ...(artifact.fileCount === undefined ? {} : { fileCount: artifact.fileCount }),
+  ...archivedAtOf(artifact),
 });
 
 /** A thread works in its own project's library; a client outside one names the project. */
@@ -119,6 +123,7 @@ export const layer = McpToolAccess.toLayer(ArtifactToolkit, {
             kind: item.kind,
             updatedAt: item.updatedAt,
             ...(item.fileCount === undefined ? {} : { fileCount: item.fileCount }),
+            ...archivedAtOf(item),
             viewerPath: item.viewerPath,
             directPath: item.directPath,
           })),
@@ -167,6 +172,7 @@ export const layer = McpToolAccess.toLayer(ArtifactToolkit, {
           ...(artifact.createdByThreadId === undefined
             ? {}
             : { createdByThreadId: artifact.createdByThreadId }),
+          ...archivedAtOf(artifact),
           ...(siteFile === undefined ? content : siteFileContent(siteFile)),
           ...(siteFiles === undefined ? {} : { siteFiles }),
           ...(history === undefined ? {} : { history }),
@@ -289,6 +295,19 @@ export const layer = McpToolAccess.toLayer(ArtifactToolkit, {
                 actor,
               });
               return { action: "restore" as const, ...savedOf(restored) };
+            }
+            case "archive": {
+              const archived = yield* artifacts.archive({ projectId, key: input.key, actor });
+              return { action: "archive" as const, ...savedOf(archived) };
+            }
+            case "unarchive": {
+              const restored = yield* artifacts.unarchive({
+                projectId,
+                key: input.key,
+                ...(input.toPath === undefined ? {} : { toPath: input.toPath }),
+                actor,
+              });
+              return { action: "unarchive" as const, ...savedOf(restored) };
             }
           }
         }),

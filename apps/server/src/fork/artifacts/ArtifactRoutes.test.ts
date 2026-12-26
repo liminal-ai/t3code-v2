@@ -1233,3 +1233,92 @@ describe("artifact HTTP routes", () => {
     );
   });
 });
+
+describe("archived artifact links", () => {
+  it.effect("an archived artifact answers id links and grants, never a bare path", () =>
+    run(
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const service = yield* ArtifactService;
+        const delivery = yield* ArtifactDelivery;
+        const note = yield* service.create({
+          projectId: FAMILY,
+          path: "notes/archived.md",
+          content: "# Archived\n",
+          actor: PATRICK,
+        });
+        assert(note.artifactId !== null);
+        const activeGrant = (yield* delivery.issueGrant({ projectId: FAMILY, key: note.key }))
+          .relativeUrl;
+        expect(yield* h.read(activeGrant)).toEqual([200, "# Archived\n"]);
+
+        yield* service.archive({ projectId: FAMILY, key: note.key, actor: PATRICK });
+        expect(yield* h.read(activeGrant)).toEqual([404, "Not Found"]);
+        expect(yield* h.read(note.directPath, h.reader.token)).toEqual([200, "# Archived\n"]);
+        expect((yield* h.direct("notes/archived.md")).status).toBe(404);
+        const archivedGrant = (yield* delivery.issueGrant({ projectId: FAMILY, key: note.key }))
+          .relativeUrl;
+        expect(yield* h.read(archivedGrant)).toEqual([200, "# Archived\n"]);
+
+        const trip = h.library.tripSite;
+        assert(trip.artifactId !== null);
+        yield* service.archive({ projectId: FAMILY, key: trip.key, actor: PATRICK });
+        expect((yield* h.direct("trips/florida/trip-companion")).status).toBe(404);
+        const base = h.grantBase(
+          yield* h.grantFor("trips/florida/trip-companion", `?id=${trip.artifactId}`),
+        );
+        for (const name of Object.keys(TRIP_SITE_FILES)) {
+          expect({ name, read: yield* h.read(`${base}/${name}`) }).toEqual({
+            name,
+            read: [200, TRIP_SITE_FILES[name]],
+          });
+        }
+        expect((yield* h.read(`${base}/leak.md`))[0]).toBe(404);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.symlink(
+          path.join(h.library.projectDir, "trips", "florida", "sibling-secret.md"),
+          path.join(
+            h.library.projectDir,
+            ".t3-artifacts",
+            "archive",
+            trip.artifactId,
+            "trip-companion",
+            "escape.md",
+          ),
+        );
+        expect((yield* h.read(`${base}/escape.md`))[0]).toBe(404);
+        const zip = yield* h.direct(
+          "trips/florida/trip-companion",
+          `?id=${trip.artifactId}&format=zip`,
+        );
+        expect([zip.status, zip.headers["content-disposition"]]).toEqual([
+          200,
+          'attachment; filename="trip-companion.zip"',
+        ]);
+        const zipGrant = yield* delivery.issueGrant({
+          projectId: FAMILY,
+          key: trip.key,
+          download: true,
+        });
+        expect(zipGrant.entryFileName).toBe("trip-companion.zip");
+        const zipped = yield* h.request("GET", zipGrant.relativeUrl);
+        expect(zipped.status).toBe(200);
+        const entries = yield* extractZipEntries(new Uint8Array(yield* zipped.arrayBuffer));
+        expect(entries.map((entry) => entry.relativePath).toSorted()).toEqual(
+          Object.keys(TRIP_SITE_FILES)
+            .map((name) => `trip-companion/${name}`)
+            .toSorted(),
+        );
+
+        yield* service.unarchive({ projectId: FAMILY, key: note.key, actor: PATRICK });
+        expect(yield* h.read(archivedGrant)).toEqual([404, "Not Found"]);
+        expect(
+          yield* h.read("/api/artifacts/direct/family/notes/archived.md", h.reader.token),
+        ).toEqual([200, "# Archived\n"]);
+        yield* service.delete({ projectId: FAMILY, key: trip.key, actor: PATRICK });
+        expect((yield* h.request("GET", `${base}/index.html`)).status).toBe(404);
+      }),
+    ),
+  );
+});

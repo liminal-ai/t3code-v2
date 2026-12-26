@@ -62,10 +62,20 @@ describe("resolveT3McpSummaryAction", () => {
       ),
     ).toEqual(["artifact-create", "artifact-update", "artifact-promote", "artifact-create"]);
     expect(
-      ["move", "delete", "restore"].map((action) =>
+      ["move", "delete", "restore", "archive", "unarchive"].map((action) =>
         resolveT3McpSummaryAction("artifact_manage", { action }),
       ),
-    ).toEqual(["artifact-move", "artifact-delete", "artifact-restore"]);
+    ).toEqual([
+      "artifact-move",
+      "artifact-delete",
+      "artifact-restore",
+      "artifact-archive",
+      "artifact-unarchive",
+    ]);
+    expect(resolveT3McpToolPresentation("artifact_manage", { action: "archive" })).toEqual({
+      displayName: "Archive an artifact",
+      logo: "t3-code",
+    });
     expect(resolveT3McpToolPresentation("t3-code.artifact_manage", { action: "delete" })).toEqual({
       displayName: "Delete an artifact",
       logo: "t3-code",

@@ -53,6 +53,12 @@ describe("summarizeT3ToolCalls", () => {
     expect(summarizeT3ToolCalls("artifact-list", [completed({}, { items: [] })]).label).toBe(
       "Listed artifacts 1 time",
     );
+    expect(
+      summarizeT3ToolCalls("artifact-archive", [completed({ key: "art_1" }, { key: "art_1" })]),
+    ).toEqual({ label: "Archived 1 artifact", failedCount: 0 });
+    expect(
+      summarizeT3ToolCalls("artifact-unarchive", [completed({ key: "art_1" }, { isError: true })]),
+    ).toEqual({ label: "Tried to unarchive 1 artifact", failedCount: 1 });
   });
 
   it("does not confuse a child's failure or wait timeout with failure of the orchestration call", () => {

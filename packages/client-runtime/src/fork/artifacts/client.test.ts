@@ -254,3 +254,54 @@ describe("the artifacts client", () => {
     }),
   );
 });
+
+describe("archived artifacts in the client", () => {
+  it.effect("lists active artifacts by default, archived ones on request, and archives", () =>
+    Effect.gen(function* () {
+      const archived = artifactSummary(PROJECT, "old/trip.md", {
+        archivedAt: "2026-12-25T00:00:00.000Z",
+      });
+      const harness = yield* makeArtifactsHarness([
+        { id: HOME, libraries: { [PROJECT]: [PLAN, archived] } },
+      ]);
+      const client = createForkArtifactsClientFactory({
+        runtime: harness.runtime,
+        registry: harness.registry,
+        getConnection: harness.getConnection,
+        fetch: harness.fetch,
+      })(HOME);
+      const paths = (status?: "archived" | "all") =>
+        Effect.promise(() => client.list(PROJECT, status === undefined ? {} : { status })).pipe(
+          Effect.map((page) => page.items.map((item) => item.path)),
+        );
+      expect(yield* paths()).toEqual(["notes/plan.md"]);
+      expect(yield* paths("archived")).toEqual(["old/trip.md"]);
+      expect(yield* paths("all")).toEqual(["notes/plan.md", "old/trip.md"]);
+      expect((yield* harness.callsTo(HOME, M.list)).map(({ input }) => input.status)).toEqual([
+        undefined,
+        "archived",
+        "all",
+      ]);
+
+      const nowArchived = yield* Effect.promise(() =>
+        client.archive({ projectId: PROJECT, key: PLAN.key, actor: USER }),
+      );
+      expect(nowArchived.archivedAt).toBeDefined();
+      expect(yield* paths()).toEqual([]);
+      const restored = yield* Effect.promise(() =>
+        client.unarchive({
+          projectId: PROJECT,
+          key: archived.key,
+          toPath: "notes/plan.md",
+          actor: USER,
+        }),
+      );
+      expect([restored.path, restored.archivedAt]).toEqual(["notes/plan.md", undefined]);
+      expect(yield* paths()).toEqual(["notes/plan.md"]);
+      expect((yield* harness.callsTo(HOME, M.unarchive))[0]?.input).toMatchObject({
+        key: archived.key,
+        toPath: "notes/plan.md",
+      });
+    }),
+  );
+});

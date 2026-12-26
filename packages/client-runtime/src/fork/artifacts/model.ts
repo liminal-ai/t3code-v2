@@ -93,6 +93,26 @@ export function byRecent<T extends Pick<ArtifactSummary, "updatedAt">>(
   return [...artifacts].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
+export function isArchived(artifact: Pick<ArtifactSummary, "archivedAt">): boolean {
+  return artifact.archivedAt !== undefined;
+}
+
+export function byArchivedRecent<T extends Pick<ArtifactSummary, "archivedAt">>(
+  artifacts: readonly T[],
+): readonly T[] {
+  return [...artifacts].sort((a, b) => (b.archivedAt ?? "").localeCompare(a.archivedAt ?? ""));
+}
+
+export function suggestedRestorePath(path: string, kind?: ArtifactKind): string {
+  const slash = path.lastIndexOf("/");
+  const folder = path.slice(0, slash + 1);
+  const name = path.slice(slash + 1);
+  const dot = kind === "site" ? -1 : name.lastIndexOf(".");
+  return dot > 0
+    ? `${folder}${name.slice(0, dot)}-restored${name.slice(dot)}`
+    : `${folder}${name}-restored`;
+}
+
 export type ArtifactTreeNode =
   | {
       readonly type: "folder";

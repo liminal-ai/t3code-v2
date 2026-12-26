@@ -4,6 +4,7 @@ import {
   ArtifactError,
   ArtifactHistoryEntry,
   ArtifactKind,
+  ArtifactListStatus,
   ArtifactSiteFileEntry,
   ArtifactSiteFileInput,
 } from "@t3tools/contracts/fork/artifacts";
@@ -46,10 +47,13 @@ const ArtifactRef = Schema.Struct({
   markdownLink: Schema.String,
 });
 
+const archivedAt = Schema.optionalKey(Schema.String);
+
 const ArtifactSaved = Schema.Struct({
   ...ArtifactRef.fields,
   revision: Schema.String,
   fileCount: Schema.optionalKey(NonNegativeInt),
+  archivedAt,
 });
 
 const ArtifactListItem = Schema.Struct({
@@ -60,6 +64,7 @@ const ArtifactListItem = Schema.Struct({
   kind: ArtifactKind,
   updatedAt: Schema.String,
   fileCount: Schema.optionalKey(NonNegativeInt),
+  archivedAt,
   viewerPath: Schema.String,
   directPath: Schema.String,
 });
@@ -70,6 +75,7 @@ export const ArtifactListTool = Tool.make("artifact_list", {
     "List project artifacts (stored outside the repo). query matches title, path or description. Page with cursor.",
   parameters: Schema.Struct({
     ...target,
+    status: Schema.optionalKey(ArtifactListStatus),
     folder: Schema.optionalKey(Schema.String),
     query: Schema.optionalKey(Schema.String),
     kind: Schema.optionalKey(ArtifactKind),
@@ -104,6 +110,7 @@ export const ArtifactReadTool = Tool.make("artifact_read", {
     description: Schema.NullOr(Schema.String),
     revision: Schema.String,
     createdByThreadId: Schema.optionalKey(ThreadId),
+    archivedAt,
     content: Schema.optionalKey(Schema.String),
     encoding: Schema.optionalKey(ArtifactEncoding),
     truncated: Schema.optionalKey(Schema.Boolean),
@@ -144,9 +151,9 @@ export const ArtifactWriteTool = Tool.make("artifact_write", {
 export const ArtifactManageTool = Tool.make("artifact_manage", {
   ...shared,
   description:
-    "Move artifacts or a folder (key) to toPath, delete it, or restore it to revision as a new commit.",
+    "Move artifacts or a folder (key) to toPath, delete, archive or unarchive it, or restore it to revision as a new commit.",
   parameters: Schema.Struct({
-    action: Schema.Literals(["move", "delete", "restore"]),
+    action: Schema.Literals(["move", "delete", "restore", "archive", "unarchive"]),
     ...target,
     key: Schema.String,
     toPath: Schema.optionalKey(Schema.String),
@@ -167,6 +174,8 @@ export const ArtifactManageTool = Tool.make("artifact_manage", {
       key: Schema.NullOr(Schema.String),
     }),
     Schema.Struct({ action: Schema.Literal("restore"), ...ArtifactSaved.fields }),
+    Schema.Struct({ action: Schema.Literal("archive"), ...ArtifactSaved.fields }),
+    Schema.Struct({ action: Schema.Literal("unarchive"), ...ArtifactSaved.fields }),
   ]),
 }).annotate(Tool.Destructive, true);
 
