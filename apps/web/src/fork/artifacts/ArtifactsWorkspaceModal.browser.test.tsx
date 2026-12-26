@@ -305,19 +305,43 @@ describe("reading position", () => {
       ).join("\n")}`,
     },
   ];
-  const stage = () => page.getByRole("main", { name: "Long read" }).element() as HTMLElement;
-  const offsetOf = (name: string) =>
-    page.getByRole("heading", { level: 2, name }).element().getBoundingClientRect().top -
-    stage().getBoundingClientRect().top;
-  const scrollTo = async (name: string, below: number) => {
+  const stage = () => page.getByRole("main").element() as HTMLElement;
+  const topOf = (target: Element | Range) =>
+    target.getBoundingClientRect().top - stage().getBoundingClientRect().top;
+  const offsetOf = (name: string) => topOf(page.getByRole("heading", { level: 2, name }).element());
+  const settle = async () => {
     const popup = dialog().element() as HTMLElement;
     await expect
-      .poll(() => Math.abs(popup.getBoundingClientRect().height - popup.offsetHeight), {
+      .poll(() => popup.getBoundingClientRect().height - popup.offsetHeight, {
         message: "the dialog finished opening",
       })
-      .toBeLessThan(1);
+      .toBe(0);
+    await document.fonts.ready;
+  };
+  const scrollTo = async (name: string, below: number) => {
+    await settle();
     stage().scrollTop += offsetOf(name) + below;
   };
+  const scrollNearTop = async (target: Element, below: number) => {
+    stage().style.overflowAnchor = "none";
+    await settle();
+    stage().scrollTop += topOf(target) + below;
+  };
+  const offsetsAcrossToggle = async (tracked: () => Element | Range) => {
+    const before = topOf(tracked());
+    await showLibrary().click();
+    await expect.element(library()).toBeVisible();
+    const shown = topOf(tracked());
+    await hideLibrary().click();
+    await expect.element(library()).not.toBeInTheDocument();
+    return { before, shown, hidden: topOf(tracked()) };
+  };
+  const expectHeld = (offsets: { before: number; shown: number; hidden: number }) => {
+    for (const after of [offsets.shown, offsets.hidden]) {
+      expect(Math.abs(after - offsets.before), JSON.stringify(offsets)).toBeLessThanOrEqual(8);
+    }
+  };
+  const filler = `${prose.repeat(6)}\n\n`.repeat(8);
 
   it("keeps the same line on screen when the library opens and closes", async () => {
     using env = await setup(LONG_READ, 1400, 900);
@@ -358,6 +382,72 @@ describe("reading position", () => {
     await hideLibrary().click();
     await expect.element(library()).not.toBeInTheDocument();
     expect(Math.abs(offsetOf("Leg 9"))).toBeLessThanOrEqual(24);
+  });
+
+  it("keeps a nested list's parent item in place when it rewraps", async () => {
+    const parent = Array.from({ length: 6 }, (_, index) => `Sentence ${index + 1}. ${prose}`);
+    using env = await setup(
+      [
+        {
+          path: "travel/lists.md",
+          title: "Lists",
+          content: `# Lists\n\n${filler}- Nested parent. ${parent.join("")}\n  - Child item\n\n${filler}`,
+        },
+      ],
+      860,
+      700,
+    );
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_lists_md");
+    await expect.element(heading("Lists")).toBeVisible();
+    const item = () =>
+      Array.from(stage().querySelectorAll("li")).find((li) =>
+        li.textContent?.startsWith("Nested parent."),
+      )!;
+    await scrollNearTop(item(), 6);
+    const offsets = await offsetsAcrossToggle(item);
+    expect(offsets.before).toBeCloseTo(-6, 0);
+    expectHeld(offsets);
+  });
+
+  it("keeps the first word on screen inside a long paragraph when it rewraps", async () => {
+    const sentences = Array.from({ length: 40 }, (_, index) =>
+      index === 9 ? `**Sentence 10.** ${prose}` : `Sentence ${index + 1}. ${prose}`,
+    );
+    using env = await setup(
+      [
+        {
+          path: "travel/paragraph.md",
+          title: "Paragraph",
+          content: `# Paragraph\n\n${filler}${sentences.join("")}\n\n${filler}`,
+        },
+      ],
+      860,
+      700,
+    );
+    await using _screen = await render(env.wrap(<ArtifactsWorkspaceModal />));
+    openLibrary("art_travel_paragraph_md");
+    await expect.element(heading("Paragraph")).toBeVisible();
+    const marker = () =>
+      Array.from(stage().querySelectorAll("strong")).find(
+        (strong) => strong.textContent === "Sentence 10.",
+      )!;
+    await scrollNearTop(marker(), 2);
+    const top = stage().getBoundingClientRect().top;
+    const caret = document.caretPositionFromPoint(
+      marker().parentElement!.getBoundingClientRect().left + 2,
+      top + 4,
+    )!;
+    expect(caret.offsetNode).toBeInstanceOf(Text);
+    const firstVisible = () => {
+      const range = document.createRange();
+      range.setStart(caret.offsetNode, caret.offset);
+      range.setEnd(caret.offsetNode, caret.offset + 1);
+      return range;
+    };
+    const offsets = await offsetsAcrossToggle(firstVisible);
+    expect(offsets.before).toBeLessThan(0);
+    expectHeld(offsets);
   });
 });
 

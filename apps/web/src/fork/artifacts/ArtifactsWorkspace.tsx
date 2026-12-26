@@ -84,7 +84,11 @@ import {
   useArtifactsStore,
   type ArtifactsTarget,
 } from "./artifactsStore";
-import { captureReadingPosition, restoreReadingPosition } from "./readingPosition";
+import {
+  captureReadingPosition,
+  restoreReadingPosition,
+  type ReadingAnchor,
+} from "./readingPosition";
 import { SiteFilesPanel } from "./SiteArtifact";
 
 const EMPTY_LIBRARY: readonly ArtifactSummary[] = [];
@@ -321,11 +325,26 @@ export default function ArtifactsWorkspace({ target }: { readonly target: Artifa
   const [dialog, setDialog] = useState<DialogName | null>(null);
   const stageRef = useRef<HTMLElement>(null);
 
+  const restoredRef = useRef<{
+    stage: HTMLElement;
+    anchor: ReadingAnchor;
+    scrollTop: number;
+  } | null>(null);
+
   const keepReadingPosition = (relayout: () => void) => {
     const stage = stageRef.current;
-    const anchor = stage ? captureReadingPosition(stage) : null;
+    if (!stage) {
+      flushSync(relayout);
+      return;
+    }
+    const restored = restoredRef.current;
+    const anchor =
+      restored?.stage === stage && restored.scrollTop === stage.scrollTop
+        ? restored.anchor
+        : captureReadingPosition(stage);
     flushSync(relayout);
-    if (stage && anchor) restoreReadingPosition(stage, anchor);
+    restoreReadingPosition(stage, anchor);
+    restoredRef.current = { stage, anchor, scrollTop: stage.scrollTop };
   };
 
   const filtered = items.filter((artifact) => matchesQuery(artifact, query));
