@@ -16,13 +16,15 @@ these threads. A thread can therefore run for millions of tokens. The agent gets
    The commit in `vendor/limbase/pin.json` is the service version that T3 Code's bundled Limbase
    host expects. Upgrade in this order:
 
-   1. Deploy the Convex schema of that commit. The change only adds fields, such as `anyClose` on
-      `ledger:liveChain`.
+   1. Deploy the Convex functions and the schema of that commit. The functions add an optional
+      `anyClose` argument to the `ledger:liveChain` query (`convex/ledger.ts`), so a deployment of the
+      schema alone does not install it. The schema only adds the optional field
+      `openStepExcessTokens` to `installReceipts` (`convex/schema.ts`).
    2. Upgrade the Limbase service to that commit.
    3. Upgrade T3 Code.
 
-   To roll back, roll back T3 Code and the service, and keep the new Convex schema. Never roll the
-   schema back after a receipt holds `openStepExcessTokens`.
+   To roll back, roll back T3 Code and the service, and keep the new Convex functions and schema.
+   Never roll them back after a receipt holds `openStepExcessTokens`.
 
    A host and a service on different contract versions fail every step on a Limbase thread, and the
    error names both. The same contract version does not prove that the two match. Limbase
