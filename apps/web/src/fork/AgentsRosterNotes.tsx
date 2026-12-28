@@ -1,9 +1,11 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import { BotIcon } from "lucide-react";
 
+import { AgentReentryExpandedPopover } from "./AgentReentryExpandedPopover";
+
 /**
  * What the Agents view says around its rows: how to promote a thread when there are none, how to
- * reorder for screen readers, and where a reorder landed.
+ * reorder for screen readers, and where a reorder landed. It also holds the panel the rows open.
  */
 export function AgentsRosterNotes(props: {
   readonly count: number;
@@ -29,6 +31,7 @@ export function AgentsRosterNotes(props: {
       <p role="status" className="sr-only">
         {props.announcement}
       </p>
+      <AgentReentryExpandedPopover />
     </>
   );
 }

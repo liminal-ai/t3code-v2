@@ -1,0 +1,843 @@
+import "~/index.css";
+
+import { AGENT_THREAD_TAG } from "@t3tools/client-runtime/fork/thread-agents";
+import {
+  MessageId,
+  NodeId,
+  ProviderSessionId,
+  RunId,
+  RuntimeRequestId,
+  ScheduledTaskId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
+  type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
+  type OrchestrationV2ThreadStreamItem,
+  type OrchestrationV2TurnItem,
+  ORCHESTRATION_V2_WS_METHODS,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
+import { expect, it, vi } from "vite-plus/test";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
+
+// The thread route loads ChatView lazily; its first transform would eat the test's timeout.
+import "~/components/ChatView";
+import { answerRpc, installFakeEnvironment, PROJECT_ID } from "../../test/fakeEnvironment";
+import { openApp } from "../../test/openApp";
+import { act, stubGlobal } from "../../test/render";
+import { serveFakeEnvironmentSocket } from "../../test/wireSocket";
+import { useAgentReentryPanel } from "./agentReentryPanel";
+import { AGENT_ORDER_STORAGE_KEY, SIDEBAR_MODE_STORAGE_KEY } from "./sidebarMode";
+
+const CODEX = ProviderInstanceId.make("codex");
+const MODEL = { instanceId: CODEX, model: "gpt-5.4" };
+const at = (time: string) => DateTime.makeUnsafe(`2026-03-17T${time}:00.000Z`);
+
+type Sender = Partial<
+  Pick<
+    OrchestrationV2ConversationMessage,
+    "createdBy" | "creationSource" | "scheduledTaskId" | "senderThreadId"
+  >
+>;
+
+interface TurnFixture {
+  readonly time: string;
+  readonly repliedAt: string;
+  readonly prompt: string;
+  readonly reply: string;
+  readonly sender?: Sender;
+  readonly status?: OrchestrationV2Run["status"];
+  /** Makes the prompt T3 Code's report that a delegated task ended, as the server records it. */
+  readonly delegatedTask?: string;
+}
+
+const scheduled = (taskId: string): Sender => ({
+  createdBy: "agent",
+  creationSource: "server",
+  scheduledTaskId: ScheduledTaskId.make(taskId),
+});
+
+const itemBase = (threadId: ThreadId, runId: RunId, id: string, time: string) => ({
+  id: TurnItemId.make(id),
+  threadId,
+  runId,
+  nodeId: null,
+  providerThreadId: null,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal: 0,
+  status: "completed" as const,
+  title: null,
+  startedAt: at(time),
+  completedAt: at(time),
+  updatedAt: at(time),
+});
+
+function threadFixture(input: {
+  readonly id: string;
+  readonly title: string;
+  readonly turns: ReadonlyArray<TurnFixture>;
+  readonly shell?: Partial<OrchestrationV2ThreadShell>;
+  readonly requests?: ReadonlyArray<
+    (runId: RunId) => {
+      readonly request: OrchestrationV2ThreadProjection["runtimeRequests"][number];
+      readonly item: OrchestrationV2TurnItem;
+    }
+  >;
+}) {
+  const threadId = ThreadId.make(input.id);
+  const runs: OrchestrationV2Run[] = [];
+  const messages: OrchestrationV2ConversationMessage[] = [];
+  const items: OrchestrationV2TurnItem[] = [];
+  input.turns.forEach((turn, index) => {
+    const runId = RunId.make(`${input.id}-run-${index + 1}`);
+    const promptId = MessageId.make(`${input.id}-prompt-${index + 1}`);
+    const replyId = MessageId.make(`${input.id}-reply-${index + 1}`);
+    const status = turn.status ?? "completed";
+    const sender = {
+      createdBy: turn.delegatedTask === undefined ? "user" : "agent",
+      creationSource: turn.delegatedTask === undefined ? "web" : "server",
+      ...turn.sender,
+    } as const;
+    const taskIds = [NodeId.make(`${promptId}-task`)];
+    runs.push({
+      id: runId,
+      threadId,
+      ordinal: index + 1,
+      providerInstanceId: CODEX,
+      modelSelection: MODEL,
+      providerThreadId: null,
+      userMessageId: promptId,
+      rootNodeId: null,
+      activeAttemptId: null,
+      status,
+      requestedAt: at(turn.time),
+      startedAt: at(turn.time),
+      completedAt: status === "completed" ? at(turn.repliedAt) : null,
+      checkpointId: null,
+      contextHandoffId: null,
+    });
+    const base = { threadId, runId, nodeId: null, attachments: [], streaming: false };
+    messages.push(
+      {
+        ...base,
+        ...sender,
+        ...(turn.delegatedTask === undefined
+          ? {}
+          : { delegatedCompletion: { parentRunId: runId, generation: 1, taskIds } }),
+        id: promptId,
+        role: "user",
+        text: turn.prompt,
+        createdAt: at(turn.time),
+        updatedAt: at(turn.time),
+      },
+      {
+        ...base,
+        createdBy: "agent",
+        creationSource: "provider",
+        id: replyId,
+        role: "assistant",
+        text: turn.reply,
+        createdAt: at(turn.repliedAt),
+        updatedAt: at(turn.repliedAt),
+      },
+    );
+    items.push(
+      turn.delegatedTask === undefined
+        ? {
+            ...itemBase(threadId, runId, `${promptId}-item`, turn.time),
+            ...sender,
+            type: "user_message",
+            messageId: promptId,
+            text: turn.prompt,
+            attachments: [],
+            inputIntent: "turn_start",
+          }
+        : {
+            ...itemBase(threadId, runId, `${promptId}-item`, turn.time),
+            type: "notification",
+            source: { kind: "delegated_task", taskIds },
+            outcome: "completed",
+            summary: `Delegated task "${turn.delegatedTask}" finished`,
+          },
+      {
+        ...itemBase(threadId, runId, `${replyId}-item`, turn.repliedAt),
+        type: "assistant_message",
+        messageId: replyId,
+        text: turn.reply,
+        streaming: false,
+      },
+    );
+  });
+  const latestRun = runs.at(-1)!;
+  const requests = (input.requests ?? []).map((make) => make(latestRun.id));
+  items.push(...requests.map(({ item }) => item));
+  const turnItems = items.map((item, ordinal) => ({ ...item, ordinal }));
+  const updatedAt = messages.at(-1)!.updatedAt;
+  const shared = {
+    id: threadId,
+    projectId: PROJECT_ID,
+    title: input.title,
+    providerInstanceId: CODEX,
+    modelSelection: MODEL,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+    forkedFrom: null,
+    createdBy: "user",
+    creationSource: "web",
+    createdAt: messages[0]!.createdAt,
+    updatedAt,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    lastVisitedAt: input.shell?.lastVisitedAt ?? null,
+    deletedAt: null,
+    ...(input.shell?.pinnedAt === undefined ? {} : { pinnedAt: input.shell.pinnedAt }),
+    ...(input.shell?.tags === undefined ? {} : { tags: input.shell.tags }),
+  } satisfies Partial<OrchestrationV2ThreadShell>;
+  const shell: OrchestrationV2ThreadShell = {
+    ...shared,
+    latestRunId: latestRun.id,
+    latestRunRequestedAt: latestRun.requestedAt,
+    latestRunStartedAt: latestRun.startedAt,
+    latestRunCompletedAt: latestRun.completedAt,
+    activeRunId: null,
+    status: latestRun.status,
+    pendingRuntimeRequest: null,
+    latestVisibleMessage: null,
+    latestUserMessageAt: latestRun.requestedAt,
+    hasActionableProposedPlan: false,
+    itemCount: turnItems.length,
+    visibleItemCount: turnItems.length,
+    ...input.shell,
+  };
+  const projection: OrchestrationV2ThreadProjection = {
+    thread: shared,
+    runs,
+    attempts: [],
+    nodes: [],
+    subagents: [],
+    providerSessions: [],
+    providerThreads: [],
+    providerTurns: [],
+    runtimeRequests: requests.map(({ request }) => request),
+    messages,
+    plans: [],
+    turnItems,
+    checkpointScopes: [],
+    checkpoints: [],
+    contextHandoffs: [],
+    contextTransfers: [],
+    visibleTurnItems: turnItems.map((item, position) => ({
+      position,
+      visibility: "local",
+      sourceThreadId: threadId,
+      sourceItemId: item.id,
+      item,
+    })),
+    updatedAt,
+  };
+  return { shell, projection };
+}
+
+const agentShell = (pinnedAt: string) => ({ pinnedAt: at(pinnedAt), tags: [AGENT_THREAD_TAG] });
+
+const DEPLOY = ThreadId.make("prod-deploy-agent");
+const deployRequest = (id: string, kind: "command" | "user_input", time: string) => ({
+  id: RuntimeRequestId.make(id),
+  nodeId: NodeId.make("prod-deploy-node"),
+  providerTurnId: null,
+  nativeRequestRef: null,
+  kind,
+  status: "pending" as const,
+  responseCapability: {
+    type: "live" as const,
+    providerSessionId: ProviderSessionId.make("prod-deploy-session"),
+  },
+  createdAt: at(time),
+  resolvedAt: null,
+});
+
+const CANARY_CHECK = "Staging canary check: compare checkout totals and worker health.";
+
+const threads = [
+  threadFixture({
+    id: "retry-backoff-pr",
+    title: "Retry-backoff PR",
+    shell: agentShell("07:01"),
+    turns: [
+      {
+        time: "08:05",
+        repliedAt: "08:31",
+        prompt: "Take the retry-backoff change through review.",
+        reply: "The pull request is open. The review agent has it now.",
+      },
+      {
+        time: "10:20",
+        repliedAt: "10:24",
+        prompt:
+          "I object to merging this as it stands.\n\nOption A: merge now. Every deploy drops the retries that are waiting.\n\nOption B: store the next attempt time first. It needs a migration.",
+        reply:
+          "I have paused the merge.\n\nWhich one do you want? I will leave the branch as it is until you choose.",
+        sender: {
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: ThreadId.make("review-agent"),
+        },
+      },
+      {
+        time: "11:10",
+        repliedAt: "11:11",
+        prompt: "Build status digest: report CI on the retry-backoff branch.",
+        reply: "412 tests passed, 0 failed.",
+        sender: scheduled("build-status"),
+      },
+    ],
+  }),
+  threadFixture({
+    id: "pr-482-checkout",
+    title: "PR #482 Checkout",
+    shell: { ...agentShell("07:02"), lastVisitedAt: at("09:34") },
+    turns: [
+      {
+        time: "08:40",
+        repliedAt: "08:52",
+        prompt: "Merge PR #482 and start the staging canary at 10%.",
+        reply: "PR #482 is merged and the staging canary is at 10%.",
+      },
+      {
+        time: "09:30",
+        repliedAt: "09:31",
+        prompt: CANARY_CHECK,
+        reply:
+          "Canary at 10%. Checkout totals match the baseline across 214 orders. Workers are steady at 61% memory.",
+        sender: scheduled("staging-canary"),
+      },
+      {
+        time: "09:50",
+        repliedAt: "09:51",
+        prompt: CANARY_CHECK,
+        reply:
+          "I paused the rollout and moved the canary back to 0%.\n\nCoupon totals in JPY are off by ¥1 on 3 of 88 orders, and one checkout worker ran out of memory at 09:47.\n\nThe rollout stays paused until someone restarts it.",
+        sender: scheduled("staging-canary"),
+      },
+      {
+        time: "09:55",
+        repliedAt: "09:56",
+        prompt: "Slot cleanup: remove preview slots that are older than 7 days.",
+        reply: "Removed 4 preview slots older than 7 days. 11 slots remain.",
+        sender: scheduled("slot-cleanup"),
+      },
+    ],
+  }),
+  threadFixture({
+    id: DEPLOY,
+    title: "Prod Deploy Agent",
+    shell: {
+      ...agentShell("07:03"),
+      lastVisitedAt: at("08:10"),
+      pendingRuntimeRequest: {
+        id: RuntimeRequestId.make("prod-deploy-command"),
+        kind: "command",
+        createdAt: at("10:42"),
+        blocking: true,
+      },
+    },
+    turns: [
+      {
+        time: "10:30",
+        repliedAt: "10:41",
+        prompt: "Go ahead with 7.18, one region at a time.",
+        reply: "The release is staged. I need your approval and a choice of first region.",
+        status: "waiting",
+      },
+    ],
+    requests: [
+      (runId) => ({
+        request: deployRequest("prod-deploy-command", "command", "10:42"),
+        item: {
+          ...itemBase(DEPLOY, runId, "prod-deploy-command-item", "10:42"),
+          status: "waiting",
+          completedAt: null,
+          type: "approval_request",
+          requestId: RuntimeRequestId.make("prod-deploy-command"),
+          requestKind: "command",
+          prompt: "deployctl release 7.18 --environment production",
+        },
+      }),
+      (runId) => ({
+        request: deployRequest("prod-deploy-region", "user_input", "10:43"),
+        item: {
+          ...itemBase(DEPLOY, runId, "prod-deploy-region-item", "10:43"),
+          status: "waiting",
+          completedAt: null,
+          type: "user_input_request",
+          requestId: RuntimeRequestId.make("prod-deploy-region"),
+          questions: [
+            {
+              id: "region",
+              header: "First region",
+              question: "Which region should take 7.18 first?",
+              options: [{ label: "eu-west", description: "Lowest traffic at this hour" }],
+            },
+          ],
+        },
+      }),
+    ],
+  }),
+  threadFixture({
+    id: "docs-migration-agent",
+    title: "Docs Migration Agent",
+    shell: {
+      ...agentShell("07:04"),
+      goal: { objective: "Move the 64 remaining guides", status: "active" },
+    },
+    turns: [
+      {
+        time: "07:30",
+        repliedAt: "07:58",
+        prompt: "Move the remaining guides to the new docs site.",
+        reply: "The first batch of 8 guides is on the new site.",
+      },
+    ],
+  }),
+  threadFixture({
+    id: "queue-lead",
+    title: "Queue Lead",
+    shell: { ...agentShell("07:05"), lastVisitedAt: at("10:06") },
+    turns: [
+      {
+        time: "09:00",
+        repliedAt: "09:01",
+        prompt: "agent-facing report one",
+        reply: "The survey is in. I will compare both queues next.",
+        delegatedTask: "Survey the queues",
+      },
+      {
+        time: "10:00",
+        repliedAt: "10:05",
+        prompt: "Which queue do we ship?",
+        reply: "We ship the Redis queue. I delegated the load test.",
+      },
+      {
+        time: "10:30",
+        repliedAt: "10:31",
+        prompt: "agent-facing report two",
+        reply: "I reversed that. The Redis queue drops jobs under load, so we ship Postgres.",
+        delegatedTask: "Load test Redis",
+      },
+      {
+        time: "10:40",
+        repliedAt: "10:41",
+        prompt: "agent-facing report three",
+        reply: "1. Changelog written\n2. Nothing else changed",
+        delegatedTask: "Write the changelog",
+      },
+    ],
+  }),
+  threadFixture({
+    id: "slow-loader",
+    title: "Slow Loader",
+    shell: agentShell("07:06"),
+    turns: [{ time: "07:00", repliedAt: "07:01", prompt: "Load slowly.", reply: "Loaded." }],
+  }),
+  threadFixture({
+    id: "inbox-flaky-test",
+    title: "Fix the flaky cart test",
+    shell: { lastVisitedAt: at("11:30") },
+    turns: [
+      {
+        time: "11:00",
+        repliedAt: "11:20",
+        prompt: "The cart test fails about one run in ten.",
+        reply: "The test read the cart before its save finished.",
+      },
+    ],
+  }),
+];
+
+const project = {
+  id: PROJECT_ID,
+  title: "storefront",
+  workspaceRoot: "/workspace/storefront",
+  repositoryIdentity: null,
+  defaultModelSelection: null,
+  scripts: [],
+  createdAt: "2026-03-17T06:00:00.000Z",
+  updatedAt: "2026-03-17T06:00:00.000Z",
+};
+
+/** Every load of a whole thread, by thread id, over the socket or HTTP. A shell is not one. */
+const loads: string[] = [];
+/** Socket loads the app has let go of. */
+const released: string[] = [];
+/** While set, the socket refuses to load a thread, so the app asks over HTTP. */
+let socketRefuses = false;
+
+answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeShell, () =>
+  Stream.concat(
+    Stream.fromIterable<OrchestrationV2ShellStreamItem>([
+      {
+        kind: "snapshot",
+        snapshot: {
+          schemaVersion: 1,
+          snapshotSequence: 1,
+          projects: [project],
+          threads: threads.map(({ shell }) => shell),
+          archivedThreads: [],
+        },
+      },
+      { kind: "synchronized" },
+    ]),
+    Stream.never,
+  ),
+);
+answerRpc(
+  ORCHESTRATION_V2_WS_METHODS.subscribeThread,
+  ({ threadId }: { readonly threadId: ThreadId }) => {
+    if (socketRefuses) return Stream.die(new Error("refused"));
+    loads.push(threadId);
+    const { projection } = threads.find(({ shell }) => shell.id === threadId)!;
+    return Stream.concat(
+      Stream.fromIterable<OrchestrationV2ThreadStreamItem>([
+        { kind: "snapshot", snapshotSequence: 1, projection },
+        { kind: "synchronized" },
+      ]),
+      Stream.never,
+    ).pipe(Stream.ensuring(Effect.sync(() => released.push(threadId))));
+  },
+);
+serveFakeEnvironmentSocket();
+installFakeEnvironment([], { acceptCommands: true });
+
+const THREAD_SNAPSHOT_PATH = /^\/api\/orchestration\/threads\/([^/]+)/u;
+const answerFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const { pathname } = new URL(input instanceof Request ? input.url : String(input), location.href);
+  const threadId = THREAD_SNAPSHOT_PATH.exec(pathname)?.[1];
+  if (threadId !== undefined) loads.push(decodeURIComponent(threadId));
+  return answerFetch(input, init);
+};
+
+const OVERCLAIMS = /nothing needs|all clear|you saw|success/iu;
+
+const row = (title: string) =>
+  page.elementLocator(document.body).getByRole("button", { name: new RegExp(`^${title}, `, "u") });
+const inspect = (title: string) =>
+  page.getByRole("button", { name: `Inspect re-entry for ${title}` });
+const card = page.getByText(/^Status only\./u);
+const panel = page.getByTestId("agent-reentry-panel");
+
+/** The app at `width`, and the threads it has loaded since, with how often. */
+async function openSidebar({ mode = "agents", width = 1280, height = 820 } = {}) {
+  localStorage.setItem(SIDEBAR_MODE_STORAGE_KEY, JSON.stringify(mode));
+  await page.viewport(width, height);
+  const before = loads.length;
+  const app = await openApp("/");
+  return {
+    path: () => app.router.history.location.pathname,
+    fetches: () => loads.slice(before),
+    [Symbol.asyncDispose]: async () => {
+      await app[Symbol.asyncDispose]();
+      localStorage.removeItem(SIDEBAR_MODE_STORAGE_KEY);
+      localStorage.removeItem(AGENT_ORDER_STORAGE_KEY);
+    },
+  };
+}
+
+async function expand(title: string) {
+  await userEvent.hover(row(title));
+  await userEvent.click(inspect(title));
+  await expect.element(panel.getByText("Latest conversation")).toBeVisible();
+}
+
+it("shows an agent's card on hover without loading any thread", async () => {
+  await using app = await openSidebar();
+  await userEvent.hover(row("PR #482 Checkout"));
+  await expect
+    .element(page.getByText(/Run ended .*, after the last recorded visit/u))
+    .toBeVisible();
+  await userEvent.hover(row("Prod Deploy Agent"));
+  await expect.element(page.getByText(/Command approval open since/u)).toBeVisible();
+  await userEvent.hover(row("Docs Migration Agent"));
+  await expect.element(page.getByText("No visit recorded yet")).toBeVisible();
+  await expect.element(card).toBeVisible();
+  expect(document.body.textContent).not.toMatch(OVERCLAIMS);
+  expect(app.fetches()).toEqual([]);
+});
+
+it("shows the card on keyboard focus, closes it on Escape, renames and reorders without loading", async () => {
+  await using app = await openSidebar();
+  row("Retry-backoff PR").element().focus();
+  await userEvent.keyboard("{ArrowDown}");
+  await expect.element(card).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(card).not.toBeInTheDocument();
+  await expect.element(row("PR #482 Checkout")).toHaveFocus();
+  await userEvent.keyboard("{F2}");
+  await expect.element(page.getByRole("textbox", { name: "Thread title" })).toHaveFocus();
+  await userEvent.keyboard("{Escape}");
+  row("PR #482 Checkout").element().focus();
+  await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+  await expect.element(page.getByText("PR #482 Checkout moved to 3 of 6")).toBeInTheDocument();
+  await userEvent.keyboard("{Alt>}{ArrowUp}{/Alt}");
+  await expect.element(page.getByText("PR #482 Checkout moved to 2 of 6")).toBeInTheDocument();
+  await userEvent.wheel(row("PR #482 Checkout"), { direction: "down" });
+  expect(app.path()).toMatch(/^\/draft\//u);
+  expect(app.fetches()).toEqual([]);
+});
+
+it("loads nothing for a drag or a menu on an agent row", async () => {
+  await using app = await openSidebar();
+  await userEvent.dragAndDrop(row("Docs Migration Agent"), row("Retry-backoff PR"));
+  await expect.element(page.getByText("Docs Migration Agent moved to 1 of 6")).toBeInTheDocument();
+  await userEvent.click(row("Prod Deploy Agent"), { button: "right" });
+  await expect.element(page.getByRole("menuitem", { name: "Rename…" })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  expect(app.path()).toMatch(/^\/draft\//u);
+  expect(app.fetches()).toEqual([]);
+});
+
+it("loads one thread once when its button is pressed, and stays off the thread", async () => {
+  await using app = await openSidebar();
+  row("PR #482 Checkout").element().focus();
+  await userEvent.keyboard("{Tab}");
+  await expect.element(inspect("PR #482 Checkout")).toHaveFocus();
+  expect(app.fetches()).toEqual([]);
+  await userEvent.keyboard("{Enter}");
+  await expect.element(panel.getByText(/one checkout worker ran out of memory/u)).toBeVisible();
+  await expect.element(panel.getByText(/Removed 4 preview slots/u)).toBeInTheDocument();
+  await expect.element(panel.getByText(/^At last recorded visit/u)).toBeInTheDocument();
+  await expect
+    .element(panel.getByTestId("reentry-visit-anchor").getByText(/Canary at 10%/u))
+    .toBeInTheDocument();
+  expect(panel.element().textContent).not.toMatch(OVERCLAIMS);
+  expect(app.fetches()).toEqual(["pr-482-checkout"]);
+
+  await userEvent.click(panel.getByRole("button", { name: "1 earlier run" }));
+  await expect
+    .element(panel.getByTestId("reentry-automated-group").getByText(/Canary at 10%/u))
+    .toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(panel).not.toBeInTheDocument();
+  await expect.element(inspect("PR #482 Checkout")).toHaveFocus();
+  expect(app.path()).toMatch(/^\/draft\//u);
+  expect(app.fetches()).toEqual(["pr-482-checkout"]);
+});
+
+it("shows a tradeoff asked in prose, with no claim that nothing is waiting", async () => {
+  await using app = await openSidebar();
+  await expand("Retry-backoff PR");
+  const conversation = panel.getByTestId("reentry-conversation");
+  await expect.element(conversation.getByText(/Option A: merge now/u)).toBeVisible();
+  await expect.element(conversation.getByText(/Which one do you want\?/u)).toBeVisible();
+  await expect.element(conversation.getByText(/^Another agent thread/u)).toBeVisible();
+  expect(panel.getByTestId("reentry-formal-requests").elements()).toHaveLength(0);
+  expect(panel.element().textContent).not.toMatch(OVERCLAIMS);
+
+  await userEvent.click(panel.getByRole("button", { name: "Open original messages" }));
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/retry-backoff-pr$/u));
+  await expect.element(panel).not.toBeInTheDocument();
+});
+
+it("opens an old automated update at its own message", async () => {
+  await using app = await openSidebar({ height: 420 });
+  await expand("PR #482 Checkout");
+  await userEvent.click(
+    panel.getByTestId("reentry-visit-anchor").getByRole("button", { name: "Open original" }),
+  );
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/pr-482-checkout$/u));
+  await expect
+    .element(page.getByText(/^Canary at 10%\. Checkout totals match/u))
+    .toBeInViewport({ ratio: 1 });
+});
+
+it("lists open requests apart from the conversation", async () => {
+  await using app = await openSidebar();
+  await expand("Prod Deploy Agent");
+  const requests = panel.getByTestId("reentry-formal-requests");
+  await expect.element(requests.getByText(/^deployctl release 7\.18/u)).toBeVisible();
+  await expect.element(requests.getByText("Which region should take 7.18 first?")).toBeVisible();
+  await expect.element(panel.getByTestId("reentry-conversation")).toBeInTheDocument();
+  expect(app.fetches()).toEqual(["prod-deploy-agent"]);
+});
+
+it("keeps the status glyph and the button inside a narrow roster row", async () => {
+  await using _app = await openSidebar();
+  const target = row("Prod Deploy Agent");
+  await userEvent.hover(target);
+  await expect.element(inspect("Prod Deploy Agent")).toBeVisible();
+  const bounds = target.element().getBoundingClientRect();
+  const glyph = target.element().querySelector("[data-agent-activity]")!.getBoundingClientRect();
+  const button = inspect("Prod Deploy Agent").element().getBoundingClientRect();
+  expect(bounds.width).toBeLessThan(260);
+  expect(glyph.width).toBe(16);
+  expect(glyph.right).toBeLessThanOrEqual(bounds.right);
+  expect(button.right).toBeLessThanOrEqual(glyph.left);
+  expect(target.element().scrollWidth).toBe(target.element().clientWidth);
+});
+
+it("opens a sheet on a phone, over the roster it came from", async () => {
+  await using app = await openSidebar({ width: 390 });
+  await userEvent.click(page.getByRole("button", { name: /sidebar/iu }).first());
+  await expect.element(row("Docs Migration Agent")).toBeVisible();
+  await expand("Docs Migration Agent");
+  await expect.element(page.getByRole("dialog", { name: "Docs Migration Agent" })).toBeVisible();
+  expect(app.fetches()).toEqual(["docs-migration-agent"]);
+  await userEvent.keyboard("{Escape}");
+  await expect.element(panel).not.toBeInTheDocument();
+  await expect.element(row("Docs Migration Agent")).toBeVisible();
+});
+
+it("leaves Inbox rows as they were", async () => {
+  await using app = await openSidebar({ mode: "inbox" });
+  const thread = page.getByRole("button", { name: /^Fix the flaky cart test, /u });
+  await expect.element(thread).toBeVisible();
+  expect(page.getByRole("button", { name: /^Inspect re-entry/u }).elements()).toHaveLength(0);
+  await userEvent.hover(thread);
+  // Resting on an Inbox row still loads its thread, and still shows the full details card.
+  await vi.waitFor(() => expect(app.fetches()).toEqual(["inbox-flaky-test"]));
+  await expect.element(page.getByText("gpt-5.4", { exact: false }).last()).toBeVisible();
+  expect(card.elements()).toHaveLength(0);
+});
+
+it("keeps a later reversal in view and the wake notices out of the conversation", async () => {
+  await using app = await openSidebar();
+  await expand("Queue Lead");
+  const conversation = panel.getByTestId("reentry-conversation");
+  await expect.element(conversation.getByText("Which queue do we ship?")).toBeVisible();
+  await expect.element(conversation.getByText(/^We ship the Redis queue/u)).toBeVisible();
+  await expect
+    .element(conversation.getByText("2 background updates came after this"))
+    .toBeVisible();
+  const updates = panel.getByTestId("reentry-notice-updates");
+  await expect
+    .element(updates.getByText('Delegated task "Load test Redis" finished'))
+    .toBeInTheDocument();
+  await expect.element(updates.getByText(/^I reversed that\./u)).toBeInTheDocument();
+  expect(updates.getByText(/^The survey is in/u).elements()).toHaveLength(0);
+  await userEvent.click(updates.getByRole("button", { name: "1 before the latest conversation" }));
+  await expect.element(updates.getByText(/^The survey is in/u)).toBeVisible();
+  expect(panel.element().textContent).not.toContain("agent-facing");
+
+  await userEvent.click(updates.getByRole("button", { name: "Open original" }).first());
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/queue-lead$/u));
+  // The thread marks the quote only when it finds it, and warns when it does not.
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector<HTMLElement>("[data-citation-highlighted]")?.textContent,
+    ).toContain("Nothing else changed"),
+  );
+  await expect.element(page.getByText("Nothing else changed")).toBeInViewport({ ratio: 1 });
+});
+
+it("lets go of the thread and of the row when the panel closes", async () => {
+  await using app = await openSidebar();
+  const before = released.length;
+  await expand("Docs Migration Agent");
+  expect(released.slice(before)).toEqual([]);
+  expect(useAgentReentryPanel.getState().target?.button).toBe(
+    inspect("Docs Migration Agent").element(),
+  );
+  await userEvent.keyboard("{Escape}");
+  await vi.waitFor(() => expect(released.slice(before)).toEqual(["docs-migration-agent"]));
+  await vi.waitFor(() =>
+    expect(useAgentReentryPanel.getState()).toEqual({ open: false, target: null }),
+  );
+  await expect.element(inspect("Docs Migration Agent")).toHaveFocus();
+
+  await expand("Docs Migration Agent");
+  await page.getByRole("button", { name: "Inbox" }).click({ force: true });
+  await expect.element(panel).not.toBeInTheDocument();
+  await vi.waitFor(() =>
+    expect(useAgentReentryPanel.getState()).toEqual({ open: false, target: null }),
+  );
+  await vi.waitFor(() => expect(released.slice(before)).toHaveLength(2));
+  expect(app.fetches()).toEqual(["docs-migration-agent", "docs-migration-agent"]);
+});
+
+it("closes on an Escape that comes before the panel has the focus", async () => {
+  await using app = await openSidebar();
+  await userEvent.hover(row("Docs Migration Agent"));
+  await expect.element(card).toBeVisible();
+  const button = inspect("Docs Migration Agent").element();
+  if (!(button instanceof HTMLElement)) throw new Error("The row has no button");
+  button.focus();
+  // In one task, so neither the card's fade nor the panel's focus gets in between.
+  await act(() => button.click());
+  button.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+  );
+  expect(useAgentReentryPanel.getState().open).toBe(false);
+  await vi.waitFor(() => expect(useAgentReentryPanel.getState().target).toBeNull());
+  expect(app.fetches().length).toBeLessThanOrEqual(1);
+});
+
+it("aborts an HTTP load that is still under way when the panel closes", async () => {
+  await using app = await openSidebar();
+  socketRefuses = true;
+  using _socket = { [Symbol.dispose]: () => void (socketRefuses = false) };
+  const signals: AbortSignal[] = [];
+  const answer = globalThis.fetch;
+  const held: typeof fetch = (input, init) => {
+    const { pathname } = new URL(
+      input instanceof Request ? input.url : String(input),
+      location.href,
+    );
+    const signal = init?.signal;
+    if (!THREAD_SNAPSHOT_PATH.test(pathname) || !signal) return answer(input, init);
+    signals.push(signal);
+    return new Promise((_, reject) =>
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+    );
+  };
+  using _fetch = stubGlobal("fetch", held);
+  await userEvent.hover(row("Slow Loader"));
+  await userEvent.click(inspect("Slow Loader"));
+  await expect.element(panel.getByText("Loading recent messages")).toBeVisible();
+  await vi.waitFor(() => expect(signals.map(({ aborted }) => aborted)).toEqual([false]));
+  await userEvent.keyboard("{Escape}");
+  await vi.waitFor(() => expect(signals.map(({ aborted }) => aborted)).toEqual([true]));
+  await expect.element(panel).not.toBeInTheDocument();
+  // The next agent loads alone: nothing of the first load outlived its panel.
+  socketRefuses = false;
+  await expand("Docs Migration Agent");
+  expect(signals).toHaveLength(1);
+  expect(app.fetches()).toEqual(["docs-migration-agent"]);
+});
+
+it("gives a finger room on the roster and in the sheet", async () => {
+  const touch = async (enabled: boolean) => {
+    await cdp().send("Emulation.setTouchEmulationEnabled", { enabled, maxTouchPoints: 1 });
+  };
+  await touch(true);
+  await using _touch = { [Symbol.asyncDispose]: () => touch(false) };
+  await using _app = await openSidebar({ width: 390 });
+  await userEvent.click(page.getByRole("button", { name: /sidebar/iu }).first());
+  const button = inspect("PR #482 Checkout");
+  await expect.element(button).toBeVisible();
+  const size = button.element().getBoundingClientRect();
+  expect(size.width).toBeGreaterThanOrEqual(40);
+  expect(size.height).toBeGreaterThanOrEqual(36);
+  await userEvent.click(button);
+  await expect.element(panel.getByText("Latest conversation")).toBeVisible();
+  const sheet = panel.element();
+  expect(sheet.getBoundingClientRect().width).toBe(390);
+  expect(sheet.scrollWidth).toBe(sheet.clientWidth);
+  for (const control of sheet.querySelectorAll("button")) {
+    expect(control.getBoundingClientRect().height).toBeGreaterThanOrEqual(28);
+  }
+});

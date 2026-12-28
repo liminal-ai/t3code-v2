@@ -10,7 +10,9 @@ A user marks a long-running thread, such as a lead thread that delegates work, w
 - `agents-unmark` returns the thread to Inbox from **Unpin agent** in the menu or **Unpin** on the `Pinned as agent` row, and forgets its place.
 - `agents-roster` lists every agent across projects as one flat list, with no Working or Settled sections. A run starting, ending or needing the user never moves a row.
 - `agents-order` reorders by dragging a row up or down, or by Alt+Up and Alt+Down on a focused row. The order survives a reload, and an agent not yet placed goes last.
-- `agents-row` shows a spinner while an agent works, a status icon when it needs the user (approval, input, failed), a dot for a finished turn not yet opened, and no hover actions or pin indicator.
+- `agents-row` shows a spinner while an agent works, a status icon when it needs the user (approval, input, failed), a dot for a finished turn not yet opened, and no pin or settle button or pin indicator.
+- `agents-card` shows a status card on hover or keyboard focus from what the sidebar already holds, and loads no thread.
+- `agents-details` opens recent messages, open requests and background updates from the `Inspect re-entry for <title>` button on the row, as a popover, or a sheet on a phone. Only that loads the thread, and closing it stops the load.
 - `agents-locked` keeps the menus and the pin and settle shortcuts from pinning, settling or snoozing an agent.
 - `views-width` keeps a width for each view: Inbox opens at 256px and goes down to 224px, Agents opens at 224px and goes down to 200px. Dragging or double-clicking the edge changes only the view shown. On the macOS desktop app, Agents shows the `T3` mark without `Code` so it can stay narrower than Inbox.
 - `views-scope` hides the project filter in Agents. Search there covers every project, and **New thread** and its shortcut ignore the Inbox filter, which stays set for Inbox.
@@ -52,6 +54,13 @@ Order and status:
 - **Drag.** In Agents, run `node $T3V browser drag --role button --name-prefix "Infra lead," --to-role button --to-name-prefix "Platform lead,"`. Infra lead is now first. Run `browser goto /`, and the order holds.
 - **Keyboard.** Right-click `Web lead,`, press `node $T3V browser press Escape`, which leaves focus on the row, then `browser press Alt+ArrowUp`. Web lead moves up one place and keeps focus, and a screen reader hears `Web lead moved to <n> of <total>`. `Alt+ArrowDown` moves it back.
 - **Status.** Read an agent's id with `node $T3V outcome sql "select thread_id from orchestration_v2_projection_threads where title = 'Web lead'"`. Run `node apps/server/src/bin.ts thread configure --base-dir .t3 <id> --provider devReplay --model question` and `node apps/server/src/bin.ts thread send --base-dir .t3 <id> "go" --fresh`. Web lead's row shows the input icon in its status slot and stays in place. For a spinner, configure `Platform lead` with `--model bench-stream` and send it a turn: the row spins in place, then ends with a dot until it is opened. No row moves in either case.
+
+Card and details, with `Web lead` waiting on its question from **Status**:
+
+- **Card.** Run `node $T3V browser hover --role button --name-prefix "Web lead,"` and `browser wait --text "Status only"`. The card says `Question open since <time>` and names no question. Watch the page's WebSocket: no `subscribeThread` request leaves it, however long the pointer rests.
+- **Details.** Run `node $T3V browser click --role button --name "Inspect re-entry for Web lead"`. One `subscribeThread` request leaves the page. **Open requests** holds the question's text, and **Latest conversation** the message that started the run with `No reply recorded`. The page stays where it was. `browser press Escape` closes the panel, returns focus to the button, and sends an `Interrupt` for that request.
+- **Open original.** Open the details of `Platform lead` and click `button "Open original messages"`. The thread opens with the reply's words highlighted, and no `The quoted text has changed` warning. For `Web lead`, which has no reply, the same button is named `Open thread`.
+- **Background updates.** An agent with a real provider that delegates a task shows `Delegated task "<title>" finished` with its reply under **Background updates**, and its last exchange with you stays under **Latest conversation**. Replay cannot delegate, so this needs a paid turn.
 
 Width, scope and links:
 

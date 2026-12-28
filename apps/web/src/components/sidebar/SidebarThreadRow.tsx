@@ -96,6 +96,9 @@ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
+import { AgentReentryButton } from "../../fork/AgentReentryButton";
+import { useAgentReentryPanelOpen } from "../../fork/agentReentryPanel";
+import { AgentReentryQuickView } from "../../fork/AgentReentryQuickView";
 import { AgentStatusGlyph } from "../../fork/AgentStatusGlyph";
 import {
   AlarmClockFilledIcon,
@@ -1178,8 +1181,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   );
 
   const threadPrefetch = useThreadIntentPrefetch(threadRef);
-  // A preview's sample thread does not exist on the server, so hovering it fetches nothing.
-  const intentPrefetch = props.preview ? NO_INTENT_PREFETCH : threadPrefetch;
+  // A preview's sample thread does not exist on the server, so hovering it fetches nothing. An
+  // agent's thread loads when the user opens it or its details: a hover shows its shell alone.
+  const intentPrefetch = props.preview || variant === "agent" ? NO_INTENT_PREFETCH : threadPrefetch;
+  const reentryOpen = useAgentReentryPanelOpen(threadKey);
   const handleClick = (event: ReactMouseEvent) => {
     onThreadClick(event, threadRef);
   };
@@ -1949,8 +1954,19 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </span>
         ) : null}
         <ThreadHoverCardTrigger
-          card={detailsTooltip}
-          disabled={isRenaming || snoozeMenuOpen || sortable?.isDragging || props.preview}
+          card={
+            variant === "agent" ? (
+              <AgentReentryQuickView
+                thread={{ ...thread, lastVisitedAt: lastVisitedAt ?? null }}
+                projectName={props.projectDisplayName}
+              />
+            ) : (
+              detailsTooltip
+            )
+          }
+          disabled={
+            isRenaming || snoozeMenuOpen || sortable?.isDragging || props.preview || reentryOpen
+          }
           render={
             <div
               ref={rowRef}
@@ -2055,7 +2071,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   )}
                 >
                   {variant === "agent" ? (
-                    <AgentStatusGlyph status={status} unread={isUnread} />
+                    <span className="inline-flex items-center">
+                      <AgentReentryButton
+                        threadRef={threadRef}
+                        title={thread.title}
+                        expanded={reentryOpen}
+                      />
+                      <AgentStatusGlyph status={status} unread={isUnread} />
+                    </span>
                   ) : pendingSync ? (
                     <span className="text-xs">
                       <PendingSyncLabel />

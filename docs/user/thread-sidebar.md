@@ -98,6 +98,14 @@ the same place shows that it needs you: an approval, an answer, a failed run or 
 dot means it finished a turn you have not opened. The button you are not on shows a small dot
 when its threads need you, or a ring when some are only working; hover it to see the counts.
 
+Hover an agent, or move the keyboard focus to it, to see its status: how its last run ended, an
+open request, its goal and when you last visited. To catch up without opening the thread, select
+the clock button on the row, which touch screens always show. It lists open approvals and
+questions, the latest exchange with a person or another agent, failed or interrupted runs, and
+background updates such as finished delegated tasks and scheduled runs. The exchange says how many
+background updates came after it, because they can change what it says. **Open original** opens the
+thread at that message.
+
 Each device remembers the last view, starting with **Inbox**, and a width for each: **Agents**
 starts narrower than **Inbox**. Dragging the sidebar edge or double-clicking it changes only the
 view you are on. **Agents** ignores the project filter, so the filter button is hidden there,
@@ -109,7 +117,7 @@ the view that lists it.
 
 An agent thread stays pinned, so it does not settle automatically and stays in **Agents** after a
 reload even when it is old. Its menu has no **Pin**, **Settle**, **Snooze** or thread group items,
-its row has no hover actions, and the pin shortcut does nothing on it. Dragging its row sideways
+its row has no pin or settle button, and the pin shortcut does nothing on it. Dragging its row sideways
 out of the sidebar onto the composer still mentions it. An agent thread never shows under a thread
 group's heading, and group actions on several selected threads leave agent threads out.
 
