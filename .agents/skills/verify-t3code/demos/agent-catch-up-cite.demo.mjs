@@ -222,8 +222,16 @@ exec ${JSON.stringify(claude)} "$@"
     await tab.locator(PANEL).locator(WRITE).waitFor();
   };
   await openPanel(page);
-  await page.locator(PANEL).locator(WRITE).click();
-  await page.locator(PANEL).getByText("Should address lookup work").waitFor({ timeout: 30_000 });
+  // A server that just started can refuse, until it has checked the wrapper.
+  for (let attempt = 1; ; attempt++) {
+    await page.locator(PANEL).locator(WRITE).click();
+    const written = page.locator(PANEL).getByText("Should address lookup work");
+    const refused = page.locator(PANEL).getByRole("alert");
+    await written.or(refused).first().waitFor({ timeout: 30_000 });
+    if ((await written.count()) > 0) break;
+    if (attempt > 5) throw new Error(`No catch-up: ${await refused.textContent()}`);
+    await page.waitForTimeout(5000);
+  }
   await page.keyboard.press("Escape");
   await page.locator(PANEL).waitFor({ state: "hidden" });
 
@@ -265,7 +273,7 @@ function installSceneHooks(page, updateElsewhere) {
     F7: select,
     F8: () => page.keyboard.type(QUESTION, { delay: 45 }),
     F9: updateElsewhere,
-    // Empty lines lift the draft clear of the caption. T3 Code trims them when it sends.
+    // Empty lines lift the question clear of the caption, once the note above it was seen. T3 Code trims them when it sends.
     F11: async () => {
       for (let line = 0; line < 4; line++) await press("Shift+Enter");
     },
@@ -339,7 +347,7 @@ export default {
       highlight: [COMPOSER_BOX],
       steps: [
         { atMs: 400, action: "click", target: OPEN_DRAFT },
-        { atMs: 1500, action: "press", key: "F11" },
+        { atMs: 3700, action: "press", key: "F11" },
       ],
       key: true,
     },
