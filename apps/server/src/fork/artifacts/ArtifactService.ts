@@ -57,6 +57,7 @@ import {
 import * as ServerConfig from "../../config.ts";
 import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ArtifactConfigStore from "./ArtifactConfigStore.ts";
+import * as ArtifactFilePins from "./ArtifactFilePins.ts";
 import * as ArtifactGit from "./ArtifactGit.ts";
 import {
   META_FILE,
@@ -127,23 +128,19 @@ const DEFAULT_READ_MAX_BYTES = 5 * 1024 * 1024;
 const DEFAULT_HISTORY_LIMIT = 50;
 const SYSTEM_ACTOR: ArtifactActor = { kind: "system", label: "T3" };
 
-/** Birth time tells a new file from an old one that left its inode number free for reuse. */
-const FileIdentity = Schema.Struct({
-  device: Schema.String,
-  inode: Schema.String,
-  birthtimeMs: Schema.optionalKey(Schema.Finite),
+const TrackedIdentity = Schema.Struct({
+  artifactId: Schema.String,
+  grantVersion: Schema.optionalKey(Schema.Finite),
 });
-type FileIdentity = typeof FileIdentity.Type;
 
-/** What must still sit at a path for a working-tree link to keep answering for it. */
-export const ArtifactIdentity = Schema.Union([
-  Schema.Struct({ artifactId: Schema.String, grantVersion: Schema.optionalKey(Schema.Finite) }),
-  Schema.Struct({
-    untracked: Schema.Literal(true),
-    fileIdentity: Schema.optionalKey(FileIdentity),
-  }),
+export type ArtifactIdentity = typeof TrackedIdentity.Type | { readonly untracked: true };
+
+/** What must still sit at a path for a delivery grant to keep answering for it. */
+export const ArtifactGrantIdentity = Schema.Union([
+  TrackedIdentity,
+  Schema.Struct({ untracked: Schema.Literal(true), file: ArtifactFilePins.PinnedFile }),
 ]);
-export type ArtifactIdentity = typeof ArtifactIdentity.Type;
+export type ArtifactGrantIdentity = typeof ArtifactGrantIdentity.Type;
 
 export interface ArtifactTarget {
   readonly projectId: ProjectId;
@@ -219,14 +216,20 @@ export class ArtifactService extends Context.Service<
     ) => Result<{ readonly defaultGithubOrg: string | null }>;
     /** The file a link reaches; with an artifact id it follows that artifact and nothing else. */
     readonly resolveArtifactTarget: (input: ArtifactTargetInput) => Result<ArtifactTarget>;
+    /** What a grant for `target` names. It holds an untracked file or site open for `ttlMs`. */
+    readonly grantIdentity: (
+      target: ArtifactTarget,
+      ttlMs: number,
+    ) => Result<ArtifactGrantIdentity>;
     /**
      * Whether a grant made for `identity` still holds: a tracked artifact not archived, restored,
-     * or deleted since, and for a working-tree grant still at `artifactPath`.
+     * or deleted since, and for a working-tree grant still at `artifactPath`; or an untracked file
+     * or site neither replaced nor tracked since.
      */
     readonly holdsIdentity: (
       projectId: ProjectId,
       artifactPath: string,
-      identity: ArtifactIdentity,
+      identity: ArtifactGrantIdentity,
       options?: { readonly revision?: boolean },
     ) => Result<boolean>;
     readonly readArtifactFileBytes: (
@@ -239,9 +242,11 @@ export class ArtifactService extends Context.Service<
     ) => Result<ReadonlyArray<ArtifactSiteFileEntry>>;
     /** One file of a site, never one outside it, as it is now or at `revision`. */
     readonly readSiteFile: (input: ArtifactSiteFileReadInput) => Result<ArtifactSiteFileContent>;
+    /** With `untracked`, never the zip of an archived artifact that was once at the same path. */
     readonly exportSiteZip: (
       projectId: ProjectId,
       key: string,
+      options?: { readonly untracked?: boolean },
     ) => Result<{ readonly fileName: string; readonly bytes: Uint8Array }>;
   }
 >()("t3/fork/artifacts/ArtifactService") {}
@@ -415,6 +420,7 @@ const make = Effect.gen(function* () {
   const projects = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const pins = yield* ArtifactFilePins.make;
   const events = yield* PubSub.unbounded<ArtifactEvent>();
   const platform = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   const provided =
@@ -1918,19 +1924,6 @@ const make = Effect.gen(function* () {
     } satisfies Located;
   });
 
-  const fileIdentityOf = (info: FileSystem.File.Info): FileIdentity | undefined =>
-    Option.match(info.ino, {
-      onNone: () => undefined,
-      onSome: (inode) => ({
-        device: String(info.dev),
-        inode: String(inode),
-        ...Option.match(info.birthtime, {
-          onNone: () => ({}),
-          onSome: (birth) => ({ birthtimeMs: birth.getTime() }),
-        }),
-      }),
-    });
-
   const resolveArtifactTarget = Effect.fn("ArtifactService.resolveArtifactTarget")(function* (
     input: ArtifactTargetInput,
   ) {
@@ -1954,14 +1947,10 @@ const make = Effect.gen(function* () {
     };
     const trackedEntry =
       located.artifactId === null ? undefined : meta.artifacts[located.artifactId];
-    const trackedIdentity =
+    const identity: ArtifactIdentity =
       located.artifactId === null || trackedEntry === undefined
-        ? undefined
+        ? { untracked: true }
         : { artifactId: located.artifactId, grantVersion: grantVersionOf(trackedEntry) };
-    const untrackedIdentity = Effect.map(lstatInfo(absoluteOf(ctx, located.root)), (rootInfo) => {
-      const fileIdentity = Option.isNone(rootInfo) ? undefined : fileIdentityOf(rootInfo.value);
-      return { untracked: true as const, ...(fileIdentity === undefined ? {} : { fileIdentity }) };
-    });
 
     if (input.revision !== undefined) {
       const at = yield* sourceAtRevision(
@@ -1976,7 +1965,7 @@ const make = Effect.gen(function* () {
         artifactPath: at.path,
         filePath,
         mimeType: inferMimeType(filePath),
-        identity: trackedIdentity ?? (yield* untrackedIdentity),
+        identity,
         source: { type: "revision", revision: at.revision },
       } satisfies ArtifactTarget;
     }
@@ -1996,39 +1985,41 @@ const make = Effect.gen(function* () {
       artifactPath: located.root,
       filePath,
       mimeType: inferMimeType(filePath),
-      identity: trackedIdentity ?? (yield* untrackedIdentity),
+      identity,
       source: { type: "working", absolutePath, sizeBytes: Number(info.value.size) },
     } satisfies ArtifactTarget;
+  });
+
+  const grantIdentity = Effect.fn("ArtifactService.grantIdentity")(function* (
+    target: ArtifactTarget,
+    ttlMs: number,
+  ) {
+    if ("artifactId" in target.identity) return target.identity;
+    const ctx = yield* projectContext(target.projectId);
+    const file = yield* pins
+      .pin(absoluteOf(ctx, target.artifactPath), ttlMs)
+      .pipe(Effect.mapError(toStorageError(`Could not open ${target.artifactPath}`)));
+    return { untracked: true as const, file };
   });
 
   const holdsIdentity = Effect.fn("ArtifactService.holdsIdentity")(function* (
     projectId: ProjectId,
     artifactPath: string,
-    identity: ArtifactIdentity,
+    identity: ArtifactGrantIdentity,
     options?: { readonly revision?: boolean },
   ) {
     const ctx = yield* projectContext(projectId);
     const meta = yield* readMeta(ctx);
-    const atRevision = options?.revision === true;
     if ("artifactId" in identity) {
       const entry = meta.artifacts[identity.artifactId];
       return (
         entry !== undefined &&
         grantVersionOf(entry) === (identity.grantVersion ?? 0) &&
-        (atRevision || storagePathOf(entry) === artifactPath)
+        (options?.revision === true || storagePathOf(entry) === artifactPath)
       );
     }
     if (idForPath(meta.artifacts, artifactPath) !== null) return false;
-    const info = yield* lstatInfo(absoluteOf(ctx, artifactPath));
-    if (atRevision && Option.isNone(info)) return false;
-    if (identity.fileIdentity === undefined) return true;
-    const current = Option.isNone(info) ? undefined : fileIdentityOf(info.value);
-    return (
-      current !== undefined &&
-      current.device === identity.fileIdentity.device &&
-      current.inode === identity.fileIdentity.inode &&
-      current.birthtimeMs === identity.fileIdentity.birthtimeMs
-    );
+    return yield* pins.holds(absoluteOf(ctx, artifactPath), identity.file);
   });
 
   const readArtifactFileBytes = Effect.fn("ArtifactService.readArtifactFileBytes")(function* (
@@ -2101,8 +2092,12 @@ const make = Effect.gen(function* () {
   const exportSiteZip = Effect.fn("ArtifactService.exportSiteZip")(function* (
     projectId: ProjectId,
     key: string,
+    options?: { readonly untracked?: boolean },
   ) {
-    const { ctx, scanned } = yield* resolveSite(projectId, key);
+    const { ctx, scanned, artifactId } = yield* resolveSite(projectId, key);
+    if (options?.untracked === true && artifactId !== null) {
+      return yield* notFound(`No untracked site at ${key}.`);
+    }
     const root = baseNameOf(scanned.path);
     const entries: Array<ZipEntry> = [];
     for (const file of scanned.siteFiles ?? []) {
@@ -2135,6 +2130,7 @@ const make = Effect.gen(function* () {
     disconnectRemote: provided(disconnectRemote),
     setDefaultGithubOrg,
     resolveArtifactTarget: provided(resolveArtifactTarget),
+    grantIdentity: provided(grantIdentity),
     holdsIdentity: provided(holdsIdentity),
     readArtifactFileBytes: provided(readArtifactFileBytes),
     listSiteFiles: provided(listSiteFiles),
