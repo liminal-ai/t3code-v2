@@ -178,6 +178,22 @@ describe("the prompt", () => {
     assert.include(sections.get("Requests T3 Code already shows")!, "(none)");
   });
 
+  it.each([
+    ["completed", {}, true],
+    ["failed", {}, true],
+    ["running", {}, false],
+    ["completed", { activityRunStatus: "running" }, false],
+    ["completed", { runningSubagentCount: 1 }, false],
+    ["completed", { pendingBackgroundTasks: [{ kind: "monitor", taskId: "t" }] }, false],
+  ] as const)("says that nothing is running only then: %s, %j", (status, work, idle) => {
+    const prompt = promptOf(ordersThread("later"), {
+      shell: { title: appThread.title, status, goal: null, pendingBackgroundTasks: [], ...work },
+    });
+    assert.equal(sectionsOf(prompt).get("Right now")!.includes("The agent is idle."), idle);
+    // The agent's last message still talks of work it has only planned.
+    assert.include(prompt, "I am writing the 4.2 release notes next.");
+  });
+
   it("stays in bounds on a long thread by shortening routine turns across all of it", () => {
     const filler = "Checked the queue, the workers and the dashboards. ".repeat(60);
     const routine = Array.from({ length: 240 }, (_, index): TurnSpec => {

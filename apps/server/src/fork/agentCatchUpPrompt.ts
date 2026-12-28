@@ -10,6 +10,7 @@ import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
   OrchestrationV2RuntimeRequest,
+  OrchestrationV2ShellThreadStatus,
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
@@ -284,13 +285,21 @@ fyis
 glance
 - goal: one sentence on what they set out to do with this agent.
 - progress: one or two sentences on what materially changed since their last message. It is shown under the words "Since your last message", so do not write them again.
-- now: one sentence on what is happening at this moment, from "Right now".
-- next: one sentence on what the agent does next, or what it waits for.
+- now: one sentence on what is running at this moment, from "Right now" alone. When that says nothing is running, say that the agent is idle, and what it waits for if it does.
+- next: one sentence on what comes next: the work the agent planned, or what it waits for. A turn that ended leaves only plans. When its last message says "I am writing the notes next", or even "I am writing the notes", nobody is writing them now, so that is next, never now, and no other entry calls it under way.
 - needsYou: one short sentence naming the open decisions, or null when there are none.
 
 Style: plain short sentences, no Markdown, no message ids in the text, no clock times. Say how long ago when it matters. Keep exact names, numbers and versions. Do not invent anything the record does not say.
 
 sourceMessageIds: the ids, copied exactly from the [m:<id>] tags, of the one to three messages that best support the entry. For a decision, put first the message that asked the question.`;
+
+const ACTIVE_STATUSES: ReadonlySet<OrchestrationV2ShellThreadStatus> = new Set([
+  "preparing",
+  "queued",
+  "starting",
+  "running",
+  "waiting",
+]);
 
 export interface CatchUpPromptInput {
   readonly now: DateTime.Utc;
@@ -401,6 +410,9 @@ export function buildAgentCatchUpPrompt(input: CatchUpPromptInput): string {
   const rightNow = [
     `- Time: ${DateTime.formatIso(now).slice(0, 16)}Z`,
     `- The agent's latest turn: ${status.replaceAll("_", " ")}`,
+    ...(!ACTIVE_STATUSES.has(status) && running === 0 && tasks.length === 0
+      ? ["- Nothing is running: no turn, no subagent and no background task. The agent is idle."]
+      : []),
     ...(running > 0 ? [`- Subagents running: ${running}`] : []),
     ...tasks.map(
       (task) =>
