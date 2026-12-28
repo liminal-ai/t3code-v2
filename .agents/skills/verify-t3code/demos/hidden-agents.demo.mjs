@@ -104,14 +104,15 @@ export async function seed({ page, t3v, checkout }) {
     }
   }
 
-  // Open each agent once, so no row starts with an unread dot. The story starts on a lead.
+  // Open each agent once, so no row starts with an unread dot. The story starts on a lead. Each
+  // thread keeps its own details panel, which names this machine, so close it on every one.
   await page.locator(AGENTS).click();
+  const details = page.getByRole("button", { name: "Toggle thread details panel", exact: true });
   for (const title of [...AGENTS_IN_ORDER.map(([, title]) => title), OPEN]) {
     await page.locator(row(title)).click();
     await page.waitForTimeout(900);
+    if ((await details.getAttribute("aria-pressed")) === "true") await details.click();
   }
-  const details = page.getByRole("button", { name: "Toggle thread details panel", exact: true });
-  if ((await details.getAttribute("aria-pressed")) === "true") await details.click();
 
   // Only the head can hide. There, one observer starts out hidden.
   await page.locator(row(FAILS)).click({ button: "right" });
