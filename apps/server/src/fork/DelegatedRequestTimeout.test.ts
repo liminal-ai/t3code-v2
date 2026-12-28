@@ -41,9 +41,9 @@ import * as ProviderRuntimeRecoveryService from "../orchestration-v2/ProviderRun
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { approvalWakeMessageId } from "./delegatedApprovalWake.ts";
 import {
   approvalNote,
-  approvalWakeMessageId,
   DelegatedRequestTimeout,
   layer as timeoutLayer,
   QUESTION_NOTE,

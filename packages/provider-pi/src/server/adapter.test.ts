@@ -3997,11 +3997,19 @@ describe("PiAdapter", () => {
       fake.setCompacting(true);
       yield* fake.emit(pi.compactStart());
       yield* awaitItem(harness, "compaction");
-      yield* turn.steer("Steer during compaction");
+      const messageId = yield* turn.steer("Steer during compaction");
+      assert.deepInclude(yield* harness.awaitEventOf("steer.updated"), {
+        messageId,
+        status: "pending",
+      });
       fake.setCompacting(false);
       const compactionEnded = fake.allRequests().length;
       yield* fake.emit(pi.compactEnd());
       assert.equal((yield* fake.takeRequest("prompt"))["message"], "Steer during compaction");
+      assert.deepInclude(
+        yield* harness.awaitEventOf("steer.updated", (event) => event.status !== "pending"),
+        { messageId, status: "completed" },
+      );
 
       fake.queueState(IDLE_STATE_PATCH);
       yield* fake.emitAll(pi.agentStart, pi.settled());
@@ -4014,6 +4022,63 @@ describe("PiAdapter", () => {
         1,
       );
     }),
+  );
+
+  piEach(
+    [
+      { when: "Stop cuts the compaction", steer: "held", end: "stop" },
+      { when: "Stop cuts the compaction that refused it", steer: "refused", end: "stop" },
+      { when: "Stop lands before Pi acknowledges the released prompt", steer: "sent", end: "stop" },
+      { when: "Pi exits", steer: "held", end: "exit" },
+    ] as const,
+    "settles a steer held for compaction only on Stop: $when",
+    ({ steer, end }) =>
+      Effect.gen(function* () {
+        const { fake, harness, thread } = yield* openPi();
+        const turn = yield* beginTurn(thread, fake);
+        const compact = Effect.gen(function* () {
+          fake.setCompacting(true);
+          yield* fake.emit(pi.compactStart());
+          yield* awaitItem(harness, "compaction");
+        });
+        if (steer !== "refused") yield* compact;
+        else fake.deferNextLifecycle("prompt");
+        const messageId = yield* turn.steer("Held");
+        if (steer === "refused") {
+          yield* fake.takeRequest("prompt");
+          yield* compact;
+          yield* fake.emit({
+            type: "response",
+            command: "prompt",
+            success: false,
+            error: PI_COMPACTING_PROMPT_ERROR,
+          });
+        }
+        yield* harness.awaitEventOf("steer.updated", (event) => event.status === "pending");
+        if (steer === "sent") {
+          fake.deferNextLifecycle("prompt");
+          fake.setCompacting(false);
+          yield* fake.emit(pi.compactEnd());
+          assert.equal((yield* fake.takeRequest("prompt"))["message"], "Held");
+        }
+
+        if (end === "stop") yield* turn.interrupt();
+        if (steer === "sent") yield* fake.emit(pi.settled(true));
+        else yield* fake.closeStdout;
+        assert.equal(
+          (yield* turn.awaitTerminal()).status,
+          end === "stop" ? "interrupted" : "failed",
+        );
+        const receipts = harness.events().flatMap((event) => {
+          if (event.type === "turn.terminal") return ["terminal"];
+          return event.type === "steer.updated" ? [`${event.messageId} ${event.status}`] : [];
+        });
+        assert.deepEqual(receipts, [
+          `${messageId} pending`,
+          ...(end === "stop" ? [`${messageId} cancelled`] : []),
+          "terminal",
+        ]);
+      }),
   );
 
   piEach(
