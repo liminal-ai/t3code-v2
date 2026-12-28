@@ -109,27 +109,65 @@ const FAILURE_TEXT = {
 } as const;
 type FailureReason = keyof typeof FAILURE_TEXT;
 
-/** Details that T3 Code's own text generation words. Each must match whole. */
-const KNOWN_DETAILS: ReadonlyArray<readonly [FailureReason, RegExp]> = [
-  [
-    "model-not-listed",
-    /^(?:Codex|The ACP agent) does not list .+ now, and T3 Code sends the conversation to no other model\.$/,
-  ],
-  ["timed-out", /^(?:Timed out after \d+ \w+|[\w ]+ (?:request|text generation) timed out)\.$/],
-  ["invalid-output", /^.+ returned invalid structured output\.$/],
-];
+const FAILURE_TEXTS: ReadonlySet<string> = new Set(Object.values(FAILURE_TEXT));
+
+/**
+ * Details that T3 Code's own runners word, each matched whole. Only the unlisted model's name
+ * varies. A detail that is not here counts as unknown, whatever it quotes.
+ */
+const TIMEOUT_DETAILS: ReadonlySet<string> = new Set([
+  `Timed out after ${RESPONSE_TIMEOUT}.`,
+  "Antigravity text generation timed out.",
+  "Claude CLI request timed out.",
+  "Codex CLI request timed out.",
+  "Cursor SDK request timed out.",
+  "GitHub Copilot request timed out.",
+  "Muse request timed out.",
+  "OpenCode did not finish generating in time.",
+  "Pi request timed out.",
+  "The ACP agent did not answer in time.",
+]);
+const UNREADABLE_DETAILS: ReadonlySet<string> = new Set([
+  ...[
+    "ACP agent",
+    "Antigravity",
+    "Claude",
+    "Codex",
+    "Cursor SDK",
+    "GitHub Copilot",
+    "Muse",
+    "OpenCode",
+    "Pi",
+  ].map((provider) => `${provider} returned invalid structured output.`),
+  "Antigravity returned empty text generation output.",
+  "Claude CLI returned unexpected output format.",
+  "GitHub Copilot returned empty output.",
+  "OpenCode returned empty output.",
+  "Pi returned empty output.",
+  "The ACP agent returned no text.",
+]);
+const UNLISTED_DETAIL =
+  /^(?:Codex|The ACP agent) does not list .+ now, and T3 Code sends the conversation to no other model\.$/;
 
 const failureReason = (cause: Cause.Cause<unknown>): FailureReason => {
   const error = Cause.squash(cause);
   if (!isTextGenerationError(error)) return "unknown";
   const { detail } = error;
+  if (TIMEOUT_DETAILS.has(detail)) return "timed-out";
+  if (UNREADABLE_DETAILS.has(detail)) return "invalid-output";
+  if (UNLISTED_DETAIL.test(detail)) return "model-not-listed";
   return (
     Struct.keys(CATCH_UP_REFUSALS).find((reason) => CATCH_UP_REFUSALS[reason] === detail) ??
-    KNOWN_DETAILS.find(([, pattern]) => pattern.test(detail))?.[0] ??
     "unknown"
   );
 };
 const failureText = (cause: Cause.Cause<unknown>): string => FAILURE_TEXT[failureReason(cause)];
+
+/** The entry, without the line of a provider's error that an earlier build could store in it. */
+const withFixedError = (entry: Entry): Entry =>
+  entry.catchUp === null || entry.catchUp.error === null || FAILURE_TEXTS.has(entry.catchUp.error)
+    ? entry
+    : { ...entry, catchUp: { ...entry.catchUp, error: FAILURE_TEXT.unknown } };
 
 /** Never logs the cause, which can quote a provider or the conversation. */
 const logFailure = (
@@ -501,8 +539,12 @@ const make = Effect.gen(function* () {
       );
       const kept = yield* Effect.gen(function* () {
         if (Option.isNone(entry)) return false;
-        const { catchUp, threadId } = entry.value;
+        const restoredEntry = withFixedError(entry.value);
+        const { catchUp, threadId } = restoredEntry;
         const { app, thread } = yield* readThread(threadId);
+        if (restoredEntry !== entry.value && !entries.has(threadId)) {
+          yield* persist(threadId, restoredEntry);
+        }
         // A refresh that came first owns the file by now.
         if (entries.has(threadId)) return true;
         const present = new Set(thread.messages.map(({ id }) => id));
@@ -512,7 +554,7 @@ const make = Effect.gen(function* () {
             (catchUp.throughMessageId === null || present.has(catchUp.throughMessageId)) &&
             catchUp.sources.every(({ messageId }) => present.has(messageId)));
         if (!isCatchUpAgent(app) || !stands) return false;
-        entries.set(threadId, entry.value);
+        entries.set(threadId, restoredEntry);
         if (catchUp !== null) yield* PubSub.publish(events, { type: "updated", catchUp });
         return true;
       }).pipe(Effect.orElseSucceed(() => false));

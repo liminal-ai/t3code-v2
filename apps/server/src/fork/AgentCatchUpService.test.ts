@@ -80,7 +80,9 @@ const layerTextGeneration = Layer.effect(
         model.asked.push({ prompt: request.prompt, modelSelection: request.modelSelection });
         return model.answer;
       }).pipe(
-        Effect.flatMap((reply) => TextGenerationOperations.decodeJsonReply(request, "Test", reply)),
+        Effect.flatMap((reply) =>
+          TextGenerationOperations.decodeJsonReply(request, "Claude", reply),
+        ),
       ),
     ),
   ),
@@ -510,13 +512,14 @@ it.layer(Layer.empty)("AgentCatchUpService", (it) => {
         });
 
         const unknown = "The catch-up could not be written.";
-        yield* expectFailure(failWith(diagnostics), "unknown", unknown);
-        // Words that T3 Code uses itself count only when they are the whole detail.
-        yield* expectFailure(
-          failWith(`${diagnostics}\nCodex CLI request timed out.`),
-          "unknown",
-          unknown,
-        );
+        for (const detail of [
+          diagnostics,
+          // Words that T3 Code uses itself count only when they are the whole detail.
+          `${diagnostics}\nCodex CLI request timed out.`,
+          "Codex CLI command failed: fixture returned invalid structured output.",
+        ]) {
+          yield* expectFailure(failWith(detail), "unknown", unknown);
+        }
         const unlisted =
           "This agent's provider does not list its model right now, and T3 Code sends the conversation to no other.";
         yield* expectFailure(failWith(unlisted), "model-not-listed", unlisted);
@@ -531,16 +534,31 @@ it.layer(Layer.empty)("AgentCatchUpService", (it) => {
           "This agent's own model cannot write a catch-up right now, and T3 Code sends the conversation nowhere else.";
         yield* expectFailure(failWith(unavailable), "model-unavailable", unavailable);
         const timedOut = "Writing the catch-up timed out.";
-        yield* expectFailure(failWith("Claude CLI request timed out."), "timed-out", timedOut);
+        for (const detail of [
+          "Claude CLI request timed out.",
+          "The ACP agent did not answer in time.",
+          "OpenCode did not finish generating in time.",
+        ]) {
+          yield* expectFailure(failWith(detail), "timed-out", timedOut);
+        }
         yield* expectFailure(
           TestClock.adjust("90 seconds").pipe(Effect.andThen(Effect.never)),
           "timed-out",
           timedOut,
         );
+        const unreadable = "The model returned a catch-up T3 Code could not read.";
+        for (const detail of [
+          "Claude CLI returned unexpected output format.",
+          "Codex returned invalid structured output.",
+          "The ACP agent returned no text.",
+          "OpenCode returned empty output.",
+        ]) {
+          yield* expectFailure(failWith(detail), "invalid-output", unreadable);
+        }
         yield* expectFailure(
           Effect.succeed(`{"glance": ${JSON.stringify(diagnostics)}}`),
           "invalid-output",
-          "The model returned a catch-up T3 Code could not read.",
+          unreadable,
         );
         yield* settings.updateSettings({
           providerInstances: {
@@ -631,6 +649,42 @@ it.layer(Layer.empty)("AgentCatchUpService", (it) => {
       });
       assert.isNull(yield* restart);
       assert.isFalse(yield* (yield* FileSystem.FileSystem).exists(yield* fileOf));
+    }),
+  );
+
+  test(
+    "removes the provider's words that an earlier build stored in a failed one",
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      (yield* model).answer = Effect.fail(
+        new TextGenerationError({ operation: "generateAgentCatchUp", detail: "exit 1" }),
+      );
+      yield* createThread();
+      yield* happen([...turnEvents(request), ...turnEvents(work)]);
+      yield* sweepAt("08:25");
+      const safe = (yield* current)!;
+      const file = yield* fileOf;
+      const written = JSON.parse(yield* fileSystem.readFileString(file));
+      const legacy = { ...safe, error: "key SYNTHETIC_SECRET_TOKEN_9f8e7d was refused" };
+      yield* fileSystem.writeFileString(file, JSON.stringify({ ...written, catchUp: legacy }));
+
+      const next = Context.get(yield* Layer.build(Layer.fresh(layerCatchUp)), service);
+      const seen = yield* next.subscribe.pipe(
+        Stream.tap((event) => (event.type === "snapshot" ? next.sweep : Effect.void)),
+        Stream.take(2),
+        Stream.runCollect,
+      );
+      assert.deepEqual(seen, [
+        { type: "snapshot", catchUps: [] },
+        { type: "updated", catchUp: safe },
+      ]);
+      assert.deepEqual(yield* next.get(threadId), safe);
+      assert.deepEqual(yield* next.list, [safe]);
+      assert.deepEqual(yield* next.subscribe.pipe(Stream.take(1), Stream.runCollect), [
+        { type: "snapshot", catchUps: [safe] },
+      ]);
+      assert.deepEqual(JSON.parse(yield* fileSystem.readFileString(file)), written);
+      assert.equal(yield* askedCount, 1);
     }),
   );
 
