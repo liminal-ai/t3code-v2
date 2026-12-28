@@ -15,6 +15,7 @@ import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestratio
 import { TextGenerationError } from "@t3tools/contracts/git";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { causeErrorTag } from "@t3tools/shared/observability";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
@@ -32,6 +33,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 import type * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
@@ -41,7 +43,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
-import { catchUpModelSelection } from "./agentCatchUpModel.ts";
+import { CATCH_UP_REFUSALS, catchUpModelSelection } from "./agentCatchUpModel.ts";
 import {
   buildAgentCatchUpPrompt,
   type CatchUpThread,
@@ -55,7 +57,6 @@ const DEFAULT_IDLE_MINUTES = 25;
 const SWEEP_INTERVAL = "1 minute";
 const CONCURRENT_GENERATIONS = 2;
 const RESPONSE_TIMEOUT = "90 seconds";
-const ERROR_MAX = 300;
 
 export class AgentCatchUpService extends Context.Service<
   AgentCatchUpService,
@@ -99,13 +100,43 @@ const isAgentCatchUpError = Schema.is(AgentCatchUpError);
 const iso = DateTime.formatIso;
 const ms = DateTime.toEpochMillis;
 
-const failureText = (cause: Cause.Cause<unknown>): string => {
+/** All a failure may say. A provider's error can quote its output, paths or keys. */
+const FAILURE_TEXT = {
+  ...CATCH_UP_REFUSALS,
+  "timed-out": "Writing the catch-up timed out.",
+  "invalid-output": "The model returned a catch-up T3 Code could not read.",
+  unknown: "The catch-up could not be written.",
+} as const;
+type FailureReason = keyof typeof FAILURE_TEXT;
+
+/** Details that T3 Code's own text generation words. Each must match whole. */
+const KNOWN_DETAILS: ReadonlyArray<readonly [FailureReason, RegExp]> = [
+  [
+    "model-not-listed",
+    /^(?:Codex|The ACP agent) does not list .+ now, and T3 Code sends the conversation to no other model\.$/,
+  ],
+  ["timed-out", /^(?:Timed out after \d+ \w+|[\w ]+ (?:request|text generation) timed out)\.$/],
+  ["invalid-output", /^.+ returned invalid structured output\.$/],
+];
+
+const failureReason = (cause: Cause.Cause<unknown>): FailureReason => {
   const error = Cause.squash(cause);
-  const detail = isTextGenerationError(error) ? error.detail.trim() : "";
-  if (detail === "") return "The catch-up could not be written.";
-  const line = detail.slice(detail.lastIndexOf("\n") + 1).trim();
-  return line.length > ERROR_MAX ? `${line.slice(0, ERROR_MAX - 1)}…` : line;
+  if (!isTextGenerationError(error)) return "unknown";
+  const { detail } = error;
+  return (
+    Struct.keys(CATCH_UP_REFUSALS).find((reason) => CATCH_UP_REFUSALS[reason] === detail) ??
+    KNOWN_DETAILS.find(([, pattern]) => pattern.test(detail))?.[0] ??
+    "unknown"
+  );
 };
+const failureText = (cause: Cause.Cause<unknown>): string => FAILURE_TEXT[failureReason(cause)];
+
+/** Never logs the cause, which can quote a provider or the conversation. */
+const logFailure = (
+  message: string,
+  cause: Cause.Cause<unknown>,
+  facts: { readonly threadId?: ThreadId; readonly reason?: FailureReason } = {},
+) => Effect.logWarning(message, { ...facts, errorTag: causeErrorTag(cause) });
 
 /** Decisions the brief left open, by the messages that asked them. */
 const openDecisionIds = (catchUp: AgentCatchUp | null): ReadonlyArray<MessageId> => [
@@ -158,7 +189,7 @@ const make = Effect.gen(function* () {
     ).pipe(
       Effect.provide(platform),
       Effect.catchCause((cause) =>
-        Effect.logWarning("agent catch-up file not updated", { threadId, cause }),
+        logFailure("agent catch-up file not updated", cause, { threadId }),
       ),
     );
 
@@ -268,8 +299,7 @@ const make = Effect.gen(function* () {
       if (modelSelection === null) {
         return yield* new TextGenerationError({
           operation: "generateAgentCatchUp",
-          detail:
-            "This agent's provider is turned off, and T3 Code sends the conversation to no other.",
+          detail: CATCH_UP_REFUSALS["provider-off"],
         });
       }
       const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-catchup-" });
@@ -295,7 +325,10 @@ const make = Effect.gen(function* () {
       return yield* clear(threadId, { coveredAt: null });
     }
     if (outcome._tag === "Failure") {
-      yield* Effect.logWarning("agent catch-up not written", { threadId, cause: outcome.cause });
+      yield* logFailure("agent catch-up not written", outcome.cause, {
+        threadId,
+        reason: failureReason(outcome.cause),
+      });
       return yield* setEntry(threadId, {
         version: 1,
         threadId,
@@ -376,7 +409,10 @@ const make = Effect.gen(function* () {
           Effect.catchCause((cause) =>
             Cause.hasInterrupts(cause)
               ? Effect.interrupt
-              : Effect.logWarning("agent catch-up failed", { threadId, cause }).pipe(
+              : logFailure("agent catch-up failed", cause, {
+                  threadId,
+                  reason: failureReason(cause),
+                }).pipe(
                   Effect.andThen(
                     setEntry(threadId, {
                       version: 1,
@@ -450,9 +486,7 @@ const make = Effect.gen(function* () {
   });
 
   const logged = (threadId: ThreadId, message: string) =>
-    Effect.catchCause((cause: Cause.Cause<unknown>) =>
-      Effect.logWarning(message, { threadId, cause }),
-    );
+    Effect.catchCause((cause: Cause.Cause<unknown>) => logFailure(message, cause, { threadId }));
 
   /** Keeps a stored catch-up only while the thread still says what it read. */
   const restore = Effect.gen(function* () {
@@ -484,9 +518,7 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.orElseSucceed(() => false));
       if (!kept) yield* fileSystem.remove(filePath, { force: true }).pipe(Effect.ignore);
     }
-  }).pipe(
-    Effect.catchCause((cause) => Effect.logWarning("agent catch-ups not restored", { cause })),
-  );
+  }).pipe(Effect.catchCause((cause) => logFailure("agent catch-ups not restored", cause)));
   const restored = yield* Effect.cached(restore);
 
   const sweep: AgentCatchUpService["Service"]["sweep"] = Effect.gen(function* () {
@@ -504,9 +536,7 @@ const make = Effect.gen(function* () {
     for (const threadId of entries.keys()) {
       if (!agents.has(threadId)) yield* discard(threadId, { coveredAt: null, forget: true });
     }
-  }).pipe(
-    Effect.catchCause((cause) => Effect.logWarning("agent catch-up sweep failed", { cause })),
-  );
+  }).pipe(Effect.catchCause((cause) => logFailure("agent catch-up sweep failed", cause)));
 
   const handle: AgentCatchUpService["Service"]["handle"] = Effect.fnUntraced(
     function* (event) {
@@ -552,9 +582,7 @@ const make = Effect.gen(function* () {
       [
         forkParked(
           Stream.runForEach(engine.streamDomainEvents, handle).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("agent catch-up event stream failed", { cause }),
-            ),
+            Effect.catchCause((cause) => logFailure("agent catch-up event stream failed", cause)),
           ),
         ),
         forkParked(sweep.pipe(Effect.repeat(Schedule.spaced(SWEEP_INTERVAL)), Effect.asVoid)),

@@ -18,6 +18,19 @@ import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { readCustomModelEntries } from "@t3tools/shared/model";
 import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSettings";
 
+/**
+ * Why no model may write a catch-up. The service shows a failure only in words it recognizes, so
+ * nothing here names what a provider or the user wrote.
+ */
+export const CATCH_UP_REFUSALS = {
+  "provider-off":
+    "This agent's provider is turned off, and T3 Code sends the conversation to no other.",
+  "model-not-listed":
+    "This agent's provider does not list its model right now, and T3 Code sends the conversation to no other.",
+  "model-unavailable":
+    "This agent's own model cannot write a catch-up right now, and T3 Code sends the conversation nowhere else.",
+} as const;
+
 const HOSTED_FAMILIES = ["gpt", "claude", "gemini"] as const;
 
 /** What one provider instance offers now, by exact slug. */

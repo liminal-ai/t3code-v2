@@ -14,7 +14,7 @@ import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSett
 import * as ServerSettings from "../serverSettings.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 
-import { mayStandInFor, modelCatalogOf } from "../fork/agentCatchUpModel.ts";
+import { CATCH_UP_REFUSALS, mayStandInFor, modelCatalogOf } from "../fork/agentCatchUpModel.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -169,9 +169,7 @@ export const make = Effect.gen(function* () {
         if (other === null) {
           return yield* new TextGenerationError({
             operation,
-            detail: isOffered
-              ? "This agent's own model cannot write a catch-up right now, and T3 Code sends the conversation nowhere else."
-              : `This agent's provider does not list its model ${rejected.model} now, and T3 Code sends the conversation to no other.`,
+            detail: CATCH_UP_REFUSALS[isOffered ? "model-unavailable" : "model-not-listed"],
           });
         }
         selection = other;
