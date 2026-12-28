@@ -315,13 +315,20 @@ export class ThreadLaunchService extends Context.Service<
     /** True only when the project's folder is known not to be a Git repository. */
     readonly isNonGitProject: (projectId: ProjectId) => Effect.Effect<boolean>;
     /**
-     * The repositories a worktree child gets in a project with several: those of the task folder
-     * at `parentWorktreePath`, else every one, since an agent cannot choose them. Fails when that
-     * leaves none of them.
+     * True when a worktree child has no commit of the project's own to start from: a plain folder,
+     * or a folder of repositories that only sits inside somebody else's repository.
+     */
+    readonly isPlainFolderProject: (projectId: ProjectId) => Effect.Effect<boolean>;
+    /**
+     * The repositories a worktree child gets in a project with several: the ones its agent named,
+     * else those of the task folder at `parentWorktreePath`. With neither, a project folder that is
+     * a repository itself adds none to it, and a plain one gives every repository. Fails when a
+     * plain folder is left with none, or when a named one would not be in the worktree.
      */
     readonly childWorktreeRepositories: (input: {
       readonly projectId: ProjectId;
       readonly parentWorktreePath: string | null;
+      readonly repositories?: ReadonlyArray<{ readonly path: string }> | undefined;
     }) => Effect.Effect<ReadonlyArray<{ readonly path: string }> | undefined, TaskFolderError>;
     /**
      * A person's worktree request runs in the folder when the project is a plain folder with no
@@ -629,6 +636,18 @@ const make = Effect.gen(function* () {
       Effect.map((isRepository) => !isRepository),
       Effect.orElseSucceed(() => false),
     );
+  });
+
+  const isPlainFolderProject: ThreadLaunchService["Service"]["isPlainFolderProject"] = Effect.fn(
+    "ThreadLaunchService.isPlainFolderProject",
+  )(function* (projectId) {
+    if (yield* isNonGitProject(projectId)) return true;
+    // Git also finds a repository around the folder. A folder with no repositories in it is a part
+    // of that one, and its worktree is a checkout of it.
+    const plan = yield* taskFolders
+      .plan({ projectId, repositories: [] })
+      .pipe(Effect.orElseSucceed(() => null));
+    return plan !== null && !plan.projectIsRepository && plan.trackedRepositories.length > 0;
   });
 
   /**
@@ -2097,8 +2116,60 @@ const make = Effect.gen(function* () {
       return yield* new ThreadLaunchBaseRefRequiredError();
     });
 
+  /**
+   * A plan leaves out a chosen repository that has nothing to check out. The composer shows a
+   * person what they get; an agent that named one hears here that its child would go without it.
+   */
+  const requireNamedRepositories = Effect.fn("ThreadLaunchService.requireNamedRepositories")(
+    function* (
+      projectId: ProjectId,
+      named: ReadonlyArray<{ readonly path: string }>,
+      plan: TaskFolders.TaskFolderPlan | null,
+    ) {
+      const refuse = (detail: string) =>
+        Effect.fail(new TaskFolderError({ operation: "plan", detail }));
+      const checkouts = [
+        ...(plan?.projectIsRepository === true ? [plan.projectRoot] : []),
+        ...(plan?.repositories ?? []).map((repository) => repository.path),
+      ];
+      for (const requested of named) {
+        const folder = path.resolve(requested.path);
+        if (checkouts.includes(folder)) continue;
+        const hasCommit = yield* git
+          .hasCommit({ cwd: folder, refName: "HEAD" })
+          .pipe(Effect.orElseSucceed(() => true));
+        if (!hasCommit)
+          return yield* refuse(
+            `"${requested.path}" has no commit yet, so it cannot get a worktree.`,
+          );
+        // A submodule comes with the worktree of the repository that holds it.
+        if (!checkouts.some((checkout) => isWithinRoot(path, folder, checkout)))
+          return yield* refuse(
+            `"${requested.path}" is a submodule of a repository the worktree does not hold.`,
+          );
+      }
+      // A layout command makes its own checkouts. No plan means one checkout of the project.
+      const holdsCheckout =
+        checkouts.length > 0 ||
+        (plan === null ? !(yield* isNonGitProject(projectId)) : plan.laysOutFolder);
+      if (!holdsCheckout)
+        return yield* refuse(
+          "The project folder has no repository of its own, and `repositories` names none that can get a worktree.",
+        );
+    },
+  );
+
   const childWorktreeRepositories: ThreadLaunchService["Service"]["childWorktreeRepositories"] =
     Effect.fn("ThreadLaunchService.childWorktreeRepositories")(function* (input) {
+      const { projectId, repositories: named } = input;
+      if (named !== undefined) {
+        yield* requireNamedRepositories(
+          projectId,
+          named,
+          yield* taskFolders.plan({ projectId, repositories: named }),
+        );
+        return named;
+      }
       const parentFolder =
         input.parentWorktreePath === null
           ? null
@@ -2108,12 +2179,14 @@ const make = Effect.gen(function* () {
           path: repository.repositoryPath,
         }));
         yield* TaskFolders.requireSomeRepository(
-          yield* taskFolders.plan({ projectId: input.projectId, repositories }),
+          yield* taskFolders.plan({ projectId, repositories }),
         );
         return repositories;
       }
-      // delegate_task cannot name repositories, so the agent cannot choose them for its child.
-      const plan = yield* taskFolders.plan({ projectId: input.projectId, uncapped: true });
+      const plan = yield* taskFolders.plan({ projectId, uncapped: true });
+      // The project's own repository is what a child works on. Nested ones can be large, so it gets
+      // only those its agent names. A plain folder has none of its own, so there it gets them all.
+      if (plan?.projectIsRepository === true) return [];
       yield* TaskFolders.requireSomeRepository(plan);
       // Past the cap, the launch's own default selection would take none of them. A layout
       // command picks its own checkouts from an empty selection, so it keeps that.
@@ -2128,6 +2201,7 @@ const make = Effect.gen(function* () {
     launch,
     checkWorktreeBase,
     isNonGitProject,
+    isPlainFolderProject,
     childWorktreeRepositories,
     resolveClientWorkspaceStrategy,
     retryPreparation,

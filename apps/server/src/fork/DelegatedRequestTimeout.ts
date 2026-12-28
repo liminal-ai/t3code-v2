@@ -6,7 +6,6 @@
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import {
   CommandId,
-  MessageId,
   type RunId,
   type RuntimeRequestId,
   type ThreadId,
@@ -40,6 +39,7 @@ import * as Stream from "effect/Stream";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { forkParked } from "../serverActivation.ts";
+import { approvalWakeMessageId, wakeKey } from "./delegatedApprovalWake.ts";
 
 const REQUEST_DEADLINE = Duration.minutes(10);
 const SWEEP_INTERVAL = "1 minute";
@@ -133,12 +133,6 @@ const timeoutCommandId = (request: OrchestrationV2RuntimeRequest) =>
   CommandId.make(
     `server:fork-delegated-request-timeout:${request.id}:${request.responseCapability.type}`,
   );
-
-const wakeKey = (parentThreadId: ThreadId, requestId: RuntimeRequestId) =>
-  `${parentThreadId}:${requestId}`;
-
-export const approvalWakeMessageId = (parentThreadId: ThreadId, requestId: RuntimeRequestId) =>
-  MessageId.make(`message:fork-delegated-approval:${wakeKey(parentThreadId, requestId)}`);
 
 const KIND_WORDS: Record<ProviderRequestKind, string> = {
   command: "a command",

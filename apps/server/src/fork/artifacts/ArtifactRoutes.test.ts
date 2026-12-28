@@ -24,6 +24,7 @@ import {
   PNG_BYTES,
   SECRET_MARKER,
   TRIP_SITE_FILES,
+  layerWithoutBirthtimes,
   makeArtifactStackLayer,
   seedTripLibrary,
   serveForTest,
@@ -947,6 +948,66 @@ describe("artifact HTTP routes", () => {
         expect(yield* h.read(`${siteBase}/secret.json`)).toEqual([404, "Not Found"]);
       }),
     ),
+  );
+
+  it.effect(
+    "a grant to an untracked file or site ends with it when birth times do not differ",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* harness;
+        const fs = yield* FileSystem.FileSystem;
+        const page = `${h.library.projectDir}/inbox/drop.html`;
+        const site = `${h.library.projectDir}/inbox/site`;
+        const write = Effect.fn("write")(function* (text: string) {
+          yield* fs.makeDirectory(site, { recursive: true });
+          yield* fs.writeFileString(`${site}/index.html`, text);
+          yield* fs.writeFileString(page, text);
+        });
+        for (let round = 0; round < 5; round++) {
+          yield* write("first");
+          const grants = [yield* h.grantFor("inbox/drop.html"), yield* h.grantFor("inbox/site")];
+          yield* write("edited");
+          for (const grant of grants) expect(yield* h.read(grant)).toEqual([200, "edited"]);
+
+          yield* fs.remove(page);
+          yield* fs.remove(site, { recursive: true });
+          yield* write("replacement");
+          for (const grant of grants) expect(yield* h.read(grant)).toEqual([404, "Not Found"]);
+        }
+      }).pipe(Effect.provide(makeArtifactStackLayer({ platform: layerWithoutBirthtimes }))),
+  );
+
+  it.effect(
+    "a zip grant to an untracked site never serves the artifact archived from its path",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const h = yield* harness;
+          const fs = yield* FileSystem.FileSystem;
+          const service = yield* ArtifactService;
+          const delivery = yield* ArtifactDelivery;
+          const siteFiles = [{ relativePath: "index.html", content: "archived" }];
+          const { key } = yield* service.create({
+            projectId: FAMILY,
+            path: "inbox/site",
+            siteFiles,
+            actor: PATRICK,
+          });
+          yield* service.archive({ projectId: FAMILY, key, actor: PATRICK });
+
+          const site = `${h.library.projectDir}/inbox/site`;
+          yield* fs.makeDirectory(site, { recursive: true });
+          yield* fs.writeFileString(`${site}/index.html`, "untracked");
+          const target = yield* service.resolveArtifactTarget({
+            projectId: FAMILY,
+            path: "inbox/site",
+          });
+          const grant = yield* delivery.issueTargetGrant(target, { download: true });
+          expect((yield* h.request("GET", grant.relativeUrl)).status).toBe(200);
+          yield* fs.remove(`${site}/index.html`);
+          expect(yield* h.read(grant.relativeUrl)).toEqual([404, "Not Found"]);
+        }),
+      ),
   );
 
   it.effect(

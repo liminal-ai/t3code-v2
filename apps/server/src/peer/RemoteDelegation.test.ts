@@ -815,6 +815,21 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
         ),
       ),
     ),
+    // A folder that exists is stored too, so the real launch checks read its repositories.
+    Layer.provide(
+      workspaceRoot === undefined
+        ? Layer.empty
+        : Layer.effectDiscard(
+            Effect.flatMap(ProjectService.ProjectService, (real) =>
+              real.create({
+                commandId: CommandId.make("command:box-project"),
+                projectId: boxProject,
+                title: "app",
+                workspaceRoot,
+              }),
+            ).pipe(Effect.orDie),
+          ),
+    ),
     Layer.provide(layerBoxSupport),
     Layer.provide(layerBoxCore),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -2751,21 +2766,25 @@ it.effect("delegations stay in the peer project root unless worktree isolation i
       const repo = yield* fileSystem.makeTempDirectoryScoped({
         prefix: "t3-remote-delegation-repo-",
       });
-      const runGit = (args: ReadonlyArray<string>) =>
-        spawner
-          .exitCode(ChildProcess.make("git", [...args], { cwd: repo }))
-          .pipe(Effect.tap((code) => Effect.sync(() => expect(code).toBe(0))));
-      yield* runGit(["init", "-b", "main"]);
-      yield* runGit([
-        "-c",
-        "user.email=test@example.com",
-        "-c",
-        "user.name=Test",
-        "commit",
-        "--allow-empty",
-        "-m",
-        "init",
-      ]);
+      const nested = `${yield* fileSystem.realPath(repo)}/nested`;
+      yield* fileSystem.makeDirectory(nested);
+      for (const cwd of [repo, nested]) {
+        const runGit = (args: ReadonlyArray<string>) =>
+          spawner
+            .exitCode(ChildProcess.make("git", [...args], { cwd }))
+            .pipe(Effect.tap((code) => Effect.sync(() => expect(code).toBe(0))));
+        yield* runGit(["init", "-b", "main"]);
+        yield* runGit([
+          "-c",
+          "user.email=test@example.com",
+          "-c",
+          "user.name=Test",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "init",
+        ]);
+      }
       // The peer defaults new threads to worktrees, which a task without worktree isolation must not inherit.
       const { thread, a } = yield* setupDelegation({
         box: { defaultThreadEnvMode: "worktree", workspaceRoot: repo },
@@ -2800,10 +2819,102 @@ it.effect("delegations stay in the peer project root unless worktree isolation i
         clientRequestId: "worktree",
       });
       expect(worktree.isError, JSON.stringify(worktree.content)).toBe(false);
+      // The peer's project is a repository, so a task that names none gets no nested one.
       expect((yield* Ref.get(thread.launchedWith))?.workspaceStrategy).toMatchObject({
         type: "worktree",
         startFromOrigin: true,
+        repositories: [],
       });
+
+      const named = yield* a.call("delegate_task", {
+        task: "Edit the nested repository in a separate worktree.",
+        target,
+        isolation: "worktree",
+        repositories: [{ path: nested }],
+        clientRequestId: "worktree-nested",
+      });
+      expect(named.isError, JSON.stringify(named.content)).toBe(false);
+      const namedStrategy = (yield* Ref.get(thread.launchedWith))?.workspaceStrategy;
+      expect(namedStrategy).toMatchObject({
+        type: "worktree",
+        startFromOrigin: true,
+        repositories: [{ path: nested }],
+      });
+      expect(namedStrategy).not.toHaveProperty("discoveredOptional");
+
+      const launchedLast = yield* Ref.get(thread.launched);
+      const unknown = yield* a.call("delegate_task", {
+        task: "Edit a repository the peer's project does not have.",
+        target,
+        isolation: "worktree",
+        repositories: [{ path: "/home/me/app/nested" }],
+        clientRequestId: "worktree-unknown",
+      });
+      expect(unknown.isError).toBe(true);
+      expect(JSON.stringify(unknown.content)).toContain("is not a tracked folder of project");
+      expect(yield* Ref.get(thread.launched)).toBe(launchedLast);
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
+);
+
+it.effect("a linked task that would hold no repository of a plain peer project is refused", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const folder = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-remote-delegation-plain-" }),
+      );
+      const runGit = (cwd: string, args: ReadonlyArray<string>) =>
+        spawner
+          .exitCode(ChildProcess.make("git", [...args], { cwd }))
+          .pipe(Effect.tap((code) => Effect.sync(() => expect(code).toBe(0))));
+      for (const name of ["api", "web", "unborn"]) {
+        yield* fileSystem.makeDirectory(`${folder}/${name}`);
+        yield* runGit(`${folder}/${name}`, ["init", "-b", "main"]);
+      }
+      const identity = ["-c", "user.email=test@example.com", "-c", "user.name=Test"];
+      for (const name of ["api", "web"])
+        yield* runGit(`${folder}/${name}`, [...identity, "commit", "--allow-empty", "-m", "init"]);
+
+      const { thread, a } = yield* setupDelegation({ box: { workspaceRoot: folder } });
+      const delegate = (name: string, repositories: ReadonlyArray<{ readonly path: string }>) =>
+        a.call("delegate_task", {
+          task: "Edit in a separate worktree.",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          isolation: "worktree",
+          repositories,
+          clientRequestId: name,
+        });
+
+      for (const [name, repositories, reason] of [
+        ["none", [], "names none that can get a worktree"],
+        [
+          "unborn",
+          [{ path: `${folder}/api` }, { path: `${folder}/unborn` }],
+          "has no commit yet, so it cannot get a worktree",
+        ],
+      ] as const) {
+        const refused = yield* delegate(name, repositories);
+        expect(refused.isError, name).toBe(true);
+        expect(JSON.stringify(refused.content), name).toContain(reason);
+        expect(JSON.stringify(refused.content), name).toContain("No thread was created.");
+        expect(yield* Ref.get(thread.launched), name).toBeNull();
+      }
+
+      const named = yield* delegate("named", [{ path: `${folder}/web` }]);
+      expect(named.isError, JSON.stringify(named.content)).toBe(false);
+      const strategy = (yield* Ref.get(thread.launchedWith))?.workspaceStrategy;
+      expect(strategy).toMatchObject({
+        type: "worktree",
+        repositories: [{ path: `${folder}/web` }],
+      });
+      // The agent named it, so the peer must not leave it out when its checkout fails.
+      expect(strategy).not.toHaveProperty("discoveredOptional");
     }),
   ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
 );

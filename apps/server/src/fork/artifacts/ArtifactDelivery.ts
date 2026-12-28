@@ -28,7 +28,12 @@ import {
   parseArchiveStoragePath,
   toStorageError,
 } from "./ArtifactPaths.ts";
-import { ArtifactIdentity, ArtifactService, type ArtifactTarget } from "./ArtifactService.ts";
+import {
+  ArtifactGrantIdentity,
+  ArtifactService,
+  type ArtifactIdentity,
+  type ArtifactTarget,
+} from "./ArtifactService.ts";
 import { ArtifactSigner } from "./ArtifactSigner.ts";
 import { createZipBuffer, type ZipEntry } from "./ArtifactZip.ts";
 
@@ -42,7 +47,7 @@ const MAX_GRANT_TTL_MS = 60 * 60 * 1000;
 const GrantFields = {
   projectId: ProjectId,
   entryFileName: Schema.String,
-  identity: ArtifactIdentity,
+  identity: ArtifactGrantIdentity,
   revision: Schema.optionalKey(Schema.String),
   download: Schema.optionalKey(Schema.Boolean),
   expiresAt: Schema.Finite,
@@ -265,10 +270,11 @@ const make = Effect.gen(function* () {
     target: ArtifactTarget,
     options: ArtifactGrantOptions = {},
   ) {
-    const expiresAtMs = (yield* Clock.currentTimeMillis) + clampTtl(options.ttlMs);
+    const ttlMs = clampTtl(options.ttlMs);
+    const expiresAtMs = (yield* Clock.currentTimeMillis) + ttlMs;
     const shared = {
       projectId: target.projectId,
-      identity: target.identity,
+      identity: yield* service.grantIdentity(target, ttlMs),
       ...(target.source.type === "revision" ? { revision: target.source.revision } : {}),
       ...(options.download === true ? { download: true } : {}),
       expiresAt: expiresAtMs,
@@ -338,10 +344,9 @@ const make = Effect.gen(function* () {
     revision: string | undefined,
   ) {
     if (revision === undefined) {
-      return yield* service.exportSiteZip(
-        projectId,
-        "artifactId" in identity ? identity.artifactId : artifactPath,
-      );
+      return yield* "artifactId" in identity
+        ? service.exportSiteZip(projectId, identity.artifactId)
+        : service.exportSiteZip(projectId, `path:${artifactPath}`, { untracked: true });
     }
     const dir = yield* projectDir(projectId);
     const root = baseNameOf(artifactPath);
@@ -411,9 +416,16 @@ const make = Effect.gen(function* () {
         grant.siteRootRelativePath,
         grant.identity,
         grant.revision,
+      ).pipe(
+        Effect.asSome,
+        Effect.catchIf(
+          (error) => error.code === "not_found",
+          () => Effect.succeedNone,
+        ),
       );
+      if (Option.isNone(zip)) return null;
       return {
-        bytes: zip.bytes,
+        bytes: zip.value.bytes,
         mimeType: "application/zip",
         fileName: grant.entryFileName,
         download: true,
