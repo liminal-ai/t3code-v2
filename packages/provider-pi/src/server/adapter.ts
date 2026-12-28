@@ -363,6 +363,8 @@ interface ActivePiTurn {
   rejectedPromptFailure: ReturnType<typeof makeProviderFailure> | null;
   /** Steers Pi queued in send order; it reads them at a step boundary, after running tools return. */
   readonly unreadSteers: Array<MessageId>;
+  /** Steers reported pending for a compaction, which Pi has not acknowledged since. */
+  readonly heldSteers: Set<MessageId>;
   stopTreeRefs?: PiTurnTreeRefs | null;
   /** The provider/model Pi reported on its latest assistant message. */
   reportedModel?: string;
@@ -811,6 +813,11 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           status,
           ...(atPromptStart ? { atPromptStart: true } : {}),
         });
+
+      const holdSteer = (turn: ActivePiTurn, messageId: MessageId) => {
+        turn.heldSteers.add(messageId);
+        return emitSteerStatus(turn, messageId, "pending");
+      };
 
       const updateProviderSession =
         /* Provider events include streaming deltas; avoid a span for each update. */
@@ -2334,6 +2341,12 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             interrupted || closed ? "cancelled" : "completed",
           );
         }
+        // Stop drops a held steer. After any other end it stays pending, so the orchestrator can
+        // send it again.
+        if (turn.interrupted) {
+          for (const messageId of turn.heldSteers)
+            yield* emitSteerStatus(turn, messageId, "cancelled");
+        }
         const treeRefs =
           turn.stopTreeRefs !== undefined
             ? turn.stopTreeRefs
@@ -3017,7 +3030,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             ) {
               heldPrompts.splice(rejectedHeldCount++, 0, pendingPrompt);
               if (pendingPrompt.steer !== undefined)
-                yield* emitSteerStatus(responseTurn, pendingPrompt.steer.messageId, "pending");
+                yield* holdSteer(responseTurn, pendingPrompt.steer.messageId);
               return;
             }
             const disposition = recordString(event["data"], "disposition");
@@ -3044,6 +3057,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             if (event["success"] === true) {
               if (pendingPrompt?.steer !== undefined && responseTurn !== null) {
                 const queued = disposition === "queued";
+                responseTurn.heldSteers.delete(pendingPrompt.steer.messageId);
                 if (queued) responseTurn.unreadSteers.push(pendingPrompt.steer.messageId);
                 yield* emitSteerStatus(
                   responseTurn,
@@ -4451,6 +4465,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               failure: null,
               rejectedPromptFailure: null,
               unreadSteers: [],
+              heldSteers: new Set(),
             };
             // Lock only install/send/start events; correlated setup must leave the pump free for dialogs.
             while (true) {
@@ -4588,8 +4603,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
                   });
                 } else if (payload !== null) {
                   // Only this process holds the prompt until the compaction ends.
-                  if (nativeCompacting)
-                    yield* emitSteerStatus(turn, steerInput.message.messageId, "pending");
+                  if (nativeCompacting) yield* holdSteer(turn, steerInput.message.messageId);
                   yield* sendPrompt({
                     providerTurnId: turn.providerTurn.id,
                     kind: "steer",

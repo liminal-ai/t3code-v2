@@ -64,4 +64,50 @@ describe("Fork: an approval wake the parent never read is not an owed result", (
       }),
     );
   });
+
+  it.effect("leaves nothing to recover when Stop cuts the Pi compaction that held it", () => {
+    const parent = Thread.ref("approval-wake-pi-parent");
+    const unreadSteerThreads: Array<ReadonlyArray<ThreadId>> = [];
+    const piStory = Story.make({
+      name: "delegated-approval-wake-pi",
+      continueThreadsAfterServerUpdate: false,
+      providers: { pi: { driver: "pi" } },
+      wrapProjectionStore: (store) => ({
+        ...store,
+        getRecoveryThreadIds: (kind) =>
+          store
+            .getRecoveryThreadIds(kind)
+            .pipe(
+              Effect.tap((threadIds) =>
+                Effect.sync(() => kind === "unread-steers" && unreadSteerThreads.push(threadIds)),
+              ),
+            ),
+      }),
+    });
+    return piStory(
+      Story.runningTurn(parent, "delegate the cleanup"),
+      Story.when(approvalWake(parent)),
+      Story.call(Provider.steerTurn, { threadId: parent, text: /permission prompt/ }),
+      Story.succeed(Provider.steerTurn),
+      // The receipts the Pi adapter sends for a steer it holds while Pi compacts.
+      Story.emit(Provider.steerUpdated(parent, { status: "pending" })),
+      Story.when(Thread.stop(parent)),
+      Story.call(Provider.interruptTurn, { threadId: parent }),
+      Story.succeed(Provider.interruptTurn),
+      Story.emit(Provider.noWait(Provider.steerUpdated(parent, { status: "cancelled" }))),
+      Story.emit(Provider.turnInterrupted(parent)),
+      Story.reconcile("startup"),
+      Story.projection(parent, (p) => {
+        assert.deepEqual(
+          p.runs.map((run) => run.status),
+          ["interrupted"],
+        );
+        assert.deepEqual(
+          p.turnItems.flatMap((item) => (item.type === "notification" ? [item.status] : [])),
+          ["cancelled"],
+        );
+        assert.deepEqual(unreadSteerThreads, [[]]);
+      }),
+    );
+  });
 });
