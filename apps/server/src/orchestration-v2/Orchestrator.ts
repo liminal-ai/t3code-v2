@@ -20489,11 +20489,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   }, withCommandMetrics);
 
+  // A Boat box stays with its worktree, so no thread leaves one while the box is there. A thread
+  // that then leaves is no longer a Boat thread.
+  const leaveBoatWorktree = Effect.fn("Orchestrator.leaveBoatWorktree")(function* (
+    boatService: BoatService.BoatService["Service"],
+    command: Extract<
+      DispatchCommand,
+      { readonly type: "thread.workspace.move" | "thread.metadata.update" }
+    >,
+    dispatch: ReturnType<typeof dispatchCommandWithReceipt>,
+  ) {
+    const from = (yield* findThread(command.threadId))?.worktreePath ?? null;
+    if (from === null || command.worktreePath === from) return yield* dispatch;
+    const hold = yield* boatService.moveHold(from);
+    if (hold !== null) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: hold,
+      });
+    }
+    return yield* dispatch.pipe(
+      Effect.tap(() =>
+        boatService
+          .unbind(command.threadId, { keepUnstarted: command.type === "thread.metadata.update" })
+          .pipe(Effect.ignore({ log: true })),
+      ),
+      Effect.uninterruptible,
+    );
+  });
+
   // Before releasing the thread lock, an accepted Stop must invalidate waiting retries, and a
   // committed move must drop the launch failure of the workspace it left.
   const dispatchWithReceiptEffect: typeof dispatchCommandWithReceipt = (...args) => {
     const [command] = args;
-    const dispatch = dispatchCommandWithReceipt(...args);
+    const accepted = dispatchCommandWithReceipt(...args);
+    const dispatch =
+      boat !== undefined &&
+      (command.type === "thread.workspace.move" || command.type === "thread.metadata.update") &&
+      command.worktreePath !== undefined
+        ? leaveBoatWorktree(boat, command, accepted)
+        : accepted;
     if (command.type !== "thread.stop" && command.type !== "thread.workspace.move") return dispatch;
     return dispatch.pipe(
       Effect.tap((result) => {

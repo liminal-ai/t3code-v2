@@ -90,6 +90,15 @@ export const boatFailureReason = (stderr: string): string =>
 const clamp = (text: string) =>
   text.length > ERROR_MAX_LENGTH ? `…${text.slice(-ERROR_MAX_LENGTH)}` : text;
 
+/**
+ * The exit code tells a refusal of this repo from a full account or a clash, whatever the words. It
+ * gets its own line after several, because the last is often a command to copy.
+ */
+const withExitCode = (said: string, exitCode: number) =>
+  new RegExp(`\\bexit(?: code)? ${exitCode}\\b`, "i").test(said)
+    ? said
+    : `${said}${said.includes("\n") ? "\n" : " "}(exit ${exitCode})`;
+
 /** A project's folder is a main checkout, which only its new linked worktree gets past. */
 const refusesOnlyTheMainCheckout = (refused: string) =>
   /main checkout|linked worktree/i.test(refused) && !/not approved/i.test(refused);
@@ -196,7 +205,7 @@ const make = Effect.gen(function* () {
       input.onNote === undefined ? output.stderr.trim() : boatFailureReason(output.stderr);
     return yield* new BoatError({
       reason: boatErrorReason(exitCode),
-      message: clamp(said) || `lim-boat ${input.args[0]} failed with exit ${exitCode}.`,
+      message: withExitCode(clamp(said) || `lim-boat ${input.args[0]} failed`, exitCode),
       exitCode,
     });
   });

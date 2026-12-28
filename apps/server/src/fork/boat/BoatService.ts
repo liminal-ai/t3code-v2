@@ -6,6 +6,7 @@
  */
 import { type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
+  BOAT_NEVER_STARTED,
   type BoatActionResult,
   type BoatAvailability,
   type BoatBinding,
@@ -70,14 +71,22 @@ export class BoatService extends Context.Service<
     readonly turnGuidance: (threadId: ThreadId) => Effect.Effect<string | undefined, BoatError>;
     /** Why this worktree must stay: a Boat thread's box still holds its work, or may. */
     readonly worktreeHold: (worktreePath: string) => Effect.Effect<string | null>;
+    /** Why no thread may leave this worktree: its box would stay behind, with nobody to see it. */
+    readonly moveHold: (worktreePath: string) => Effect.Effect<string | null>;
+    /**
+     * Ends a Boat thread that has left its worktree, so it is not told of the old box elsewhere. A
+     * cancelled launch leaves its worktree too, and its retry still needs the choice of Boat, so
+     * `keepUnstarted` spares a thread that never had a box.
+     */
+    readonly unbind: (
+      threadId: ThreadId,
+      options: { readonly keepUnstarted: boolean },
+    ) => Effect.Effect<void, BoatError>;
   }
 >()("t3/fork/boat/BoatService") {}
 
 const refusal = (reason: BoatError["reason"], message: string) =>
   new BoatError({ reason, message, exitCode: null });
-
-const BOAT_NEVER_STARTED =
-  "This thread's Boat box never started, and its work will not run on this machine instead. Retry the start from the thread's details, then send your message again.";
 
 const make = Effect.gen(function* () {
   const cli = yield* BoatCli.BoatCli;
@@ -119,6 +128,25 @@ const make = Effect.gen(function* () {
       FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
     `.pipe(Effect.mapError(storeFailure));
     return row?.worktreePath ?? null;
+  });
+
+  /** Side chats and subagents live inside another thread, so they keep no box in view. */
+  const isLastInWorktree = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const [row] = yield* sql<{ readonly others: number }>`
+      SELECT COUNT(other.thread_id) AS "others"
+      FROM orchestration_v2_projection_threads t
+      LEFT JOIN orchestration_v2_projection_threads other
+        ON other.thread_id <> t.thread_id
+        AND other.archived_at IS NULL AND other.deleted_at IS NULL
+        AND CASE WHEN json_valid(other.payload_json) THEN
+          json_extract(other.payload_json, '$.worktreePath') = json_extract(t.payload_json, '$.worktreePath')
+          AND json_extract(other.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+          AND json_extract(other.payload_json, '$.lineage.sideChat') IS NOT 1
+        END
+      WHERE t.thread_id = ${threadId} AND t.archived_at IS NULL AND t.deleted_at IS NULL
+      GROUP BY t.thread_id
+    `.pipe(Effect.mapError(storeFailure));
+    return row?.others === 0;
   });
 
   /** The Boat thread that holds this thread's box, itself or the one it shares a worktree with. */
@@ -214,6 +242,7 @@ const make = Effect.gen(function* () {
     const resolved = yield* resolve(threadId);
     if (resolved === undefined) return NOT_A_BOAT_THREAD;
     const { boatThreadId, bound } = resolved;
+    const lastInWorktree = yield* isLastInWorktree(threadId);
     return yield* Effect.gen(function* () {
       const worktreePath = yield* worktreeOf(boatThreadId);
       const status = yield* cli.status({ threadId: boatThreadId, worktreePath });
@@ -227,6 +256,7 @@ const make = Effect.gen(function* () {
         // A box in the making is not listed yet, and must not read as one that never started.
         starting: starting.has(boatThreadId),
         shared: boatThreadId !== threadId,
+        lastInWorktree,
       })),
     );
   });
@@ -242,6 +272,27 @@ const make = Effect.gen(function* () {
       run({ threadId: boatThreadId, worktreePath }),
     );
     return { output, view: yield* threadView(threadId) } satisfies BoatActionResult;
+  });
+
+  /** The box of a Boat thread whose checkout `matches` this folder, or null when there is none. */
+  const heldBox = Effect.fnUntraced(function* (
+    folder: string,
+    matches: (checkout: string, root: string) => boolean,
+  ) {
+    const realPath = (target: string) =>
+      fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => path.resolve(target)));
+    const bound = yield* bindings;
+    if (bound.length === 0) return null;
+    const root = yield* realPath(folder);
+    for (const { threadId, worktreePath: recorded } of bound) {
+      const checkout = yield* realPath(recorded);
+      if (!matches(checkout, root)) continue;
+      if (!(yield* fileSystem.exists(checkout))) continue;
+      if (starting.has(threadId)) return "starting" as const;
+      const { box, state } = yield* cli.status({ threadId, worktreePath: checkout });
+      if (box !== null) return { box, stopped: state === "stopped" || state === "stopping" };
+    }
+    return null;
   });
 
   return BoatService.of({
@@ -282,24 +333,15 @@ const make = Effect.gen(function* () {
     }),
     worktreeHold: Effect.fn("BoatService.worktreeHold")(
       function* (worktreePath) {
-        const realPath = (target: string) =>
-          fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => path.resolve(target)));
-        const bound = yield* bindings;
-        if (bound.length === 0) return null;
-        const root = yield* realPath(worktreePath);
-        for (const { threadId, worktreePath: recorded } of bound) {
-          const checkout = yield* realPath(recorded);
-          if (!isWithinRoot(path, checkout, root)) continue;
-          if (!(yield* fileSystem.exists(checkout))) continue;
-          if (starting.has(threadId)) return "Its Boat box is starting.";
-          const { box, state } = yield* cli.status({ threadId, worktreePath: checkout });
-          if (box === null) continue;
-          // Boxes also stop by themselves, so a stopped one can still hold results.
-          return state === "stopped" || state === "stopping"
-            ? `Boat box ${box} of this worktree is stopped with its disk kept, and may still hold results that were not returned here. To get them, run \`lim-boat start\` and then \`lim-boat finish\` in the worktree. Once you need nothing from the box, \`lim-boat finish --discard\` there deletes it for good, and the worktree can go.`
-            : `Boat box ${box} is running for this worktree. Run \`lim-boat finish\` in the worktree to return the box's results and stop it. Once you need nothing from the box, \`lim-boat finish --discard\` there deletes it for good, and the worktree can go.`;
-        }
-        return null;
+        const held = yield* heldBox(worktreePath, (checkout, root) =>
+          isWithinRoot(path, checkout, root),
+        );
+        if (held === null) return null;
+        if (held === "starting") return "Its Boat box is starting.";
+        // Boxes also stop by themselves, so a stopped one can still hold results.
+        return held.stopped
+          ? `Boat box ${held.box} of this worktree is stopped with its disk kept, and may still hold results that were not returned here. To get them, run \`lim-boat start\` and then \`lim-boat finish\` in the worktree. Once you need nothing from the box, \`lim-boat finish --discard\` there deletes it for good, and the worktree can go.`
+          : `Boat box ${held.box} is running for this worktree. Run \`lim-boat finish\` in the worktree to return the box's results and stop it. Once you need nothing from the box, \`lim-boat finish --discard\` there deletes it for good, and the worktree can go.`;
       },
       Effect.catch((cause) =>
         Effect.succeed(
@@ -307,6 +349,26 @@ const make = Effect.gen(function* () {
         ),
       ),
     ),
+    moveHold: Effect.fn("BoatService.moveHold")(
+      function* (worktreePath) {
+        const held = yield* heldBox(worktreePath, (checkout, root) => checkout === root);
+        if (held === null) return null;
+        if (held === "starting") return "This thread cannot move while its Boat box is starting.";
+        return `This thread cannot move, because Boat box ${held.box} belongs to its current worktree and may still hold results. ${
+          held.stopped ? "Run `lim-boat start` and then `lim-boat finish`" : "Run `lim-boat finish`"
+        } in the worktree to get them. Once no thread needs the box, \`lim-boat finish --discard\` there deletes it for good, and the thread can move.`;
+      },
+      Effect.catch((cause) =>
+        Effect.succeed(
+          `This thread cannot move, because T3 could not check its worktree for a Boat box: ${cause.message}`,
+        ),
+      ),
+    ),
+    unbind: Effect.fn("BoatService.unbind")(function* (threadId, { keepUnstarted }) {
+      const bound = yield* stored(threadId);
+      if (bound === undefined || (keepUnstarted && bound.boxId === undefined)) return;
+      yield* store.remove(owner(threadId), "boat").pipe(Effect.mapError(storeFailure));
+    }),
   });
 });
 

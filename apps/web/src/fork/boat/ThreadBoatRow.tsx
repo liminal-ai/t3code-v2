@@ -2,7 +2,7 @@
 import {
   BOAT_ACTION_SCOPE,
   BOAT_DISCARD_NOTE,
-  BOAT_NOT_RETURNED_NOTE,
+  BOAT_INCOMPLETE_NOTE,
   BOAT_PHASE_LABELS,
   BOAT_STOPPED_NOTE,
   boatPhaseIsStopped,
@@ -143,7 +143,7 @@ function BoatBoxControls(props: {
           {up ? (
             <>
               <Button size="xs" variant="outline" disabled={disabled} onClick={() => act.extend()}>
-                {running === "extend" ? "Extending…" : "Extend +2h"}
+                {running === "extend" ? "Setting…" : "Set 2h left"}
               </Button>
               <Button size="xs" variant="outline" disabled={disabled} onClick={() => act.back()}>
                 {running === "back" ? "Returning…" : "Return results"}
@@ -155,7 +155,7 @@ function BoatBoxControls(props: {
           ) : null}
         </div>
       ) : null}
-      {boat.notReturned ? <BoatNote>{BOAT_NOT_RETURNED_NOTE}</BoatNote> : null}
+      {boat.incomplete ? <BoatNote>{BOAT_INCOMPLETE_NOTE}</BoatNote> : null}
       {boat.error ? <BoatSaid tone="error">{boat.error}</BoatSaid> : null}
       {boat.output ? <BoatSaid tone="note">{boat.output}</BoatSaid> : null}
     </div>

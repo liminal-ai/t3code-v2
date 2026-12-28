@@ -1,7 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import {
   BOAT_DISCARD_NOTE,
-  BOAT_NOT_RETURNED_NOTE,
+  BOAT_INCOMPLETE_NOTE,
   BOAT_STOPPED_NOTE,
   boatPhaseIsStopped,
 } from "@t3tools/client-runtime/fork/boat";
@@ -90,7 +90,7 @@ function BoatArchiveDialog({ question }: { readonly question: Question }) {
               </BoatNote>
             ) : null}
             {gone ? null : <BoatNote>{BOAT_DISCARD_NOTE}</BoatNote>}
-            {boat.notReturned ? <p className="text-sm">{BOAT_NOT_RETURNED_NOTE}</p> : null}
+            {boat.incomplete ? <p className="text-sm">{BOAT_INCOMPLETE_NOTE}</p> : null}
             {boat.error ? <BoatSaid tone="error">{boat.error}</BoatSaid> : null}
           </div>
         </DialogPanel>

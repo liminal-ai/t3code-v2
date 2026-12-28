@@ -1,6 +1,7 @@
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
+  BOAT_NEVER_STARTED,
   type BoatActionResult,
   BoatError,
   type BoatProjectPreflight,
@@ -32,6 +33,7 @@ import {
   ENVIRONMENT_ID,
   installFakeEnvironment,
   PROJECT_ID,
+  rejectPendingCommand,
   threadWithHistory,
   type FakeDriver,
 } from "../../../test/fakeEnvironment";
@@ -84,6 +86,7 @@ const onBoat = (
   ...NOT_A_BOAT_THREAD,
   binding: { enabled: true, templateId: "browser", ...(status?.box ? { boxId: status.box } : {}) },
   status,
+  lastInWorktree: true,
   ...extra,
 });
 
@@ -101,6 +104,7 @@ function installBoat(
     finishError: null as string | null,
     installed,
     preflights: 0,
+    viewOf: undefined as ((threadId: ThreadId) => BoatThreadView) | undefined,
   };
   const act = (name: string, run: () => string) => () =>
     Effect.suspend(() => {
@@ -121,13 +125,18 @@ function installBoat(
         return preflight;
       }),
     ),
-    answerRpc(M.getThreadStatus, () => Effect.sync(() => state.view)),
+    answerRpc(M.getThreadStatus, ({ threadId }: { readonly threadId: ThreadId }) =>
+      Effect.sync(() => state.viewOf?.(threadId) ?? state.view),
+    ),
     answerRpc(
       M.startBox,
       act("start", () => {
         state.view = onBoat(RUNNING);
         return "";
       }),
+    ),
+    answerRpc(M.extendBox, ({ hours }: { readonly hours: number }) =>
+      act(`extend ${hours}`, () => `bx_1 stops by itself in ${hours}h`)(),
     ),
     answerRpc(
       M.finishBox,
@@ -320,12 +329,13 @@ describe("the thread's Boat row", () => {
     using boat = installBoat(onBoat(RUNNING));
     await using _app = await openThread(thread.id);
     await openRow("Running");
-    boat.state.finishError = "process 4242 still runs\nlim-boat: the box is kept";
+    // lim-boat writes the box's files here first, and only then finds what still runs.
+    boat.state.finishError = "files the box changed:\n  M src/a.ts\nlim-boat: bx_1 still runs 4242";
     await userEvent.click(page.getByRole("button", { name: "Finish & stop" }));
-    await expect
-      .element(page.getByRole("alert").getByText(/process 4242 still runs/))
-      .toBeVisible();
+    await expect.element(page.getByRole("alert").getByText(/M src\/a\.ts/)).toBeVisible();
     await expect.element(page.getByText(/box and its worktree both stay/)).toBeVisible();
+    await expect.element(page.getByText(/may already have written files/)).toBeVisible();
+    await expect.element(page.getByText(/not returned/)).not.toBeInTheDocument();
 
     boat.state.finishError = null;
     await userEvent.click(page.getByRole("button", { name: "Finish & stop" }));
@@ -337,6 +347,39 @@ describe("the thread's Boat row", () => {
     await userEvent.click(page.getByRole("button", { name: "Wake box" }));
     await expect.element(page.getByRole("button", { name: "Boat: Running" })).toBeVisible();
     expect(boat.actions).toEqual(["finish", "finish", "start"]);
+  });
+
+  it("sets the time left, and says so, instead of promising two hours more", async () => {
+    const thread = boatThread("thread-time");
+    using _environment = installFakeEnvironment([thread]);
+    using boat = installBoat(onBoat(RUNNING));
+    await using _app = await openThread(thread.id);
+    await openRow("Running");
+    await userEvent.click(page.getByRole("button", { name: "Set 2h left" }));
+    await expect.element(page.getByText("bx_1 stops by itself in 2h")).toBeVisible();
+    expect(boat.actions).toEqual(["extend 2"]);
+  });
+
+  it("drops the refusal of a send once a start has made the box", async () => {
+    const thread = boatThread("thread-recovered");
+    using _environment = installFakeEnvironment([thread], {
+      acceptCommands: true,
+      holdCommand: (command) => command.type === "message.dispatch",
+    });
+    using boat = installBoat(onBoat(NO_BOX));
+    await using _app = await openThread(thread.id);
+    await userEvent.click(page.getByTestId("composer-editor"));
+    await cdp().send("Input.insertText", { text: "Go on" });
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => rejectPendingCommand(BOAT_NEVER_STARTED));
+    const refusal = page.getByRole("alert").getByText(/box never started/);
+    await expect.element(refusal).toBeVisible();
+
+    await openRow("Did not start");
+    await userEvent.click(page.getByRole("button", { name: "Retry start" }));
+    await expect.element(page.getByRole("button", { name: "Boat: Running" })).toBeVisible();
+    await expect.element(refusal).not.toBeInTheDocument();
+    expect(boat.actions).toEqual(["start"]);
   });
 
   it.each([
@@ -430,7 +473,7 @@ describe("archiving a Boat thread", () => {
   it.each([
     ["an ordinary worktree thread", "ordinary", NOT_A_BOAT_THREAD],
     ["a thread whose box was deleted", "discarded", DELETED],
-    ["a thread that shares another's box", "sharing", onBoat(RUNNING, { shared: true })],
+    ["one of two threads on a box", "sharing", onBoat(RUNNING, { lastInWorktree: false })],
   ])("asks nothing for %s", async (_case, name, view) => {
     const thread = boatThread(`thread-${name}`);
     using _environment = installFakeEnvironment([thread], { acceptCommands: true });
@@ -438,6 +481,49 @@ describe("archiving a Boat thread", () => {
     await using _app = await openThread(thread.id);
     await chooseThreadAction(thread.title, "Archive thread");
     await vi.waitFor(() => expect(commands("thread.archive")).toHaveLength(1));
+  });
+});
+
+describe("a box that two threads share", () => {
+  it("is asked about with the last of them, whichever started it", async () => {
+    const owner = boatThread("thread-owner");
+    const second = { ...boatThread("thread-second"), worktreePath: owner.worktreePath };
+    using _environment = installFakeEnvironment([owner, second], { acceptCommands: true });
+    // A delete first ends the thread's sessions, which it reads from here.
+    using _sessions = answerRpc(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, () =>
+      Effect.succeed({ providerSessions: [] }),
+    );
+    using boat = installBoat(onBoat(RUNNING));
+    boat.state.viewOf = (threadId) =>
+      onBoat(RUNNING, {
+        shared: threadId === second.id,
+        lastInWorktree: commands("thread.delete").length > 0,
+      });
+    await using _app = await openThread(owner.id);
+    await chooseThreadAction(owner.title, "Delete");
+    await userEvent.click(page.getByRole("button", { name: "Confirm" }));
+    await vi.waitFor(() => expect(commands("thread.delete")).toHaveLength(1));
+    await expect.element(boatDialog()).not.toBeInTheDocument();
+
+    await chooseThreadAction(second.title, "Archive thread");
+    await expect.element(boatDialog()).toBeVisible();
+    expect(commands("thread.archive")).toEqual([]);
+    await userEvent.click(boatDialog().getByRole("button", { name: /keep box running$/ }));
+    await vi.waitFor(() => expect(commands("thread.archive")).toHaveLength(1));
+    expect(boat.actions).toEqual([]);
+  });
+
+  it("is asked about on a delete even where the worktree cannot go with the thread", async () => {
+    const thread = boatThread("thread-kept-worktree");
+    // An archived thread or a subagent keeps the worktree too, and nobody would see the box there.
+    const other = { ...boatThread("thread-other-use"), worktreePath: thread.worktreePath };
+    using _environment = installFakeEnvironment([thread, other], { acceptCommands: true });
+    using _boat = installBoat(onBoat(RUNNING, { shared: true }));
+    await using _app = await openThread(thread.id);
+    await chooseThreadAction(thread.title, "Delete");
+    await userEvent.click(page.getByRole("button", { name: "Confirm" }));
+    await expect.element(boatDialog()).toBeVisible();
+    expect(commands("thread.delete")).toEqual([]);
   });
 });
 

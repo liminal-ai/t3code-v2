@@ -110,8 +110,9 @@ export const BOAT_STOPPED_NOTE =
   "The box is stopped and Boat keeps its disk. It may still hold results that were not returned here, because boxes also stop by themselves. To get them, wake the box, then choose Finish & stop.";
 export const BOAT_DISCARD_NOTE =
   "Once you are sure you need nothing from the box, run lim-boat finish --discard in the worktree to delete it for good.";
-export const BOAT_NOT_RETURNED_NOTE =
-  "The results were not returned, so the box and its worktree both stay. Fix what lim-boat names here, such as a conflict or a command still running on the box, then choose Finish & stop again.";
+/** `lim-boat finish` writes the box's files here before it can still refuse to stop the box. */
+export const BOAT_INCOMPLETE_NOTE =
+  "This did not complete, so the box and its worktree both stay. It may already have written files from the box here, so check the worktree's changes first. Then do what lim-boat says, such as resolving a conflict or ending a command that still runs on the box, and try again.";
 
 /**
  * What `lim-boat start` would do for the thread now. A deleted box has none: another start would

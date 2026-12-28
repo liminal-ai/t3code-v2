@@ -1,7 +1,12 @@
 import { boatTemplateLabel, defaultBoatTemplate } from "@t3tools/client-runtime/fork/boat";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { BoatLaunch } from "@t3tools/contracts/fork/boat";
+import {
+  BOAT_LAUNCH_FAILED,
+  BOAT_NEVER_STARTED,
+  type BoatLaunch,
+  boatSettlesError,
+} from "@t3tools/contracts/fork/boat";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import { type ComposerThreadTarget, useComposerDraftStore } from "../../composerDraftStore";
@@ -106,4 +111,22 @@ export function useThreadOnBoat(threadRef: ScopedThreadRef, worktreePath: string
         }),
   );
   return data?.binding != null;
+}
+
+/** A thread's error, until a start of its Boat box settles it. The app keeps one until a send. */
+export function useStandingThreadError(
+  threadRef: ScopedThreadRef,
+  error: string | null,
+): string | null {
+  const isBoatError =
+    error !== null && (error.includes(BOAT_NEVER_STARTED) || error.startsWith(BOAT_LAUNCH_FAILED));
+  const { data } = useEnvironmentQuery(
+    isBoatError
+      ? forkBoat.thread({
+          environmentId: threadRef.environmentId,
+          input: { threadId: threadRef.threadId },
+        })
+      : null,
+  );
+  return isBoatError && data !== null && boatSettlesError(error, data) ? null : error;
 }

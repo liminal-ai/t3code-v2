@@ -130,6 +130,22 @@ it.live("a machine without lim-boat is not set up for Boat", () =>
   ),
 );
 
+it.live.each([
+  ["the account is full", "lim-boat: the account is full (exit 125)"],
+  ["gave up with exit code 125.", "lim-boat: gave up with exit code 125."],
+  ["the setup failed with exit code 1", "lim-boat: the setup failed with exit code 1 (exit 125)"],
+  ["it still runs:\n  lim-boat kill 1", "lim-boat: it still runs:\n  lim-boat kill 1\n(exit 125)"],
+] as const)("a refusal that says '%s' names its exit code once", ([stderr, message]) =>
+  withMainCheckout(({ boat, cli, repo }) =>
+    Effect.gen(function* () {
+      yield* boat.control({ fail: { status: { exit: 125, stderr } } });
+      const refused = yield* cli.status({ threadId, worktreePath: repo }).pipe(Effect.flip);
+      assert.equal(refused.message, message);
+      assert.equal(refused.exitCode, 125);
+    }),
+  ),
+);
+
 it("keeps the reason lim-boat ends on, without the progress before it", () => {
   assert.equal(
     BoatCli.boatFailureReason(

@@ -737,8 +737,9 @@ export function useThreadActions() {
     const boatBox = await settleBoatBox({
       threadRef,
       title: thread.title,
-      worktreePath: orphanedWorktreePath,
+      worktreePath: thread.worktreePath,
       purpose: "delete",
+      orphansWorktree: orphanedWorktreePath !== null,
     });
     if (boatBox === "cancelled") return AsyncResult.failure(Cause.interrupt());
     const displayWorktreePath = orphanedWorktreePath

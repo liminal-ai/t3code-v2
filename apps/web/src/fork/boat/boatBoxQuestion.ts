@@ -58,13 +58,15 @@ const viewOf = (result: AtomCommandResult<BoatThreadView, unknown>): BoatThreadV
         ...NOT_A_BOAT_THREAD,
         binding: { enabled: true },
         statusError: error.message,
+        lastInWorktree: true,
       }
     : null;
 };
 
 /**
- * Asks what to do with a Boat thread's box before the thread is put away. It asks only when
- * `lim-boat` says there is a box, or cannot say, and nothing here deletes one.
+ * Asks what to do with a worktree's Boat box before the last thread there is put away, whichever
+ * thread started the box. It asks only when `lim-boat` says there is a box, or cannot say, and
+ * nothing here deletes one.
  */
 export function useSettleBoatBox() {
   const readThread = useAtomQueryRunner(forkBoat.thread, { reportFailure: false, refresh: true });
@@ -73,6 +75,8 @@ export function useSettleBoatBox() {
     readonly title: string;
     readonly worktreePath: string | null;
     readonly purpose: BoatBoxPurpose;
+    /** The worktree would go with the thread, even an archived one. */
+    readonly orphansWorktree?: boolean;
   }): Promise<BoatBoxOutcome> => {
     if (!input.worktreePath) return "none";
     const target = {
@@ -84,8 +88,8 @@ export function useSettleBoatBox() {
     if (known !== null && known.binding === null) return "none";
     const view = viewOf(await readThread(target));
     if (view === null || !boatHasBox(view)) return "none";
-    // Archiving leaves the worktree, and the box's own thread still answers for it.
-    if (view.shared && input.purpose === "archive") return "none";
+    // Another thread there still shows the box, and is asked about it in its turn.
+    if (!view.lastInWorktree && input.orphansWorktree !== true) return "none";
     return ask({
       threadRef: input.threadRef,
       title: input.title,

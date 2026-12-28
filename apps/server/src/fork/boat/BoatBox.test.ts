@@ -124,11 +124,12 @@ it.live("a deleted box is never replaced by a start, and its worktree may go", (
 );
 
 it.live.each([
-  [120, "the box changed 1 file", "both sides changed src/a.ts.\nNext: compare with git diff"],
+  [120, "no file was written here", "changed on both sides: src/a.ts.\nNext: git show the box's"],
+  // It writes the box's files here before it looks for commands that still run.
   [
     125,
-    "process 4242 still runs: pnpm dev",
-    "the box is kept; lim-boat kill 4242, or lim-boat finish --discard to drop its work",
+    "files the box changed:\n  M src/a.ts",
+    "bx_1 still runs what may write more files. Next, then finish again:\n  lim-boat kill 4242",
   ],
 ] as const)(
   "a finish refused with exit %i keeps the box and shows all lim-boat said",
@@ -139,7 +140,7 @@ it.live.each([
         yield* boat.control({ fail: { finish: { exit, stderr, notes } } });
         const refused = yield* service.finishBox(threadId).pipe(Effect.flip);
         assert.equal(refused.exitCode, exit);
-        assert.equal(refused.message, `${notes}\nlim-boat: ${stderr}`);
+        assert.equal(refused.message, `${notes}\nlim-boat: ${stderr}\n(exit ${exit})`);
         assert.equal((yield* boat.boxes)[worktreePath]?.box, boxId);
         assert.isNotNull(yield* service.worktreeHold(worktreePath));
         assert.deepEqual(
@@ -180,7 +181,7 @@ it.live("a box that cannot be checked, or whose thread is deleted, still holds i
       yield* boat.control({ fail: { status: { exit: 125, stderr: "Boat did not answer" } } });
       assert.include(yield* service.worktreeHold(worktreePath), "Boat did not answer");
       const view = yield* service.threadView(threadId);
-      assert.equal(view.statusError, "lim-boat: Boat did not answer");
+      assert.equal(view.statusError, "lim-boat: Boat did not answer (exit 125)");
       assert.isTrue(boatHasBox(view));
     }),
   ),
@@ -200,6 +201,41 @@ it.live("another thread in the worktree runs its commands on the same box", () =
 
       const elsewhere = (yield* launch("elsewhere")).thread.id;
       assert.isUndefined(yield* service.turnGuidance(elsewhere));
+    }),
+  ),
+);
+
+it.live("the last listed thread in the worktree is the one to ask about its box", () =>
+  withBoat(() =>
+    Effect.gen(function* () {
+      const { service, threadId, worktreePath, boxId } = yield* launched;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const isLast = (id: ThreadId) =>
+        Effect.map(service.threadView(id), (view) => view.lastInWorktree);
+      assert.isTrue(yield* isLast(threadId));
+
+      const neighbour = (yield* launch("neighbour", { worktreePath })).thread.id;
+      assert.isFalse(yield* isLast(threadId));
+      assert.isFalse(yield* isLast(neighbour));
+
+      yield* threads.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make("command:delete-owner"),
+        threadId,
+      });
+      const left = yield* service.threadView(neighbour);
+      assert.isTrue(left.lastInWorktree);
+      assert.isTrue(left.shared);
+      assert.equal(left.status?.box, boxId);
+      assert.equal(boatPhase((yield* service.finishBox(neighbour)).view), "stopping");
+
+      yield* threads.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("command:archive-neighbour"),
+        threadId: neighbour,
+      });
+      assert.isFalse(yield* isLast(neighbour));
+      assert.include(yield* service.worktreeHold(worktreePath), boxId);
     }),
   ),
 );

@@ -1,5 +1,5 @@
 /** A real repository and launch service over a stand-in `lim-boat`, for tests of Boat threads. */
-import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, EventId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { BoatLaunch } from "@t3tools/contracts/fork/boat";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -17,6 +17,7 @@ import * as McpToolkitSupport from "./McpToolkitSupport.ts";
 import * as ServerConfig from "../src/config.ts";
 import { CodexProviderCapabilities } from "../src/orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "../src/orchestration-v2/EffectOutbox.ts";
+import * as ProjectStore from "../src/orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../src/orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../src/orchestration-v2/ThreadManagementService.ts";
@@ -169,6 +170,34 @@ export const withBoat = <A, E, R>(
     );
     return yield* use({ boat, repo, git, localSetups }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(layerGit), Effect.scoped);
+
+/** The project as stored, for what reads it there and not through the project service. */
+export const storeProject = Effect.fnUntraced(function* (workspaceRoot: string) {
+  const projects = yield* ProjectStore.ProjectStoreV2;
+  const now = "2026-12-28T00:00:00.000Z";
+  yield* projects.apply({
+    sequence: 1,
+    eventId: EventId.make("event:boat:project"),
+    type: "project.created",
+    aggregateKind: "project",
+    aggregateId: projectId,
+    occurredAt: now,
+    commandId: null,
+    causationEventId: null,
+    correlationId: null,
+    metadata: {},
+    payload: {
+      projectId,
+      title: "Project",
+      workspaceRoot,
+      defaultModelSelection: null,
+      scripts: [],
+      trackedFolders: [],
+      createdAt: now,
+      updatedAt: now,
+    },
+  });
+});
 
 /** Accepts a launch on its own branch, which goes on in the background. */
 export const startLaunch = Effect.fnUntraced(function* (

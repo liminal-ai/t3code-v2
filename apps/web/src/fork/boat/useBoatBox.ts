@@ -59,8 +59,8 @@ export function useBoatBox(threadRef: ScopedThreadRef) {
     phase,
     running,
     error: failure?.message ?? null,
-    /** The last action was to return results, and `lim-boat` refused. */
-    notReturned: failure?.action === "back" || failure?.action === "finish",
+    /** The last action was to return results, and it stopped part way or before it began. */
+    incomplete: failure?.action === "back" || failure?.action === "finish",
     output,
     refreshing: query.isPending,
     refresh: query.refresh,

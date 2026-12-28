@@ -2,9 +2,12 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 
 import {
+  BOAT_LAUNCH_FAILED,
+  BOAT_NEVER_STARTED,
   type BoatPhase,
   boatHasBox,
   boatPhase,
+  boatSettlesError,
   BoatStatus,
   boatStopsAt,
   BoatTemplateId,
@@ -72,6 +75,25 @@ describe("lim-boat's status", () => {
     expect(boatHasBox(view(NO_BOX, { starting: true }))).toBe(true);
     expect(boatHasBox(view(NO_BOX))).toBe(false);
     expect(boatHasBox(NOT_A_BOAT_THREAD)).toBe(false);
+  });
+});
+
+describe("an error about a box that did not start", () => {
+  const launchFailed = `${BOAT_LAUNCH_FAILED} lim-boat: no template node (exit 118)`;
+  const unstarted = view(NO_BOX, { binding: { enabled: true } });
+  const setupFailed = view({ ...PRINTED, setup: "failed" });
+
+  it.each([
+    ["a refused send, before there is a box", BOAT_NEVER_STARTED, unstarted, false],
+    ["a refused send, once there is one", BOAT_NEVER_STARTED, setupFailed, true],
+    ["a refused send, after the thread left Boat", BOAT_NEVER_STARTED, NOT_A_BOAT_THREAD, true],
+    ["a failed launch, before there is a box", launchFailed, unstarted, false],
+    ["a failed launch, while its setup is failed", launchFailed, setupFailed, false],
+    ["a failed launch, once the box runs", launchFailed, view(PRINTED), true],
+    ["a launch that never got to Boat", launchFailed, NOT_A_BOAT_THREAD, false],
+    ["any other error", "The provider is signed out.", view(PRINTED), false],
+  ])("%s", (_case, error, shown, settled) => {
+    expect(boatSettlesError(error, shown)).toBe(settled);
   });
 });
 

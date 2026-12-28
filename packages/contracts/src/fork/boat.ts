@@ -133,6 +133,8 @@ export const BoatThreadView = Schema.Struct({
   starting: Schema.Boolean,
   /** The box is another thread's, and this one works in the same worktree. */
   shared: Schema.Boolean,
+  /** No other thread in the list works in this worktree, so without this one nobody sees the box. */
+  lastInWorktree: Schema.Boolean,
 });
 export type BoatThreadView = typeof BoatThreadView.Type;
 
@@ -142,6 +144,28 @@ export const NOT_A_BOAT_THREAD: BoatThreadView = {
   statusError: null,
   starting: false,
   shared: false,
+  lastInWorktree: false,
+};
+
+/** Refuses a Boat thread's messages for as long as T3 knows of no box for it. */
+export const BOAT_NEVER_STARTED =
+  "This thread's Boat box never started, and its work will not run on this machine instead. Retry the start from the thread's details, then send your message again.";
+/** How a launch that failed at its Boat step begins its error. */
+export const BOAT_LAUNCH_FAILED = "Workspace preparation failed during start boat box:";
+
+/**
+ * Whether a thread's error only said that its box did not start, and the box has since. A launch
+ * that failed in the setup keeps its box, so its error holds until the setup is done.
+ */
+export const boatSettlesError = (error: string, view: BoatThreadView): boolean => {
+  if (error.includes(BOAT_NEVER_STARTED)) {
+    return view.binding === null || view.binding.boxId !== undefined;
+  }
+  const phase = boatPhase(view);
+  return (
+    error.startsWith(BOAT_LAUNCH_FAILED) &&
+    (phase === "usable" || phase === "stopping" || phase === "stopped")
+  );
 };
 
 export const BoatActionResult = Schema.Struct({

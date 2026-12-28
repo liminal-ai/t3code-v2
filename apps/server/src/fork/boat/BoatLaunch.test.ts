@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
-import { CommandId, EventId, RunId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, RunId } from "@t3tools/contracts/baseSchemas";
+import { BOAT_LAUNCH_FAILED } from "@t3tools/contracts/fork/boat";
 import * as Effect from "effect/Effect";
 
 import {
@@ -10,9 +11,9 @@ import {
   send,
   settled,
   startsOf,
+  storeProject,
   withBoat,
 } from "../../../testkit/BoatLaunchHarness.ts";
-import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ThreadLaunch from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as WorktreeSetupTracker from "../../project/WorktreeSetupTracker.ts";
 import * as BoatService from "./BoatService.ts";
@@ -23,29 +24,7 @@ it.live(
     withBoat(({ boat, repo, git, localSetups }) =>
       Effect.gen(function* () {
         const service = yield* BoatService.BoatService;
-        const projects = yield* ProjectStore.ProjectStoreV2;
-        yield* projects.apply({
-          sequence: 1,
-          eventId: EventId.make("event:boat:project"),
-          type: "project.created",
-          aggregateKind: "project",
-          aggregateId: projectId,
-          occurredAt: "2026-12-28T00:00:00.000Z",
-          commandId: null,
-          causationEventId: null,
-          correlationId: null,
-          metadata: {},
-          payload: {
-            projectId,
-            title: "Project",
-            workspaceRoot: repo,
-            defaultModelSelection: null,
-            scripts: [],
-            trackedFolders: [],
-            createdAt: "2026-12-28T00:00:00.000Z",
-            updatedAt: "2026-12-28T00:00:00.000Z",
-          },
-        });
+        yield* storeProject(repo);
         const worktrees = git.execute({
           operation: "boat-launch-test",
           cwd: repo,
@@ -130,7 +109,10 @@ it.live.each([
         const threadId = thread.thread.id;
         assert.equal(thread.runs[0]?.status, "failed");
         assert.isNull(thread.runs[0]?.startedAt);
-        assert.include(failureText(thread), stderr);
+        assert.equal(
+          failureText(thread),
+          `${BOAT_LAUNCH_FAILED} lim-boat: ${stderr} (exit ${exit})`,
+        );
         assert.deepEqual(localSetups, []);
         assert.deepEqual(startsOf(yield* boat.calls), ["start --template node"]);
 
