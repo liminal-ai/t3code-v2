@@ -76,6 +76,7 @@ const CODEX_THREAD_SOURCE = {
   generateBranchName: "branch_name",
   generateReviewGuide: "review_guide",
   generateTranscriptionPostProcessing: "transcription_post_processing",
+  generateAgentCatchUp: "agent_catch_up",
 } as const satisfies Record<TextGenerationOperations.Operation, string>;
 // Without it `codex exec` tags these threads "user", like a user's own chat. Codex 0.150 added it.
 const codexThreadSourceArgs = (
@@ -295,6 +296,19 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       const snapshot = yield* getSnapshot;
       const models = snapshot.models;
       const requestedModel = modelSelection.model;
+      // An unlisted model can be one of the user's own that was removed. Its private conversation
+      // must not reach the default below.
+      if (
+        operation === "generateAgentCatchUp" &&
+        ![...models, ...readCustomModelEntries(codexConfig.customModels)].some(
+          ({ slug }) => slug === requestedModel,
+        )
+      ) {
+        return yield* new TextGenerationError({
+          operation,
+          detail: `Codex does not list ${requestedModel} now, and T3 Code sends the conversation to no other model.`,
+        });
+      }
       const listed = models.filter((candidate) => !candidate.isCustom);
       // An unlisted slug is one this account can't run, e.g. gpt-6-luna on a ChatGPT login.
       const requestedFamily = codexModelFamily(requestedModel);

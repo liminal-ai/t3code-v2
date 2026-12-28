@@ -14,6 +14,7 @@ import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSett
 import * as ServerSettings from "../serverSettings.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 
+import { mayStandInFor, modelCatalogOf } from "../fork/agentCatchUpModel.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -23,6 +24,8 @@ import * as TextGenerators from "./TextGenerators.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 
 export type {
+  AgentCatchUpGenerationInput,
+  AgentCatchUpGenerationResult,
   BranchNameGenerationInput,
   BranchNameGenerationResult,
   CommitMessageGenerationInput,
@@ -47,7 +50,8 @@ type TextGenerationOp =
   | "generateBranchName"
   | "generateThreadTitle"
   | "generateReviewGuide"
-  | "generateTranscriptionPostProcessing";
+  | "generateTranscriptionPostProcessing"
+  | "generateAgentCatchUp";
 
 const resolveInstance = (
   registry: ProviderInstanceRegistry.ProviderInstanceRegistry["Service"],
@@ -83,6 +87,8 @@ export const make = Effect.gen(function* () {
       modelSelection: ModelSelection,
     ) => Effect.Effect<A, TextGenerationError>,
   ) {
+    // A catch-up sends a whole private conversation, so it stays with whoever already has it.
+    const staysPut = operation === "generateAgentCatchUp";
     const textGenerator = yield* textGenerators.runner(selection.instanceId);
     const rejectedId = selection.instanceId;
     if (textGenerator !== undefined && operation !== "generateReviewGuide") {
@@ -115,17 +121,23 @@ export const make = Effect.gen(function* () {
             ?.supportsTextGeneration === false ||
           (selected.status === "error" &&
             (!selected.installed || selected.auth.status === "unauthenticated"))));
-    if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation,
-              detail: "Could not read fallback model settings.",
-              cause,
-            }),
-        ),
-      );
+    const getSettings = serverSettings.getSettings.pipe(
+      Effect.mapError(
+        (cause) =>
+          new TextGenerationError({
+            operation,
+            detail: "Could not read fallback model settings.",
+            cause,
+          }),
+      ),
+    );
+    // Providers replace a model they do not list with their default, so it must be listed here.
+    const catalog = staysPut
+      ? modelCatalogOf(yield* getSettings, selection.instanceId, selected?.models ?? [])
+      : null;
+    const isOffered = catalog?.offers(selection.model) ?? true;
+    if (unusable || !isOffered || exhaustedUsageWindow(selected, now, selection.model)) {
+      const settings = yield* getSettings;
       const rejected = selection;
       const fallbackWhere = (sameInstance: boolean) =>
         fallbackTextGenerationModelSelection(
@@ -133,7 +145,10 @@ export const make = Effect.gen(function* () {
           (instanceId, _driver, model) => {
             const provider = snapshots.find((candidate) => candidate.instanceId === instanceId);
             return (
-              (sameInstance ? model !== rejected.model : instanceId !== rejected.instanceId) &&
+              (sameInstance
+                ? instanceId === rejected.instanceId && model !== rejected.model
+                : instanceId !== rejected.instanceId) &&
+              (catalog === null || mayStandInFor(model, rejected.model, catalog)) &&
               provider?.enabled === true &&
               resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
               provider.installed &&
@@ -149,8 +164,21 @@ export const make = Effect.gen(function* () {
           },
           { defaultModelSelection: settings.defaultModelSelection },
         );
-      // Another instance first; the rejected instance's other models only when none qualifies.
-      selection = fallbackWhere(false) ?? fallbackWhere(true) ?? selection;
+      if (staysPut) {
+        const other = fallbackWhere(true);
+        if (other === null) {
+          return yield* new TextGenerationError({
+            operation,
+            detail: isOffered
+              ? "This agent's own model cannot write a catch-up right now, and T3 Code sends the conversation nowhere else."
+              : `This agent's provider does not list its model ${rejected.model} now, and T3 Code sends the conversation to no other.`,
+          });
+        }
+        selection = other;
+      } else {
+        // Another instance first; the rejected instance's other models only when none qualifies.
+        selection = fallbackWhere(false) ?? fallbackWhere(true) ?? selection;
+      }
     }
     if (cannotInvestigate && selection.instanceId === rejectedId) {
       return yield* new TextGenerationError({
@@ -228,6 +256,14 @@ export const make = Effect.gen(function* () {
         null,
         (service, modelSelection) =>
           service.generateTranscriptionPostProcessing({ ...input, modelSelection }),
+      );
+    }),
+    generateAgentCatchUp: Effect.fn("TextGeneration.generateAgentCatchUp")(function (input) {
+      return generate(
+        "generateAgentCatchUp",
+        input.modelSelection,
+        input.projectId,
+        (service, modelSelection) => service.generateAgentCatchUp({ ...input, modelSelection }),
       );
     }),
     generateThreadTitle: Effect.fn("TextGeneration.generateThreadTitle")(function (input) {

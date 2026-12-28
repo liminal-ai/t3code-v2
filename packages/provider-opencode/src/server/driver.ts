@@ -247,6 +247,11 @@ function selectOpenCodeRuntimeTextGeneration(
         v1: v1.generateTranscriptionPostProcessing(input),
         v2: v2.generateTranscriptionPostProcessing(input),
       }),
+    generateAgentCatchUp: (input) =>
+      byOpenCodeRuntime(resolve, {
+        v1: v1.generateAgentCatchUp(input),
+        v2: v2.generateAgentCatchUp(input),
+      }),
   };
 }
 

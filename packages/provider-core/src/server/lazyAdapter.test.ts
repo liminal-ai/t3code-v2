@@ -295,6 +295,7 @@ it.effect(
             generateReviewGuide: () => unsupported("generateReviewGuide"),
             generateTranscriptionPostProcessing: () =>
               unsupported("generateTranscriptionPostProcessing"),
+            generateAgentCatchUp: () => unsupported("generateAgentCatchUp"),
           } satisfies ProviderTextGeneration;
         }),
       }).pipe(

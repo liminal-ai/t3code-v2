@@ -11,6 +11,7 @@ import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapsh
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -244,6 +245,152 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
             }
           : threadDefault,
     ]);
+  }),
+);
+
+const GLIMMER = "muse-glimmer-1.5-local";
+const CATCH_UP_STATES = {
+  ready: {},
+  "not installed": { installed: false, status: "error" },
+  "turned off": { enabled: false, status: "disabled" },
+  "signed out": { status: "error", auth: { status: "unauthenticated" } },
+  exhausted: {
+    usageLimits: {
+      checkedAt: "1970-01-01T00:00:00Z",
+      windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 100 }],
+    },
+  },
+} as const satisfies Record<string, Partial<ServerProvider>>;
+
+/** A catch-up for `model`, with Codex in `state` and a healthy Claude beside it. */
+const catchUpOnCodex = Effect.fnUntraced(function* (
+  model: string,
+  state: Partial<ServerProvider>,
+  unavailableModels: ReadonlyArray<string> = [],
+) {
+  const codex = ProviderInstanceId.make("codex");
+  const calls: ModelSelection[] = [];
+  const instances = (["codex", "claudeAgent"] as const).map((id): ProviderInstance => {
+    const instanceId = ProviderInstanceId.make(id);
+    const driver = ProviderDriverKind.make(id);
+    const listed = id === "codex" ? ["gpt-6.3-astra", "gpt-6-luna", GLIMMER] : ["claude-haiku-5-5"];
+    return {
+      instanceId,
+      driverKind: driver,
+      continuationIdentity: { driverKind: driver, continuationKey: instanceId },
+      displayName: undefined,
+      enabled: true,
+      snapshot: makeStaticSnapshot({
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        version: null,
+        checkedAt: "1970-01-01T00:00:00Z",
+        models: listed.map((slug) => ({
+          slug,
+          name: slug === GLIMMER ? "Muse Glimmer 1.5 (spark-2)" : slug,
+          isCustom: slug === GLIMMER,
+          capabilities: null,
+          ...(unavailableModels.includes(slug) ? { supportsTextGeneration: false } : {}),
+        })),
+        slashCommands: [],
+        skills: [],
+        ...(id === "codex" ? state : {}),
+      }),
+      orchestrationAdapter: makeTestOrchestrationAdapter(instanceId, driver),
+      textGeneration: makeRecordingTextGeneration(
+        calls,
+        JSON.stringify({
+          glance: { goal: "g", progress: "p", now: "n", next: "x", needsYou: "" },
+          decisions: [],
+          fyis: [],
+        }),
+      ),
+    };
+  });
+  const service = yield* TextGeneration.make.pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        layerProviderInstanceRegistry(instances),
+        TextGenerators.layer.pipe(
+          Layer.provide(
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make(() => Effect.die("unexpected http request")),
+            ),
+          ),
+          Layer.provide(NodeServices.layer),
+          Layer.provide(NodeCrypto.layer),
+        ),
+        layerEmptySourceControlRegistry,
+        ProviderInstallationGate.layer,
+      ).pipe(
+        Layer.provideMerge(
+          ServerSettings.layerTest({
+            providerInstances: {
+              [codex]: {
+                driver: ProviderDriverKind.make("codex"),
+                config: { customModels: [{ slug: GLIMMER, name: "Muse Glimmer 1.5 (spark-2)" }] },
+              },
+            },
+            textGenerationModelSelection: { instanceId: codex, model: "gpt-6-luna" },
+          }),
+        ),
+      ),
+    ),
+  );
+  const exit = yield* service
+    .generateAgentCatchUp({
+      cwd: "/tmp",
+      prompt: "A private conversation",
+      modelSelection: { instanceId: codex, model },
+    })
+    .pipe(Effect.exit);
+  return { calls: calls.map((call) => `${call.instanceId}/${call.model}`), exit };
+});
+
+it.effect.each(
+  (["gpt-6.3-astra", GLIMMER] as const).flatMap((model) =>
+    (Object.keys(CATCH_UP_STATES) as Array<keyof typeof CATCH_UP_STATES>).map(
+      (state) => [model, state] as const,
+    ),
+  ),
+)("a catch-up for %s with Codex %s goes to no other provider", ([model, state]) =>
+  Effect.gen(function* () {
+    const { calls, exit } = yield* catchUpOnCodex(model, CATCH_UP_STATES[state]);
+    expect(calls).toEqual(state === "ready" ? [`codex/${model}`] : []);
+    expect(Exit.isSuccess(exit)).toBe(state === "ready");
+  }),
+);
+
+// The user added `gpt-oss-20b` to Codex, ran the thread on it, and then removed it.
+it.effect.each(Object.keys(CATCH_UP_STATES) as Array<keyof typeof CATCH_UP_STATES>)(
+  "a catch-up for a model Codex no longer lists goes nowhere, with Codex %s",
+  (state) =>
+    Effect.gen(function* () {
+      const { calls, exit } = yield* catchUpOnCodex("gpt-oss-20b", CATCH_UP_STATES[state]);
+      expect(calls).toEqual([]);
+      expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain("to no other");
+    }),
+);
+
+it.effect("a catch-up goes to a model that only the settings of a managed Codex name", () =>
+  Effect.gen(function* () {
+    const { calls } = yield* catchUpOnCodex(GLIMMER, { models: [] });
+    expect(calls).toEqual([`codex/${GLIMMER}`]);
+  }),
+);
+
+it.effect.each([
+  ["gpt-6.3-astra", ["codex/gpt-6-luna"]],
+  [GLIMMER, []],
+] as const)("a catch-up whose model %s cannot write reaches %s", ([model, expected]) =>
+  Effect.gen(function* () {
+    const { calls } = yield* catchUpOnCodex(model, {}, [model]);
+    expect(calls).toEqual(expected);
   }),
 );
 

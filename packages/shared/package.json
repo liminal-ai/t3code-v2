@@ -6,6 +6,7 @@
     "./directoryEntries": "./src/directoryEntries.ts",
     "./read-aloud": "./src/readAloud.ts",
     "./formatBytes": "./src/formatBytes.ts",
+    "./fork/findableQuote": "./src/fork/findableQuote.ts",
     "./messageTimestamp": "./src/messageTimestamp.ts",
     "./markdownFileIcon": "./src/markdownFileIcon.ts",
     "./png": "./src/png.ts",

@@ -7,6 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { createModelSelection } from "@t3tools/shared/model";
@@ -157,6 +158,7 @@ function withFakeCodexEnv<A, E, R>(
   input: FakeCodexInput & {
     launchArgs?: string;
     models?: ReadonlyArray<string>;
+    customModels?: ReadonlyArray<string>;
     defaultModel?: string;
     cliVersion?: string | null;
   },
@@ -169,6 +171,7 @@ function withFakeCodexEnv<A, E, R>(
     const config = decodeCodexSettings({
       binaryPath: codexPath,
       launchArgs: input.launchArgs,
+      customModels: input.customModels ?? [],
     });
     const textGeneration = yield* makeCodexTextGeneration(
       config,
@@ -242,6 +245,61 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
           }),
       ),
   );
+
+  const catchUp = JSON.stringify({
+    glance: { goal: "g", progress: "p", now: "n", next: "x", needsYou: "" },
+    decisions: [],
+    fyis: [],
+  });
+  it.effect.each([
+    { model: "gpt-6.3-astra", models: ["gpt-6.3-astra"], sent: "--model gpt-6.3-astra" },
+    {
+      model: "gpt-6-luna",
+      models: ["gpt-6.3-astra", "gpt-6-luna"],
+      sent: "--thread-source agent_catch_up",
+    },
+    // Added by the user, and still there. A managed Codex does not list it.
+    {
+      model: "muse-glimmer-1.5-local",
+      models: ["gpt-6.3-astra"],
+      customModels: ["muse-glimmer-1.5-local"],
+      sent: "--model muse-glimmer-1.5-local",
+    },
+    // Not listed, so nobody knows who served it. Codex's default must not get its conversation.
+    { model: "gpt-oss-20b", models: ["gpt-6.3-astra"], sent: null },
+    { model: "gpt-oss-20b", models: ["gpt-6.3-astra", "gpt-6-luna"], sent: null },
+    { model: "muse-glimmer-1.5-local", models: ["gpt-6.3-astra", "gpt-6-luna"], sent: null },
+    { model: "gpt-6-luna", models: ["gpt-6.3-astra"], sent: null },
+    { model: "gpt-6-luna", models: [], sent: null },
+  ])("sends a catch-up for $model, given $models, as $sent", (row) => {
+    const { model, models, sent } = row;
+    return withFakeCodexEnv(
+      {
+        output: catchUp,
+        models,
+        ...("customModels" in row ? { customModels: row.customModels } : {}),
+        cliVersion: "0.166.0",
+        requireArg: sent ?? "never started",
+      },
+      (textGeneration) =>
+        Effect.gen(function* () {
+          const written = yield* textGeneration
+            .generateAgentCatchUp({
+              cwd: process.cwd(),
+              prompt: "The conversation",
+              modelSelection: createModelSelection(ProviderInstanceId.make("codex"), model),
+            })
+            .pipe(Effect.result);
+          if (sent === null) {
+            expect(Result.isFailure(written) && written.failure.detail).toContain(
+              "sends the conversation to no other model",
+            );
+          } else {
+            expect(Result.isSuccess(written) && written.success.output.glance.goal).toBe("g");
+          }
+        }),
+    );
+  });
 
   it.effect("preserves custom PR instructions while allowing checkout inspection", () =>
     withFakeCodexEnv(

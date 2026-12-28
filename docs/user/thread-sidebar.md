@@ -98,6 +98,29 @@ the same place shows that it needs you: an approval, an answer, a failed run or 
 dot means it finished a turn you have not opened. The button you are not on shows a small dot
 when its threads need you, or a ring when some are only working; hover it to see the counts.
 
+Hover an agent, or move the keyboard focus to it, to see its status: how its last run ended, an
+open request, its goal and when you last visited. To catch up without opening the thread, select
+the clock button on the row, which touch screens always show. It lists everything that waits for
+you, such as approvals, questions, secrets to enter and sign-ins to finish, the latest exchange
+with a person or another agent, failed or interrupted runs, and background updates such as
+finished delegated tasks and scheduled runs. The exchange says how many background updates came
+after it, because they can change what it says. **Open original** opens the thread at that message.
+
+While you are away, T3 Code writes a catch-up for each agent: its goal, what changed since your
+last message, what happens next, the questions that still wait for you with their options, and
+other news. It writes one when your last message in the thread is 25 minutes old and the agent has
+done something since. The card and the details then start with it, and the messages move under
+**Context & original messages**. **View source** opens the message behind a point, and **Reply in
+thread** opens the thread so you can answer. **Generate** or **Refresh** writes one now. When you
+write in the thread, its catch-up goes away.
+
+A model writes the catch-up, so check the source before a decision that matters. It uses some of
+your provider's usage. The conversation goes only to the provider the thread already runs on, and
+a thread on a model you added yourself, such as a local one, stays on that model, also after you
+remove it. When that model cannot answer, the details say so and still show the messages. To change the wait, start
+the server with `T3_AGENT_CATCHUP_IDLE_MINUTES` set to a number of minutes, or to `off` to write
+catch-ups only when you ask.
+
 Each device remembers the last view, starting with **Inbox**, and a width for each: **Agents**
 starts narrower than **Inbox**. Dragging the sidebar edge or double-clicking it changes only the
 view you are on. **Agents** ignores the project filter, so the filter button is hidden there,
@@ -109,7 +132,7 @@ the view that lists it.
 
 An agent thread stays pinned, so it does not settle automatically and stays in **Agents** after a
 reload even when it is old. Its menu has no **Pin**, **Settle**, **Snooze** or thread group items,
-its row has no hover actions, and the pin shortcut does nothing on it. Dragging its row sideways
+its row has no pin or settle button, and the pin shortcut does nothing on it. Dragging its row sideways
 out of the sidebar onto the composer still mentions it. An agent thread never shows under a thread
 group's heading, and group actions on several selected threads leave agent threads out.
 

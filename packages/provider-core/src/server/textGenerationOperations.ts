@@ -24,6 +24,33 @@ import {
 
 export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: Schema.String });
 
+export const AgentCatchUpOutput = Schema.Struct({
+  glance: Schema.Struct({
+    goal: Schema.String,
+    progress: Schema.String,
+    now: Schema.String,
+    next: Schema.String,
+    needsYou: Schema.NullOr(Schema.String),
+  }),
+  decisions: Schema.Array(
+    Schema.Struct({
+      subject: Schema.String,
+      question: Schema.String,
+      whyItMatters: Schema.String,
+      options: Schema.Array(Schema.String),
+      recommendation: Schema.NullOr(Schema.String),
+      consequence: Schema.NullOr(Schema.String),
+      sourceMessageIds: Schema.Array(Schema.String),
+    }),
+  ),
+  fyis: Schema.Array(
+    Schema.Struct({ summary: Schema.String, sourceMessageIds: Schema.Array(Schema.String) }),
+  ),
+});
+
+export const AGENT_CATCH_UP_JSON_REPLY_INSTRUCTION = `Return only a JSON object of this shape, with no Markdown fences or commentary:
+{"glance":{"goal":string,"progress":string,"now":string,"next":string,"needsYou":string|null},"decisions":[{"subject":string,"question":string,"whyItMatters":string,"options":[string],"recommendation":string|null,"consequence":string|null,"sourceMessageIds":[string]}],"fyis":[{"summary":string,"sourceMessageIds":[string]}]}`;
+
 // Only for runners that decode JSON from plain text: with an enforced schema, also asking for
 // a JSON object makes some models put a JSON string inside the "transcription" field.
 const TRANSCRIPTION_JSON_REPLY_INSTRUCTION =
@@ -234,6 +261,22 @@ export function fromRunner(
       });
     });
 
+  const generateAgentCatchUp: ProviderTextGeneration["generateAgentCatchUp"] = Effect.fn(
+    `${name}.generateAgentCatchUp`,
+  )(function* (input) {
+    const output = yield* run({
+      operation: "generateAgentCatchUp",
+      cwd: input.cwd,
+      prompt: options?.enforcesOutputSchema
+        ? input.prompt
+        : `${input.prompt}\n\n${AGENT_CATCH_UP_JSON_REPLY_INSTRUCTION}`,
+      outputSchema: AgentCatchUpOutput,
+      modelSelection: input.modelSelection,
+      responseTimeout: input.responseTimeout,
+    });
+    return { output, modelSelection: input.modelSelection };
+  });
+
   const generateReviewGuide: ProviderTextGeneration["generateReviewGuide"] = Effect.fn(
     `${name}.generateReviewGuide`,
   )(function* (input) {
@@ -253,5 +296,6 @@ export function fromRunner(
     generateThreadTitle,
     generateReviewGuide,
     generateTranscriptionPostProcessing,
+    generateAgentCatchUp,
   } satisfies ProviderTextGeneration;
 }
