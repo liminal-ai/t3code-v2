@@ -384,6 +384,14 @@ describe("idleCompactionWindow", () => {
     const compacted = records(cache);
     compacted.messages = [{ ...compacted.messages[0]!, text: "/compact" }];
     expect(idleCompactionWindow(compacted, NOW_MS)).toBeNull();
+    // A Limbase /compact measures nothing, so the usage before it still looks worth compacting.
+    const limbase = records(cache);
+    limbase.providerThreads = [
+      { ...limbase.providerThreads[0]!, nativeMetadata: { limbaseThreadId: "th_1" } },
+    ];
+    expect(idleCompactionWindow(limbase, NOW_MS)).not.toBeNull();
+    limbase.messages = [{ ...limbase.messages[0]!, text: "/compact keep the plan" }];
+    expect(idleCompactionWindow(limbase, NOW_MS)).toBeNull();
     const steered = records(cache);
     steered.runs = [
       ...steered.runs,
