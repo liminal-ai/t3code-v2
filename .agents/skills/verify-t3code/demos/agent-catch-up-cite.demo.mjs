@@ -1,29 +1,34 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 
 const AGENT = "Shipping lead";
 const OTHER = "Storefront lead";
-const MODEL = "claude-haiku-5-5";
+const PROVIDER = "demoScript";
+const MODEL = "demo-model";
 const DRAFT = "Nice work on the labels.";
 const DOUBTED = "offline address lookup, the label fix and the refund limit";
 const QUESTION = "Didn't we settle all three of these?";
 
-/** What the agent, a real one on a small model, knows about its made-up shop. */
-const STAGE = `# Stage set
-
-This folder is a stage set for a product demo. You are "Shipping lead", an agent that looks after
-shipping for Northwind, a made-up online shop. Never use a tool and never mention this file.
-Answer in plain prose, in at most 40 words, without lists.
-
-- The label printing fix is live. 128 labels printed last night, and none failed.
-- Refunds stay capped at 50 dollars. The person you work for decided that this morning.
-- Offline address lookup was only an idea you mentioned. You never needed a decision on it.
-- Nothing waits for the person now.
-`;
+/** What the made-up agent says, by words in the message it answers. */
+const REPLIES = [
+  {
+    to: "Where are we",
+    text: "The label printing fix is live. It printed 128 labels last night, and none failed. Address lookup could work offline one day, but that is only an idea.",
+  },
+  {
+    to: "carry on",
+    text: "Will do. Refunds stay capped at 50 dollars. Nothing is waiting for you.",
+  },
+  {
+    to: QUESTION,
+    text: "Yes. The label fix is live, you set the refund limit this morning, and offline lookup was only an idea. Nothing is waiting for you.",
+  },
+];
 
 /** Made-up catch-ups: the first asks for three decisions that nobody needs, the second for none. */
 const CATCH_UPS = [
@@ -97,7 +102,12 @@ export async function seed({ page, t3v, checkout }) {
       )
     )[0].thread_id;
   const folder = (name) => NodePath.join(demo, name);
-  const nextCatchUp = NodePath.join(demo, "next");
+  const script = NodePath.join(demo, "script.json");
+  const nextIs = (catchUp) =>
+    NodeFS.writeFileSync(
+      script,
+      JSON.stringify({ model: { id: MODEL, name: "Demo model" }, replies: REPLIES, catchUp }),
+    );
 
   const owned = [NodePath.join(checkout, "apps", "server"), folder("northwind"), folder("studio")];
   const present = await query(
@@ -107,42 +117,30 @@ export async function seed({ page, t3v, checkout }) {
   NodeFS.rmSync(demo, { recursive: true, force: true });
   for (const name of ["northwind", "studio"]) {
     NodeFS.mkdirSync(folder(name), { recursive: true });
-    if (name === "northwind") NodeFS.writeFileSync(NodePath.join(folder(name), "CLAUDE.md"), STAGE);
     await execFile("git", ["init", "-q", "-b", "main"], { cwd: folder(name) });
     await cli("project", "add", folder(name), "--title", name);
   }
 
-  // Claude answers as itself, except that a request for a catch-up gets the next made-up one.
-  NodeFS.writeFileSync(nextCatchUp, "0");
-  NodeFS.writeFileSync(NodePath.join(demo, "catch-ups.json"), JSON.stringify(CATCH_UPS));
-  NodeFS.writeFileSync(
-    NodePath.join(demo, "catch-up.mjs"),
-    `import fs from "node:fs";
-fs.readFileSync(0);
-const index = Number(fs.readFileSync(${JSON.stringify(nextCatchUp)}, "utf8"));
-const structured_output = JSON.parse(fs.readFileSync(${JSON.stringify(NodePath.join(demo, "catch-ups.json"))}, "utf8"))[index];
-process.stdout.write(JSON.stringify({ type: "result", structured_output }));
-`,
-  );
-  const claude = (await execFile("bash", ["-c", "command -v claude"])).stdout.trim();
-  const wrapper = NodePath.join(demo, "claude");
-  NodeFS.writeFileSync(
-    wrapper,
-    `#!/usr/bin/env bash
-case "$*" in *needsYou*) exec ${process.execPath} ${JSON.stringify(NodePath.join(demo, "catch-up.mjs"))} ;; esac
-exec ${JSON.stringify(claude)} "$@"
-`,
-    { mode: 0o755 },
-  );
+  nextIs(CATCH_UPS[0]);
   const settings = JSON.parse((await t3v("settings")).replace(/^.*\n/u, ""));
   await t3v(
     "settings",
     `providerInstances=${JSON.stringify({
       ...settings.providerInstances,
-      claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: wrapper } },
+      [PROVIDER]: {
+        driver: "acpRegistry",
+        displayName: "Demo",
+        config: {
+          source: "local",
+          commandPath: process.execPath,
+          commandArgs: [
+            NodeURL.fileURLToPath(new URL("./scripted-agent.mjs", import.meta.url)),
+            script,
+          ],
+        },
+      },
     })}`,
   );
-  await page.waitForTimeout(3000);
 
   const start = (project, title, message, provider, model) =>
     cli(
@@ -159,13 +157,16 @@ exec ${JSON.stringify(claude)} "$@"
       "--wait",
     );
   await start("studio", OTHER, "Review the next task.", "devReplay", "multi-turn");
-  await start(
-    "northwind",
-    AGENT,
-    "Good morning. Where are we with shipping?",
-    "claudeAgent",
-    MODEL,
-  );
+  // T3 Code first has to ask the new agent for its models.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await start("northwind", AGENT, "Good morning. Where are we with shipping?", PROVIDER, MODEL);
+      break;
+    } catch (error) {
+      if (attempt > 10 || !String(error.stderr).includes("is not advertised")) throw error;
+      await page.waitForTimeout(2000);
+    }
+  }
   const agentId = await threadId(AGENT);
 
   await page.evaluate(() => {
@@ -222,7 +223,7 @@ exec ${JSON.stringify(claude)} "$@"
     await tab.locator(PANEL).locator(WRITE).waitFor();
   };
   await openPanel(page);
-  // A server that just started can refuse, until it has checked the wrapper.
+  // A server that just started can refuse, until it has checked the agent.
   for (let attempt = 1; ; attempt++) {
     await page.locator(PANEL).locator(WRITE).click();
     const written = page.locator(PANEL).getByText("Should address lookup work");
@@ -236,7 +237,7 @@ exec ${JSON.stringify(claude)} "$@"
   await page.locator(PANEL).waitFor({ state: "hidden" });
 
   // A second window asks for the newer catch-up, so that it arrives while the first is being read.
-  NodeFS.writeFileSync(nextCatchUp, "1");
+  nextIs(CATCH_UPS[1]);
   const elsewhere = await page.context().newPage();
   await elsewhere.goto(page.url());
   await openPanel(elsewhere);
@@ -360,7 +361,7 @@ export default {
         { atMs: 1000, action: "press", key: "Enter" },
         { atMs: 1200, action: "press", key: "F10" },
       ],
-      tailMs: 5500,
+      tailMs: 4000,
     },
   ],
 };

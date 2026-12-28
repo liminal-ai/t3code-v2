@@ -13,6 +13,7 @@ import {
   selectAgentShellQuickView,
 } from "@t3tools/client-runtime/fork/agent-reentry";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { derivePendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { AgentCatchUp } from "@t3tools/contracts/fork/agentCatchUp";
 import { findableQuote } from "@t3tools/shared/fork/findableQuote";
@@ -25,7 +26,9 @@ import { resolveThreadLastVisitedAt } from "../components/Sidebar.logic";
 import { Button } from "../components/ui/button";
 import { Popover, PopoverPopup, PopoverTitle } from "../components/ui/popover";
 import { Sheet, SheetPopup, SheetTitle } from "../components/ui/sheet";
+import { toastManager } from "../components/ui/toast";
 import { useSidebarMobile } from "../components/ui/sidebar";
+import { composerDraftHasUserContent, useComposerDraftStore } from "../composerDraftStore";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { useClientSettings } from "../hooks/useSettings";
 import { openAssistantCitation } from "../lib/assistantCitationNavigation";
@@ -44,6 +47,7 @@ import {
   useHeldCatchUp,
 } from "./AgentCatchUp";
 import { CatchUpCommentBox, useCatchUpSelection } from "./AgentCatchUpCite";
+import { AgentUnsentDraft } from "./AgentUnsentDraft";
 import { addQuoteToDraft, type AgentCatchUpQuote, formatCatchUpQuote } from "./agentCatchUpQuote";
 import { AgentReentryFacts } from "./AgentReentryQuickView";
 import {
@@ -393,17 +397,16 @@ function Context(props: { readonly brief: boolean; readonly children: ReactNode 
   );
 }
 
-/** Loads the whole thread while it is mounted, so only an open panel may render it. */
 function ReentryDetails(props: {
   readonly threadRef: ScopedThreadRef;
+  readonly state: ReturnType<typeof useEnvironmentThread>;
   readonly shell: AgentShellQuickViewInput;
   readonly view: AgentShellQuickView;
   readonly catchUp: HeldCatchUp;
   readonly cite: CiteCatchUp;
   readonly openThread: OpenThread;
 }) {
-  const { catchUp, openThread, threadRef } = props;
-  const state = useEnvironmentThread(threadRef.environmentId, threadRef.threadId);
+  const { catchUp, openThread, state, threadRef } = props;
   const projection = Option.getOrNull(state.data);
   const throughRun = catchUp.held?.throughRunOrdinal ?? null;
   const reentry =
@@ -458,6 +461,7 @@ function ReentryDetails(props: {
   );
 }
 
+/** Loads the whole thread while it is mounted, so only an open panel may render it. */
 function ReentryPanel({
   threadRef,
   thread,
@@ -483,10 +487,22 @@ function ReentryPanel({
   const navigate = useNavigate();
   const { isMobile, setOpenMobile } = useSidebarMobile();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const state = useEnvironmentThread(threadRef.environmentId, threadRef.threadId);
+  const projection = Option.getOrNull(state.data);
   const catchUp = useHeldCatchUp(threadRef, catchUpOnCard);
   const [quote, setQuote] = useState<AgentCatchUpQuote | null>(null);
   const commentRef = useRef<HTMLTextAreaElement>(null);
   const [added, setAdded] = useState<"added" | "refused" | null>(null);
+  const [showsDraft, setShowsDraft] = useState(false);
+  const hasDraft = useComposerDraftStore((drafts) =>
+    composerDraftHasUserContent(drafts.getComposerDraft(threadRef)),
+  );
+  // The thread shows a question to answer in the place of the draft, as its composer decides it.
+  const asks =
+    projection === null
+      ? thread.source.pendingRuntimeRequest?.kind === "user_input"
+      : derivePendingThreadRequests(projection).userInputs.length > 0;
+  const draftIsHidden = asks && hasDraft;
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   const cite: CiteCatchUp = (part, text) => {
     if (catchUp.held === null) return;
@@ -500,23 +516,26 @@ function ReentryPanel({
     setQuote({ catchUp: catchUp.held, part, text });
   };
   const selection = useCatchUpSelection(scroller, cite);
+  const addToDraft = (cited: AgentCatchUpQuote, comment: string) =>
+    addQuoteToDraft(threadRef, formatCatchUpQuote(cited, comment, timestampFormat));
   const endComment = (outcome: typeof added) => {
     setQuote(null);
     setAdded(outcome);
     if (outcome !== "added") panelRef.current?.focus({ preventScroll: true });
   };
+  const showThread = () => {
+    if (isMobile) setOpenMobile(false);
+    if (revealThreadPopout(threadRef)) return;
+    void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(threadRef) });
+    // Entering another thread focuses its composer. This does the same for the one on screen.
+    restoreFocusOnThreadReenter(threadRef, document);
+  };
   const openThread: OpenThread = (at) => {
     if (agentReentryPanelStays("open-thread")) return;
     closeAgentReentryPanel({ toThread: true });
-    if (isMobile) setOpenMobile(false);
     const quote = at?.quote ?? null;
-    if (at === undefined || quote === null) {
-      if (revealThreadPopout(threadRef)) return;
-      void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(threadRef) });
-      // Entering another thread focuses its composer. This does the same for the one on screen.
-      restoreFocusOnThreadReenter(threadRef, document);
-      return;
-    }
+    if (at === undefined || quote === null) return showThread();
+    if (isMobile) setOpenMobile(false);
     // Scrolls to the reply, loading older history to reach it.
     openAssistantCitation(
       navigate,
@@ -533,6 +552,27 @@ function ReentryPanel({
       null,
     );
   };
+  /** Saves a comment whose panel is already gone, and says so where the user still looks. */
+  const keepComment = (cited: AgentCatchUpQuote, comment: string) => {
+    if (!addToDraft(cited, comment)) {
+      toastManager.add({
+        type: "error",
+        title: "The draft could not take your comment",
+        description: comment,
+      });
+      return;
+    }
+    toastManager.add({
+      type: "success",
+      title: `Added to ${thread.title}’s draft, not sent`,
+      ...(asks
+        ? {
+            description:
+              "Its question has the message box until you answer. The clock button on the agent shows the draft.",
+          }
+        : { actionProps: { children: "Open draft", onClick: showThread } }),
+    });
+  };
   // Unpinned while its panel was open.
   if (view === null) return null;
   return (
@@ -547,6 +587,7 @@ function ReentryPanel({
       <div ref={setScroller} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <ReentryDetails
           threadRef={threadRef}
+          state={state}
           shell={shell}
           view={view}
           catchUp={catchUp}
@@ -555,6 +596,9 @@ function ReentryPanel({
         />
       </div>
       {selection.menu}
+      {quote === null && draftIsHidden && showsDraft ? (
+        <AgentUnsentDraft threadRef={threadRef} />
+      ) : null}
       {quote === null ? (
         <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-border/60 px-4 py-2.5">
           <div role="status" className="min-w-0">
@@ -565,19 +609,29 @@ function ReentryPanel({
               </p>
             ) : added === "refused" ? (
               <p className="text-xs text-error-foreground">The draft could not take the quote</p>
-            ) : catchUp.held === null ? null : (
+            ) : catchUp.held === null || draftIsHidden ? null : (
               <Note>Select any words of the catch-up to cite them</Note>
             )}
           </div>
-          {added === "added" ? (
-            <Button key="draft" size="xs" autoFocus onClick={() => openThread()}>
-              Open draft
-            </Button>
-          ) : (
-            <Button key="thread" size="xs" variant="ghost" onClick={() => openThread()}>
-              Open thread
-            </Button>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {added === "added" || draftIsHidden ? (
+              <Button
+                key="draft"
+                size="xs"
+                variant={added === "added" ? "default" : "ghost"}
+                autoFocus={added === "added"}
+                {...(draftIsHidden ? { "aria-expanded": showsDraft } : {})}
+                onClick={() => (draftIsHidden ? setShowsDraft(!showsDraft) : openThread())}
+              >
+                {draftIsHidden ? (showsDraft ? "Hide draft" : "Show draft") : "Open draft"}
+              </Button>
+            ) : null}
+            {added === "added" ? null : (
+              <Button key="thread" size="xs" variant="ghost" onClick={() => openThread()}>
+                Open thread
+              </Button>
+            )}
+          </div>
         </footer>
       ) : (
         <CatchUpCommentBox
@@ -585,10 +639,8 @@ function ReentryPanel({
           inputRef={commentRef}
           threadRef={threadRef}
           quote={quote}
-          onSave={(comment) => {
-            const text = formatCatchUpQuote(quote, comment, timestampFormat);
-            endComment(addQuoteToDraft(threadRef, text) ? "added" : "refused");
-          }}
+          onSave={(comment) => endComment(addToDraft(quote, comment) ? "added" : "refused")}
+          onLeftBehind={(comment) => keepComment(quote, comment)}
           onCancel={() => endComment(null)}
         />
       )}

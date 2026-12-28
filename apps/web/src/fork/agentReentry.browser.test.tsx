@@ -1320,6 +1320,165 @@ it("saves a comment under way when the user goes on to cite something else", asy
   expect(draftOf(id).endsWith("\n\nIs it still this?")).toBe(true);
 });
 
+const keepDraftsApart = (): Disposable => ({
+  [Symbol.dispose]: () => useComposerDraftStore.setState({ draftsByThreadKey: {} }),
+});
+
+/** Starts a comment on the goal of an agent, with another thread and its message on screen. */
+async function commentOnGoal(app: { path: () => string }, words: string) {
+  await userEvent.click(row("Short Replies"));
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/short-replies$/u));
+  await act(() => {
+    setDraft("short-replies", "For the ticket agent");
+    setDraft("retry-backoff-pr", "Half a thought");
+  });
+  await userEvent.hover(row("Retry-backoff PR"));
+  await userEvent.click(inspect("Retry-backoff PR"));
+  await userEvent.click(panel.getByRole("button", { name: "Cite Goal" }));
+  await expect.element(comment).toHaveFocus();
+  await userEvent.keyboard(words);
+}
+
+const TAKES_THE_PANEL_AWAY = [
+  {
+    change: "a search hides the agent",
+    go: async () => {
+      const search = page.getByRole("combobox", { name: "Search threads" });
+      for (let presses = 0; presses < 30 && document.activeElement !== search.element();) {
+        await userEvent.keyboard("{Tab}");
+        presses += 1;
+      }
+      await expect.element(search).toHaveFocus();
+      await userEvent.keyboard("nobody matches this");
+    },
+    back: async () => {
+      await userEvent.clear(page.getByRole("combobox", { name: "Search threads" }));
+    },
+  },
+  {
+    change: "the window narrows to a phone's width",
+    go: () => page.viewport(730, 820),
+    back: () => page.viewport(1440, 820),
+  },
+];
+
+it.each(TAKES_THE_PANEL_AWAY)(
+  "keeps a comment under way in its agent's draft when $change",
+  async ({ go, back }) => {
+    const id = "retry-backoff-pr";
+    await using app = await openSidebar({ width: 1440, catchUps: [catchUpFor(id)] });
+    using _drafts = keepDraftsApart();
+    await commentOnGoal(app, "Is it still this?");
+    const sent = sentMessages().length;
+    await go();
+    await expect.element(panel).not.toBeInTheDocument();
+    // The panel is gone, so something else has to say where the comment went.
+    await expect
+      .element(page.getByText("Added to Retry-backoff PR’s draft, not sent"))
+      .toBeVisible();
+    await back();
+    await expect.element(row("Retry-backoff PR")).toBeVisible();
+    const kept = draftOf(id);
+    expect(kept).toMatch(
+      /^Half a thought\n\n> \*\*Generated catch-up by gpt-6-luna\*\* · Goal · written [^\n]*\n> \n> Get the retry-backoff change through review\.\n\nIs it still this\?$/u,
+    );
+    expect(draftOf("short-replies")).toBe("For the ticket agent");
+    expect(app.path()).toMatch(/\/short-replies$/u);
+
+    await userEvent.click(page.getByRole("button", { name: "Open draft" }));
+    await vi.waitFor(() => expect(app.path()).toMatch(/\/retry-backoff-pr$/u));
+    await composerFocused();
+    expect(draftOf(id)).toBe(kept);
+    expect(sentMessages()).toHaveLength(sent);
+  },
+);
+
+it.each(TAKES_THE_PANEL_AWAY)(
+  "adds nothing for a comment already saved or discarded when $change",
+  async ({ go, back }) => {
+    const id = "retry-backoff-pr";
+    await using app = await openSidebar({ width: 1440, catchUps: [catchUpFor(id)] });
+    using _drafts = keepDraftsApart();
+    await commentOnGoal(app, "Is it still this?{Enter}");
+    await expect.element(openDraft).toHaveFocus();
+    const saved = draftOf(id);
+    expect(saved.split("Is it still this?")).toHaveLength(2);
+    await userEvent.click(panel.getByRole("button", { name: "Cite Next" }));
+    await userEvent.keyboard("Never mind{Escape}");
+    await userEvent.click(panel.getByRole("button", { name: "Discard" }));
+    await go();
+    await expect.element(panel).not.toBeInTheDocument();
+    await back();
+    await expect.element(row("Retry-backoff PR")).toBeVisible();
+    expect(draftOf(id)).toBe(saved);
+  },
+);
+
+it("shows the whole draft in place while the agent's question holds the message box", async () => {
+  await using app = await openSidebar({ catchUps: [catchUpFor(DEPLOY)] });
+  using _drafts = keepDraftsApart();
+  await act(() => setDraft(DEPLOY, "Half a thought"));
+  const commands = dispatchedCommands().length;
+  await userEvent.hover(row("Prod Deploy Agent"));
+  await userEvent.click(inspect("Prod Deploy Agent"));
+  await expect.element(panel.getByText("Which region should take 7.18 first?")).toBeInTheDocument();
+  await userEvent.click(panel.getByRole("button", { name: "Cite Goal" }));
+  await userEvent.keyboard("Is it still this?{Enter}");
+  await expect
+    .element(panel.getByText("Added to Prod Deploy Agent’s draft, not sent"))
+    .toBeVisible();
+
+  // The thread would show the question and not the draft.
+  const before = app.path();
+  expect(openDraft.elements()).toHaveLength(0);
+  await expect.element(panel.getByRole("button", { name: "Show draft" })).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  const draft = panel.getByRole("region", { name: "Unsent message" });
+  for (const words of ["Half a thought", RETRY_CATCH_UP.glance.goal, "Is it still this?"]) {
+    await expect.element(draft.getByText(words)).toBeInTheDocument();
+  }
+  await expect.element(draft.getByText(/^Generated catch-up by gpt-6-luna/u)).toBeInTheDocument();
+  await expect.element(panel.getByText(/until you answer/u)).toBeVisible();
+  expect(app.path()).toBe(before);
+  const saved = draftOf(DEPLOY);
+  await userEvent.click(panel.getByRole("button", { name: "Hide draft" }));
+  await expect.element(draft).not.toBeInTheDocument();
+
+  // It is there to read again later, and the question still opens as it did.
+  await userEvent.keyboard("{Escape}");
+  await expect.element(panel).not.toBeInTheDocument();
+  await userEvent.hover(row("Prod Deploy Agent"));
+  await userEvent.click(inspect("Prod Deploy Agent"));
+  await expect.element(panel.getByRole("button", { name: "Show draft" })).toBeVisible();
+  await userEvent.click(panel.getByRole("button", { name: "Open thread to answer" }));
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/prod-deploy-agent$/u));
+  await expect.element(page.getByText("Lowest traffic at this hour").first()).toBeVisible();
+  expect(draftOf(DEPLOY)).toBe(saved);
+  expect(
+    dispatchedCommands()
+      .slice(commands)
+      .filter(({ type }) => /message|request/u.test(type)),
+  ).toEqual([]);
+});
+
+it("describes keys that only save, because nothing sends from the comment box", async () => {
+  const id = "retry-backoff-pr";
+  await using app = await openSidebar({ catchUps: [catchUpFor(id)] });
+  using _drafts = keepDraftsApart();
+  await commentOnGoal(app, "Is it still this?");
+  const sent = sentMessages().length;
+  await expect
+    .element(comment)
+    .toHaveAttribute(
+      "aria-description",
+      "Enter to save the comment to the draft, which sends nothing. Shift+Enter for a new line.",
+    );
+  await userEvent.keyboard("{Control>}{Enter}{/Control}");
+  await expect.element(openDraft).toHaveFocus();
+  expect(draftOf(id).endsWith("\n\nIs it still this?")).toBe(true);
+  expect(sentMessages()).toHaveLength(sent);
+});
+
 it("leaves the draft alone when the citation is cancelled, and asks before it drops a comment", async () => {
   const id = "retry-backoff-pr";
   await using _app = await openSidebar({ catchUps: [catchUpFor(id)] });

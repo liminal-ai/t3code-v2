@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
 import { useAtomValue } from "@effect/atom-react";
 import {
   ASSISTANT_CITATION_MAX_COMMENT_LENGTH,
@@ -162,13 +163,16 @@ export function useCatchUpSelection(scroller: HTMLElement | null, cite: CiteCatc
 
 /**
  * The comment box that Cite opens on a reply, under the words it is about. Something that would
- * close the panel saves a comment under way first, as it does there, and Escape asks.
+ * close the panel saves a comment under way first, as it does there, and Escape asks. The panel
+ * can also go without closing: its row leaves the sidebar, or the window gets a phone's width.
  */
 export function CatchUpCommentBox(props: {
   readonly inputRef: RefObject<HTMLTextAreaElement | null>;
   readonly threadRef: ScopedThreadRef;
   readonly quote: AgentCatchUpQuote;
   readonly onSave: (comment: string) => void;
+  /** Takes a comment that was neither saved nor discarded when the box went away. */
+  readonly onLeftBehind: (comment: string) => void;
   readonly onCancel: () => void;
 }) {
   const { inputRef, quote, threadRef } = props;
@@ -176,23 +180,35 @@ export function CatchUpCommentBox(props: {
   const { author, rest } = quoteByline(quote, timestampFormat);
   const editorRef = useRef<AssistantCitationCommentEditorHandle>(null);
   const comment = useRef("");
+  const settled = useRef(false);
   const settingUpVoice = useRef(false);
+  const save = (text: string) => {
+    settled.current = true;
+    props.onSave(text);
+  };
   const settle = useEffectEvent((reason: string) => {
     const editor = editorRef.current;
     if (!editor) return false;
     if (settingUpVoice.current) return true;
     if (reason === "escape-key") return editor.confirmDiscard();
-    if (editor.finish(props.onSave)) return true;
+    if (editor.finish(save)) return true;
     if (comment.current.trim() === "") return false;
     if (comment.current.length > ASSISTANT_CITATION_MAX_COMMENT_LENGTH) return true;
-    props.onSave(comment.current);
+    save(comment.current);
     // What the user went on to does not hide where the comment went. Anything else stays to show it.
     return reason !== "cite" && reason !== "open-thread";
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers with the panel's store for as long as a comment is under way, and takes the focus as Cite's own box does
+  const leaveBehind = useEffectEvent(() => {
+    if (!settled.current && comment.current.trim() !== "") props.onLeftBehind(comment.current);
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers with the panel's store for as long as a comment is under way, takes the focus as Cite's own box does, and hands over the comment when the box goes
   useEffect(() => {
     inputRef.current?.focus({ preventScroll: true });
-    return holdAgentReentryPanel((reason) => settle(reason));
+    const release = holdAgentReentryPanel((reason) => settle(reason));
+    return () => {
+      release();
+      leaveBehind();
+    };
   }, [inputRef]);
   return (
     <div
@@ -230,11 +246,15 @@ export function CatchUpCommentBox(props: {
         onVoiceSetupOpenChange={(open) => {
           settingUpVoice.current = open;
         }}
+        keysDescription="Enter to save the comment to the draft, which sends nothing. Shift+Enter for a new line."
         onSubmit={(text) => {
-          props.onSave(text);
+          save(text);
           return true;
         }}
-        onCancel={props.onCancel}
+        onCancel={() => {
+          settled.current = true;
+          props.onCancel();
+        }}
       />
     </div>
   );

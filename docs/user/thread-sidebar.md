@@ -119,7 +119,10 @@ on the row. The words stay as they are while you read them. When a newer catch-u
 quote button beside it, then write a comment and save. The quote and your comment go to the end of
 that agent's unsent message, below anything you had already written, and nothing is sent. The quote
 names the model that wrote it and when, so the agent does not take it for your words or its own. You
-can cite more, then choose **Open draft** to read the message and send it.
+can cite more, then choose **Open draft** to read the message and send it. While the agent waits for
+your answer to a question, its thread shows the question in place of the message, so choose **Show
+draft** to read all of it here. A comment you have started is also saved there when the panel goes
+away, such as when a search hides the agent or you make the window narrow.
 
 A model writes the catch-up, so check the source before a decision that matters. It uses some of
 your provider's usage. The conversation goes only to the provider the thread already runs on, and
