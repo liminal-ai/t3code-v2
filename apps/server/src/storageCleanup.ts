@@ -48,6 +48,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ServerConfig from "./config.ts";
+import * as BoatService from "./fork/boat/BoatService.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
@@ -376,6 +377,7 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const taskFolders = yield* TaskFolders.TaskFolders;
+  const boat = Option.getOrUndefined(yield* Effect.serviceOption(BoatService.BoatService));
   const orphanSizes = new Map<string, number | null>();
 
   const platform = yield* HostProcess.Platform;
@@ -2044,7 +2046,8 @@ const make = Effect.gen(function* () {
             )
               return waitForStop("provider session is still open");
           }
-          return null;
+          // Last, because it asks lim-boat about a Boat thread's box.
+          return yield* boat?.worktreeHold(guardedPath) ?? Effect.succeed(null);
         });
         const settingsChangedSinceCheck = Effect.gen(function* () {
           const currentSettings = yield* settingsService.getSettings;

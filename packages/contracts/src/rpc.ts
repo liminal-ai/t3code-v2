@@ -8,6 +8,7 @@ import {
 import { OrchestrationDispatchCommandError } from "./orchestrationDispatch.ts";
 import { FORK_AGENT_CATCH_UP_RPCS } from "./fork/agentCatchUp.ts";
 import { FORK_ARTIFACTS_RPCS } from "./fork/artifacts.ts";
+import { FORK_BOAT_RPCS } from "./fork/boat.ts";
 import { FORK_SETTINGS_RPCS } from "./fork/forkSettings.ts";
 import {
   AgentMcpServers,
@@ -3085,4 +3086,5 @@ export const WsRpcGroup = RpcGroup.make(
   ...FORK_SETTINGS_RPCS,
   ...FORK_ARTIFACTS_RPCS,
   ...FORK_AGENT_CATCH_UP_RPCS,
+  ...FORK_BOAT_RPCS,
 ).middleware(RpcScopeAuthorization);

@@ -41,6 +41,7 @@ import {
 import type { TerminalSummary } from "@t3tools/contracts/terminal";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "./config.ts";
+import * as BoatService from "./fork/boat/BoatService.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
@@ -1187,6 +1188,36 @@ const submoduleCleanupFixture = () =>
     yield* recordSubmodules();
     return { ...fixture, submodule, child, recordSubmodules };
   });
+
+it.live("keeps a deleted thread's worktree until its Boat box is gone", () => {
+  let hold: string | null = "Boat box bx_1 still holds this worktree's work.";
+  const checked: string[] = [];
+  return runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* cleanupFixture();
+      fixture.setDeletedThreads([
+        shell({ branch: "feature", worktreePath: fixture.worktree, deletedAt: at(-DAY_MS) }),
+      ]);
+      fixture.setThreads([]);
+      const entry = Effect.map(fixture.service.runNow, (report) =>
+        report.entries.find(({ path }) => path === fixture.worktree),
+      );
+      expect(yield* entry).toMatchObject({ outcome: "kept", reason: hold });
+      expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      hold = null;
+      expect(yield* entry).toMatchObject({ outcome: "removed" });
+      expect(new Set(checked)).toEqual(new Set([fixture.worktree]));
+    }).pipe(
+      Effect.provideService(BoatService.BoatService, {
+        worktreeHold: (worktreePath: string) =>
+          Effect.sync(() => {
+            checked.push(worktreePath);
+            return hold;
+          }),
+      } as unknown as BoatService.BoatService["Service"]),
+    ),
+  );
+});
 
 it.live("removes a task folder's clean worktrees and keeps the one with uncommitted work", () =>
   runCleanupTest(

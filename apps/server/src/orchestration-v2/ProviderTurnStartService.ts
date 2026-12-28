@@ -1641,10 +1641,15 @@ export const layer: Layer.Layer<
       const resolvedPolicy = sharedPolicy ?? (yield* resolvePolicy);
       if (resolvedPolicy._tag === "Failure") {
         const error = resolvedPolicy.failure;
-        if (error._tag !== "RuntimePolicyAboveCeilingError") return yield* error;
+        if (error._tag !== "RuntimePolicyAboveCeilingError" && error._tag !== "BoatError")
+          return yield* error;
         yield* settleStartFailure({
-          signal: "runtime-mode-above-ceiling",
-          title: "Thread mode is above the policy limit",
+          signal:
+            error._tag === "BoatError" ? "boat-box-not-started" : "runtime-mode-above-ceiling",
+          title:
+            error._tag === "BoatError"
+              ? "This thread's Boat box is not started"
+              : "Thread mode is above the policy limit",
           error,
           message: error.message,
         });

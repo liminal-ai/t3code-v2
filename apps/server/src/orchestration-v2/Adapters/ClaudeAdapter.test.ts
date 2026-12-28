@@ -711,6 +711,34 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     assert.isUndefined(options.extraArgs?.["dangerously-skip-permissions"]);
   });
 
+  it("carries a Boat thread's rules in the system prompt of every query, and only a Boat thread's", () => {
+    const append = (resume: boolean, boat?: string) =>
+      (
+        ClaudeAdapter.makeClaudeQueryOptions({
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          nativeThreadId: "native-boat",
+          resume,
+          cwd: "/workspace",
+          boat,
+        }).systemPrompt as { readonly append: string }
+      ).append;
+    const boat = "<boat_vm>\nIts box: bx_1.\n</boat_vm>";
+    for (const resume of [false, true]) {
+      assert.include(append(resume, boat), `\n\n${boat}`);
+      assert.equal(append(resume, boat).replace(`\n\n${boat}`, ""), append(resume));
+      assert.notInclude(append(resume), "boat_vm");
+    }
+    const key = (rules?: string) =>
+      ClaudeAdapter.claudeEffectiveQueryPolicyKey(
+        { permissionMode: "default", installPermissionCallback: false },
+        {},
+        undefined,
+        rules,
+      );
+    assert.notEqual(key(boat), key());
+    assert.notInclude(key(), "boat");
+  });
+
   it("passes workspace folders and every --add-dir and --plugin-dir launch directory to Claude", () => {
     const options = ClaudeAdapter.makeClaudeQueryOptions({
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,

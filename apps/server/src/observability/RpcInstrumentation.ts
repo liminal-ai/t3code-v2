@@ -10,6 +10,7 @@ import * as RpcSchema from "effect/rpc/RpcSchema";
 
 import * as AgentCatchUpRpc from "../fork/AgentCatchUpRpc.ts";
 import * as ArtifactRpc from "../fork/artifacts/ArtifactRpc.ts";
+import * as BoatRpc from "../fork/boat/BoatRpc.ts";
 import * as ForkSettings from "../fork/ForkSettings.ts";
 import { rpcRequestDuration, rpcRequestsTotal, withMetrics } from "./Metrics.ts";
 
@@ -20,6 +21,7 @@ const RPC_AGGREGATES = {
   ...ForkSettings.RPC_AGGREGATES,
   ...ArtifactRpc.RPC_AGGREGATES,
   ...AgentCatchUpRpc.RPC_AGGREGATES,
+  ...BoatRpc.RPC_AGGREGATES,
   [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: "orchestrationV2",
   [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: "orchestration",
   [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork]: "orchestration",

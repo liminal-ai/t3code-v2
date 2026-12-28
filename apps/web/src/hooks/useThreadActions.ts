@@ -63,6 +63,7 @@ import {
 } from "../state/entities";
 import { useUiStateStore } from "../uiStateStore";
 import { useDiffPanelStore } from "../diffPanelStore";
+import { useSettleBoatBox } from "../fork/boat/boatBoxQuestion";
 import { usePreviewMiniPlayerStore } from "../previewMiniPlayerStore";
 import { clearThreadPreviewState } from "../previewStateStore";
 import { useRightPanelStore } from "../rightPanelStore";
@@ -416,6 +417,7 @@ export function useThreadActions() {
   const removeWorktree = useAtomCommand(vcsEnvironment.removeWorktree, {
     reportFailure: false,
   });
+  const settleBoatBox = useSettleBoatBox();
   const loadSessionState = useAtomQueryRunner(environmentSession.sessionStateAtom, {
     reportFailure: false,
   });
@@ -503,6 +505,14 @@ export function useThreadActions() {
         ),
       );
     }
+
+    const boatBox = await settleBoatBox({
+      threadRef,
+      title: thread.title,
+      worktreePath: thread.worktreePath,
+      purpose: "archive",
+    });
+    if (boatBox === "cancelled") return AsyncResult.failure(Cause.interrupt());
 
     const currentRouteThreadRef = getCurrentRouteThreadRef();
     const shouldNavigateToDraft =
@@ -724,6 +734,14 @@ export function useThreadActions() {
       );
     };
     const orphanedWorktreePath = await findOrphanedWorktreePath(survivingThreads);
+    const boatBox = await settleBoatBox({
+      threadRef,
+      title: thread.title,
+      worktreePath: thread.worktreePath,
+      purpose: "delete",
+      orphansWorktree: orphanedWorktreePath !== null,
+    });
+    if (boatBox === "cancelled") return AsyncResult.failure(Cause.interrupt());
     const displayWorktreePath = orphanedWorktreePath
       ? formatWorktreePathForDisplay(orphanedWorktreePath)
       : null;
@@ -747,7 +765,7 @@ export function useThreadActions() {
     const automaticWorktreeCleanup = environmentSettings
       ? resolveWorktreeCleanup(environmentSettings, thread.projectId).worktreeOnDelete
       : false;
-    if (canDeleteWorktree && localApi && !automaticWorktreeCleanup) {
+    if (canDeleteWorktree && localApi && !automaticWorktreeCleanup && boatBox === "none") {
       const confirmationResult = await settlePromise(() =>
         localApi.dialogs.confirm(
           [

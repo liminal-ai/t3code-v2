@@ -25,6 +25,7 @@ import {
 import type { DeviceListInput } from "@t3tools/contracts/device";
 import { FORK_AGENT_CATCH_UP_RPC_SCOPES } from "@t3tools/contracts/fork/agentCatchUp";
 import { FORK_ARTIFACTS_RPC_SCOPES } from "@t3tools/contracts/fork/artifacts";
+import { FORK_BOAT_RPC_SCOPES } from "@t3tools/contracts/fork/boat";
 import { FORK_SETTINGS_RPC_SCOPES } from "@t3tools/contracts/fork/forkSettings";
 import {
   ORCHESTRATION_V2_WS_METHODS,
@@ -54,6 +55,7 @@ export const RPC_REQUIRED_SCOPES = {
   ...FORK_SETTINGS_RPC_SCOPES,
   ...FORK_ARTIFACTS_RPC_SCOPES,
   ...FORK_AGENT_CATCH_UP_RPC_SCOPES,
+  ...FORK_BOAT_RPC_SCOPES,
   [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork]: AuthOrchestrationReadScope,

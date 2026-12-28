@@ -113,6 +113,7 @@ import {
 } from "../sourceControl/threadPullRequests.ts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { threadToolOverridesEqual } from "@t3tools/shared/agentTools";
+import * as BoatService from "../fork/boat/BoatService.ts";
 import * as LimbaseMigration from "../fork/LimbaseMigration.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { countProjectMonogramGraphemes } from "@t3tools/shared/projectMonogram";
@@ -2074,6 +2075,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
+  const boat = Option.getOrUndefined(yield* Effect.serviceOption(BoatService.BoatService));
   // Dispatch records the checkpoint root. ProviderTurnStartService discovers the live folders after commit.
   const resolveCheckpointCwd = (thread: OrchestrationV2AppThread, modelSelection: ModelSelection) =>
     runtimePolicy
@@ -4398,6 +4400,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       commandId: command.commandId,
       commandType: command.type,
       cause: `This thread's worktree could not be created, so it will not run in the project's own checkout. Launch a new thread to try again. ${failure}`,
+    });
+  });
+
+  // Turn start refuses a Boat thread without a box too; refusing the send tells its sender now.
+  // While the launch still prepares, the message queues behind it.
+  const ensureBoatBox = Effect.fn("Orchestrator.ensureBoatBox")(function* (
+    command: Extract<DispatchCommand, { readonly type: "message.dispatch" }>,
+  ) {
+    const refusal = yield* (
+      boat?.turnGuidance(command.threadId).pipe(
+        Effect.as(null),
+        Effect.catch((error) => Effect.succeed(error.message)),
+      ) ?? Effect.succeed(null)
+    );
+    if (refusal === null) return;
+    const { runs } = yield* projectionStore
+      .getThreadRecords(command.threadId, ["runs"])
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+        ),
+      );
+    if (runs.some(isActiveRun)) return;
+    return yield* new OrchestratorCommandRejectedError({
+      commandId: command.commandId,
+      commandType: command.type,
+      cause: refusal,
     });
   });
 
@@ -20460,11 +20489,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   }, withCommandMetrics);
 
+  // A Boat box stays with its worktree, so no thread leaves one while the box is there. A thread
+  // that then leaves is no longer a Boat thread.
+  const leaveBoatWorktree = Effect.fn("Orchestrator.leaveBoatWorktree")(function* (
+    boatService: BoatService.BoatService["Service"],
+    command: Extract<
+      DispatchCommand,
+      { readonly type: "thread.workspace.move" | "thread.metadata.update" }
+    >,
+    dispatch: ReturnType<typeof dispatchCommandWithReceipt>,
+  ) {
+    const from = (yield* findThread(command.threadId))?.worktreePath ?? null;
+    if (from === null || command.worktreePath === from) return yield* dispatch;
+    const hold = yield* boatService.moveHold(from);
+    if (hold !== null) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: hold,
+      });
+    }
+    return yield* dispatch.pipe(
+      Effect.tap(() =>
+        boatService
+          .unbind(command.threadId, { keepUnstarted: command.type === "thread.metadata.update" })
+          .pipe(Effect.ignore({ log: true })),
+      ),
+      Effect.uninterruptible,
+    );
+  });
+
   // Before releasing the thread lock, an accepted Stop must invalidate waiting retries, and a
   // committed move must drop the launch failure of the workspace it left.
   const dispatchWithReceiptEffect: typeof dispatchCommandWithReceipt = (...args) => {
     const [command] = args;
-    const dispatch = dispatchCommandWithReceipt(...args);
+    const accepted = dispatchCommandWithReceipt(...args);
+    const dispatch =
+      boat !== undefined &&
+      (command.type === "thread.workspace.move" || command.type === "thread.metadata.update") &&
+      command.worktreePath !== undefined
+        ? leaveBoatWorktree(boat, command, accepted)
+        : accepted;
     if (command.type !== "thread.stop" && command.type !== "thread.workspace.move") return dispatch;
     return dispatch.pipe(
       Effect.tap((result) => {
@@ -20567,6 +20632,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.dispatchMode.type === "queue_after_active")
     ) {
       yield* ensureLaunchWorktree(command);
+      yield* ensureBoatBox(command);
     }
     const dispatch = threadDispatch.withLock(
       commandThreadId(command),

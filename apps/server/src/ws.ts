@@ -277,6 +277,7 @@ import * as ManagedProviders from "./policy/managedProviders.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as AgentCatchUpRpc from "./fork/AgentCatchUpRpc.ts";
 import * as ArtifactRpc from "./fork/artifacts/ArtifactRpc.ts";
+import * as BoatRpc from "./fork/boat/BoatRpc.ts";
 import * as ForkSettingsRpc from "./fork/ForkSettingsRpc.ts";
 import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
@@ -3742,6 +3743,8 @@ const layerWsRpc = (
         const forkSettingsHandlers = yield* ForkSettingsRpc.wsHandlers;
         const forkArtifactsHandlers = yield* ArtifactRpc.wsHandlers;
         const forkAgentCatchUpHandlers = yield* AgentCatchUpRpc.wsHandlers;
+        const forkBoatHandlers = yield* BoatRpc.wsHandlers;
+        const checkBoatWorktree = yield* BoatRpc.worktreeRemovalCheck;
         const handlers = RemainingWsRpcGroup.of({
           [WS_METHODS.issuesList]: (input) => issues.list(input),
           [WS_METHODS.issuesSummaries]: (input) => issues.summaries(input),
@@ -3761,6 +3764,7 @@ const layerWsRpc = (
           ...forkSettingsHandlers,
           ...forkArtifactsHandlers,
           ...forkAgentCatchUpHandlers,
+          ...forkBoatHandlers,
           [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) =>
             threadManagement.stopWorkflow(input),
           [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: (input) =>
@@ -5042,33 +5046,34 @@ const layerWsRpc = (
               Effect.tap(() => refreshStatusForCwd(input.cwd)),
             ),
           [WS_METHODS.vcsRemoveWorktree]: (input) =>
-            taskFolders
-              .removeWorktree({
-                cwd: input.cwd,
-                path: input.path,
-                force: input.force === true,
-                projectCommands,
-              })
-              .pipe(
-                Effect.mapError((cause) =>
-                  cause._tag === "TaskFolderError"
-                    ? new GitCommandError({
-                        operation: "TaskFolders.remove",
-                        command: "git worktree remove",
-                        cwd: input.cwd,
-                        detail: cause.detail,
-                      })
-                    : cause,
-                ),
-                // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
-                // second refresh would queue behind this one and reread an unchanged repository.
-                // Subscribers of the removed checkout learn it is no longer a repository.
-                Effect.tap(() =>
-                  vcsStatusBroadcaster
-                    .refreshLocalStatus(input.path)
-                    .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
-                ),
+            checkBoatWorktree(input).pipe(
+              Effect.andThen(
+                taskFolders.removeWorktree({
+                  cwd: input.cwd,
+                  path: input.path,
+                  force: input.force === true,
+                  projectCommands,
+                }),
               ),
+              Effect.mapError((cause) =>
+                cause._tag === "TaskFolderError"
+                  ? new GitCommandError({
+                      operation: "TaskFolders.remove",
+                      command: "git worktree remove",
+                      cwd: input.cwd,
+                      detail: cause.detail,
+                    })
+                  : cause,
+              ),
+              // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
+              // second refresh would queue behind this one and reread an unchanged repository.
+              // Subscribers of the removed checkout learn it is no longer a repository.
+              Effect.tap(() =>
+                vcsStatusBroadcaster
+                  .refreshLocalStatus(input.path)
+                  .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
+              ),
+            ),
           [WS_METHODS.vcsCreateRef]: (input) =>
             (input.switchRef
               ? captureBeforeCheckout("GitWorkflowService.createRef", input.cwd).pipe(
