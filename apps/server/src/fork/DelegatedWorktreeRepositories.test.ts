@@ -89,7 +89,7 @@ const prepared = Effect.fn("test.prepared")(function* (threadId: ThreadId) {
     Stream.runHead,
   );
   const projection = yield* threads.getThreadProjection(threadId);
-  assert.equal(projection.runs[0]?.status, "starting");
+  assert.equal(projection.runs[0]?.status, "starting", JSON.stringify(projection.turnItems.at(-1)));
   return projection.thread;
 });
 
@@ -200,20 +200,25 @@ const delegate = Effect.fn("test.delegate")(function* (
   const child = yield* prepared(task.childThreadId);
   assert(child.worktreePath !== null);
   const folder = yield* taskFolders.find(child.worktreePath);
-  const nested = folder?.repositories ?? [];
+  const nested = (folder?.repositories ?? []).map((repository) => repository.name);
   // A repository is in the child's folder only as its own checkout, never as an empty folder.
   const onDisk = yield* fs.readDirectory(child.worktreePath);
   assert.sameMembers(
     onDisk.filter((entry) => entry.startsWith("repo")),
-    nested.map((repository) => repository.name),
+    nested.filter((name) => name.startsWith("repo")),
   );
   const { runs } = yield* threads.getThreadProjection(task.childThreadId);
   return {
     worktreePath: child.worktreePath,
     hasRoot: yield* fs.exists(path.join(child.worktreePath, ".git")),
-    nested: nested.map((repository) => repository.name).toSorted(),
+    nested: nested.toSorted(),
     strategy: runs[0]?.workspacePreparation,
   };
+});
+
+const assertNoTask = Effect.fn("test.assertNoTask")(function* (threadId: ThreadId) {
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  assert.lengthOf((yield* threads.getThreadProjection(threadId)).subagents, 0);
 });
 
 const names = (count: number) => Array.from({ length: count }, (_, index) => `repo${index + 1}`);
@@ -231,7 +236,7 @@ it("agents are offered repositories, and told that a nested repository needs it"
   });
   for (const nativeSubagents of [true, false]) {
     const [orchestration] = t3CodeOrchestrationSections(nativeSubagents);
-    assert.include(orchestration, "plus `repositories` for nested repos");
+    assert.include(orchestration, "`repositories` for nested repos");
   }
 });
 
@@ -319,9 +324,131 @@ it.layer(layerServer)("delegate_task worktree repositories", (it) => {
         assert.deepInclude(otherProject, { code: "invalid_request" });
         assert.include(String(otherProject), "A local task runs in this thread's project.");
 
-        const threads = yield* ThreadManagement.ThreadManagementService;
-        const { subagents } = yield* threads.getThreadProjection(thread.id);
-        assert.lengthOf(subagents, 0);
+        yield* assertNoTask(thread.id);
+      }),
+    ),
+  );
+
+  it.effect("a named repository that the child would go without is refused", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        for (const root of ["git", "plain"] as const) {
+          const project = yield* makeProject({ name: `unborn-${root}`, root, nested: 1 });
+          const { scope, thread } = yield* makeParent(project, { type: "root" });
+          const unborn = `${project.workspaceRoot}/unborn`;
+          yield* fs.makeDirectory(unborn);
+          yield* git.execute({
+            operation: "delegated-worktree-test",
+            cwd: unborn,
+            args: ["init", "-b", "main"],
+          });
+
+          // Alone, or beside one that has commits.
+          for (const others of [[], [{ path: project.repositories[0]! }]]) {
+            const error = yield* Effect.flip(
+              delegate(scope, { repositories: [...others, { path: unborn }] }),
+            );
+            assert.deepInclude(error, {
+              code: "invalid_request",
+              message: `"${unborn}" has no commit yet, so it cannot get a worktree. Pass \`repositories\` paths from the project's tracked Git folders.`,
+            });
+          }
+          yield* assertNoTask(thread.id);
+        }
+      }),
+    ),
+  );
+
+  it.effect("a named submodule comes only with the repository that holds it", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const projects = yield* ProjectService.ProjectService;
+        const project = yield* makeProject({ name: "submodule", root: "git", nested: 0 });
+        // Folders someone added from outside the project: a repository, and a submodule of it.
+        const library = yield* makeProject({ name: "library", root: "git", nested: 1 });
+        const [submodule] = library.repositories;
+        yield* fs.writeFileString(
+          `${library.workspaceRoot}/.gitmodules`,
+          '[submodule "repo1"]\n\tpath = repo1\n\turl = ./repo1\n',
+        );
+        yield* projects.update({
+          commandId: CommandId.make("command:project:submodule:track"),
+          projectId: project.projectId,
+          trackFolders: [
+            { path: library.workspaceRoot, name: "library" },
+            { path: submodule!, name: "part" },
+          ],
+        });
+        const { scope } = yield* makeParent(project, { type: "root" });
+
+        const alone = yield* Effect.flip(delegate(scope, { repositories: [{ path: submodule }] }));
+        assert.deepInclude(alone, { code: "invalid_request" });
+        assert.include(
+          String(alone),
+          `"${submodule}" is a submodule of a repository the worktree does not hold.`,
+        );
+        const both = yield* delegate(scope, {
+          repositories: [{ path: submodule }, { path: library.workspaceRoot }],
+        });
+        assert.isTrue(both.hasRoot);
+        assert.deepEqual(both.nested, ["library"]);
+      }),
+    ),
+  );
+
+  it.effect("an empty list needs a checkout of the project's own", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+
+        const empty = yield* makeProject({ name: "empty", root: "plain", nested: 0 });
+        const { scope, thread } = yield* makeParent(empty, { type: "root" });
+        assert.deepInclude(yield* Effect.flip(delegate(scope, { repositories: [] })), {
+          code: "invalid_request",
+          message:
+            "The project folder has no repository of its own, and `repositories` names none that can get a worktree. Pass `repositories` paths from the project's tracked Git folders.",
+        });
+        yield* assertNoTask(thread.id);
+
+        // A folder with no nested repository gets a checkout of its own repository, or of the one
+        // it is a part of.
+        for (const root of ["git", "inside-git"] as const) {
+          const project = yield* makeProject({ name: `alone-${root}`, root, nested: 0 });
+          yield* fs.writeFileString(`${project.workspaceRoot}/README.md`, "Alone\n");
+          const repository =
+            root === "git" ? project.workspaceRoot : path.dirname(project.workspaceRoot);
+          for (const args of [
+            ["add", "-A"],
+            ["commit", "-m", "readme"],
+          ])
+            yield* git.execute({ operation: "delegated-worktree-test", cwd: repository, args });
+          const parent = yield* makeParent(project, { type: "root" });
+          const child = yield* delegate(parent.scope, { repositories: [] });
+          const readme = path.join(path.relative(repository, project.workspaceRoot), "README.md");
+          assert.isTrue(yield* fs.exists(path.join(child.worktreePath, readme)));
+          assert.deepEqual(child.nested, []);
+          assert.deepInclude(child.strategy, { startFromOrigin: false, repositories: [] });
+        }
+
+        // A layout command makes its own checkouts, whatever was selected.
+        yield* fs.writeFileString(
+          `${empty.workspaceRoot}/t3.json`,
+          JSON.stringify({ worktreeLayout: { create: "true" } }),
+        );
+        assert.deepEqual(
+          yield* launches.childWorktreeRepositories({
+            projectId: empty.projectId,
+            parentWorktreePath: null,
+            repositories: [],
+          }),
+          [],
+        );
       }),
     ),
   );
@@ -392,21 +519,31 @@ it.layer(layerServer)("delegate_task worktree repositories", (it) => {
     ),
   );
 
-  it.effect("a child of a plain project's task folder gets its parent's repositories", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const project = yield* makeProject({ name: "plain-worktree", root: "plain", nested: 3 });
-        const { scope } = yield* makeParent(project, {
-          type: "worktree",
-          baseRef: "HEAD",
-          repositories: [{ path: project.repositories[0]! }],
-        });
-        assert.deepEqual((yield* delegate(scope)).nested, ["repo1"]);
-        const named = yield* delegate(scope, {
-          repositories: [{ path: project.repositories[2]! }],
-        });
-        assert.deepEqual(named.nested, ["repo3"]);
-      }),
-    ),
+  it.effect.each([{ root: "plain" }, { root: "inside-git" }] as const)(
+    "a child of a task folder of a $root project gets its parent's repositories",
+    ({ root }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const project = yield* makeProject({ name: `task-folder-${root}`, root, nested: 3 });
+          const { scope, thread } = yield* makeParent(project, {
+            type: "worktree",
+            baseRef: "main",
+            branch: "feature/parent",
+            repositories: [{ path: project.repositories[0]! }],
+          });
+          assert.isNotNull(thread.worktreePath);
+
+          const omitted = yield* delegate(scope);
+          assert.isFalse(omitted.hasRoot);
+          assert.deepEqual(omitted.nested, ["repo1"]);
+          const named = yield* delegate(scope, {
+            repositories: [{ path: project.repositories[2]! }],
+          });
+          assert.isFalse(named.hasRoot);
+          assert.deepEqual(named.nested, ["repo3"]);
+          for (const { strategy } of [omitted, named])
+            assert.deepInclude(strategy, { baseRef: "feature/parent" });
+        }),
+      ),
   );
 });

@@ -1184,7 +1184,7 @@ export type OrchestratorMcpRequestSecretResult = typeof OrchestratorMcpRequestSe
 export const OrchestratorMcpEnvironmentLinkInput = Schema.Struct({
   environmentId: Schema.optional(EnvironmentId).annotate({
     description:
-      "The machine, when known, e.g. from a mentioned machine. Otherwise the user picks it in the card.",
+      "The machine, when known, e.g. a mentioned one. Otherwise the user picks it in the card.",
   }),
   url: Schema.optional(TrimmedNonEmptyString).annotate({
     description:

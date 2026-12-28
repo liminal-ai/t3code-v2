@@ -2737,7 +2737,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
               wrapThreadLaunch: (real) =>
                 ThreadLaunchService.ThreadLaunchService.of({
                   ...real,
-                  isNonGitProject: () => Effect.succeed(true),
+                  isPlainFolderProject: () => Effect.succeed(true),
                   childWorktreeRepositories: () => Effect.succeed([{ path: `${workspaceRoot}/a` }]),
                 }),
               wrapGit: (real) =>
@@ -2844,7 +2844,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                 wrapThreadLaunch: (real) =>
                   ThreadLaunchService.ThreadLaunchService.of({
                     ...real,
-                    isNonGitProject: () => Effect.succeed(false),
+                    isPlainFolderProject: () => Effect.succeed(false),
                     childWorktreeRepositories: () => Effect.undefined,
                   }),
               }),

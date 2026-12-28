@@ -117,17 +117,18 @@ function worktreeCheckHint(
 }
 
 /**
- * A task delegated over a link that names no repositories gets the ones a local task from the
- * project's root does.
+ * The worktree of a task delegated over a link holds what a local one from the project's root
+ * does, and is refused before a thread exists when it would not hold what its agent named.
  */
 const withDelegatedRepositories = Effect.fn("mcp.withDelegatedRepositories")(function* (
   projectId: ProjectId,
   strategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined,
 ) {
-  if (strategy?.type !== "worktree" || strategy.repositories !== undefined) return strategy;
+  if (strategy?.type !== "worktree") return strategy;
   const launches = yield* ThreadLaunch.ThreadLaunchService;
+  const { repositories: named } = strategy;
   const repositories = yield* launches
-    .childWorktreeRepositories({ projectId, parentWorktreePath: null })
+    .childWorktreeRepositories({ projectId, parentWorktreePath: null, repositories: named })
     .pipe(
       Effect.mapError(
         (error) =>
@@ -137,7 +138,7 @@ const withDelegatedRepositories = Effect.fn("mcp.withDelegatedRepositories")(fun
           }),
       ),
     );
-  return repositories === undefined
+  return named !== undefined || repositories === undefined
     ? strategy
     : { ...strategy, repositories, discoveredOptional: true };
 });
