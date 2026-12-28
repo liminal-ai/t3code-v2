@@ -315,13 +315,15 @@ export class ThreadLaunchService extends Context.Service<
     /** True only when the project's folder is known not to be a Git repository. */
     readonly isNonGitProject: (projectId: ProjectId) => Effect.Effect<boolean>;
     /**
-     * The repositories a worktree child gets in a project with several: those of the task folder
-     * at `parentWorktreePath`, else every one, since an agent cannot choose them. Fails when that
-     * leaves none of them.
+     * The repositories a worktree child gets in a project with several: the ones its agent named,
+     * else those of the task folder at `parentWorktreePath`. With neither, a project folder that is
+     * a repository itself adds none to it, and a plain one gives every repository. Fails when a
+     * plain folder is left with none, or when a named folder is not a tracked repository.
      */
     readonly childWorktreeRepositories: (input: {
       readonly projectId: ProjectId;
       readonly parentWorktreePath: string | null;
+      readonly repositories?: ReadonlyArray<{ readonly path: string }> | undefined;
     }) => Effect.Effect<ReadonlyArray<{ readonly path: string }> | undefined, TaskFolderError>;
     /**
      * A person's worktree request runs in the folder when the project is a plain folder with no
@@ -2099,6 +2101,23 @@ const make = Effect.gen(function* () {
 
   const childWorktreeRepositories: ThreadLaunchService["Service"]["childWorktreeRepositories"] =
     Effect.fn("ThreadLaunchService.childWorktreeRepositories")(function* (input) {
+      const { projectId, repositories: named } = input;
+      if (named !== undefined) {
+        yield* TaskFolders.requireSomeRepository(
+          yield* taskFolders.plan({ projectId, repositories: named }),
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new TaskFolderError({
+                operation: "plan",
+                detail:
+                  "The project folder has no repository of its own, and `repositories` names none that can get a worktree.",
+                cause,
+              }),
+          ),
+        );
+        return named;
+      }
       const parentFolder =
         input.parentWorktreePath === null
           ? null
@@ -2108,12 +2127,14 @@ const make = Effect.gen(function* () {
           path: repository.repositoryPath,
         }));
         yield* TaskFolders.requireSomeRepository(
-          yield* taskFolders.plan({ projectId: input.projectId, repositories }),
+          yield* taskFolders.plan({ projectId, repositories }),
         );
         return repositories;
       }
-      // delegate_task cannot name repositories, so the agent cannot choose them for its child.
-      const plan = yield* taskFolders.plan({ projectId: input.projectId, uncapped: true });
+      const plan = yield* taskFolders.plan({ projectId, uncapped: true });
+      // The project's own repository is what a child works on. Nested ones can be large, so it gets
+      // only those its agent names. A plain folder has none of its own, so there it gets them all.
+      if (plan?.projectIsRepository === true) return [];
       yield* TaskFolders.requireSomeRepository(plan);
       // Past the cap, the launch's own default selection would take none of them. A layout
       // command picks its own checkouts from an empty selection, so it keeps that.
