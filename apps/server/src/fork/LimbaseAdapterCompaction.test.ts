@@ -125,7 +125,7 @@ const openLimbaseThread = Effect.fn("LimbaseAdapterCompaction.open")(function* (
     );
     return limbasePolicies.get(limbaseThreadId)?.at(-1);
   });
-  return { harness, claude: fake.controller, limbaseThreadId, policyAfterTurn };
+  return { harness, thread, claude: fake.controller, limbaseThreadId, policyAfterTurn };
 });
 
 const reportedWindow = (model: string, contextWindow: number) => ({
@@ -224,6 +224,210 @@ describe("Claude adapter compaction on a Limbase thread", () => {
           target: 60_000,
         });
         assert.strictEqual(limbasePolicies.get(limbaseThreadId)?.length, (sent ?? 0) + 1);
+      }).pipe(Effect.provide(AdapterHarness.testLayer())),
+  );
+
+  const noSettings: ForkSettings.ForkSettingsStore["Service"] = {
+    read: () => Effect.succeed({}),
+    write: () => Effect.void,
+  };
+  const usage = (input: number, cacheWrite: number, cacheRead: number, output = 1) => ({
+    input_tokens: input,
+    cache_creation_input_tokens: cacheWrite,
+    cache_read_input_tokens: cacheRead,
+    output_tokens: output,
+  });
+  const requestStart = (id: string, measured: ReturnType<typeof usage>) =>
+    ClaudeSdkFrames.streamDelta({ type: "message_start", message: { id, usage: measured } });
+  /** What the thread was told of its context, in order: a usage's tokens, or a compaction's counts. */
+  const contextLog = (harness: AdapterHarness.AdapterHarness) => {
+    const log: Array<number | { id: string; before?: number; after?: number }> = [];
+    for (const event of harness.events()) {
+      if (event.type === "provider_turn.updated" && event.providerTurn.tokenUsage) {
+        log.push(event.providerTurn.tokenUsage.usedTokens);
+      }
+      if (event.type === "turn_item.updated" && event.turnItem.type === "compaction") {
+        const { id, beforeTokenCount: before, afterTokenCount: after } = event.turnItem;
+        log.push({
+          id,
+          ...(before === undefined ? {} : { before }),
+          ...(after === undefined ? {} : { after }),
+        });
+      }
+    }
+    return log;
+  };
+  const compactionId = (harness: AdapterHarness.AdapterHarness) =>
+    harness.turnItems().find((item) => item.type === "compaction")?.id ?? "none";
+  const usagesOf = (harness: AdapterHarness.AdapterHarness) =>
+    harness
+      .eventsOf("provider_turn.updated")
+      .flatMap((event) => (event.providerTurn.tokenUsage ? [event.providerTurn.tokenUsage] : []));
+
+  it.effect("sizes a compaction by the first request after it, never by Claude's estimate", () =>
+    Effect.gen(function* () {
+      const { harness, thread, claude } = yield* openLimbaseThread(noSettings, OPUS);
+      yield* thread.startTurn("Work.");
+      yield* claude.emitAndWait(requestStart("msg_before", usage(3, 1_000, 166_000)));
+      yield* claude.emitAndWait(
+        ClaudeSdkFrames.compactBoundary({
+          trigger: "auto",
+          pre_tokens: 167_577,
+          post_tokens: 32_897,
+        }),
+      );
+      // Everything Claude can still say about requests it made before the compaction.
+      yield* claude.emitAndWait(
+        ClaudeSdkFrames.streamDelta({
+          type: "message_delta",
+          delta: {},
+          usage: usage(3, 1_000, 166_000, 500),
+        }),
+      );
+      for (const messageId of ["msg_before", "msg_older"]) {
+        yield* claude.emitAndWait(
+          ClaudeSdkFrames.assistantText("Before.", { messageId, usage: usage(3, 1_000, 166_000) }),
+        );
+      }
+      yield* claude.emitAndWait(requestStart("msg_before", usage(3, 1_000, 166_000)));
+
+      yield* claude.emitAndWait(requestStart("msg_after", usage(2, 58_799, 27_795)));
+      yield* claude.emitAndWait(
+        ClaudeSdkFrames.streamDelta({
+          type: "message_delta",
+          delta: {},
+          usage: { output_tokens: 700 },
+        }),
+      );
+      yield* claude.emitAndWait(requestStart("msg_later", usage(2, 2_000, 86_594)));
+      yield* claude.emitAndWait(ClaudeSdkFrames.result({ result: "Done." }));
+      yield* harness.awaitMatchingEvent(() => harness.terminals().length >= 1, "terminal");
+
+      const id = compactionId(harness);
+      assert.deepEqual(contextLog(harness), [
+        167_004,
+        { id, before: 167_577 },
+        86_597,
+        { id, before: 167_577, after: 86_596 },
+        87_296,
+        88_597,
+      ]);
+    }).pipe(Effect.provide(AdapterHarness.testLayer())),
+  );
+
+  it.effect("measures nothing from a message Claude started before the compaction", () =>
+    Effect.gen(function* () {
+      const { harness, thread, claude } = yield* openLimbaseThread(noSettings, OPUS);
+      yield* thread.startTurn("Work.");
+      yield* claude.emitAndWait(requestStart("msg_a", usage(3, 1_000, 150_000)));
+      yield* claude.emitAndWait(requestStart("msg_b", usage(3, 1_000, 166_000)));
+      yield* claude.emitAndWait(
+        ClaudeSdkFrames.compactBoundary({
+          trigger: "auto",
+          pre_tokens: 167_577,
+          post_tokens: 32_897,
+        }),
+      );
+      const lateDelta = ClaudeSdkFrames.streamDelta({
+        type: "message_delta",
+        delta: {},
+        usage: usage(3, 1_000, 150_000, 500),
+      });
+      yield* claude.emitAndWait(requestStart("msg_a", usage(3, 1_000, 150_000)));
+      yield* claude.emitAndWait(lateDelta);
+
+      yield* claude.emitAndWait(requestStart("msg_c", usage(2, 58_799, 27_795)));
+      yield* claude.emitAndWait(
+        ClaudeSdkFrames.assistantText("Before.", {
+          messageId: "msg_b",
+          usage: usage(3, 1_000, 166_000),
+        }),
+      );
+      yield* claude.emitAndWait(requestStart("msg_a", usage(3, 1_000, 150_000)));
+      yield* claude.emitAndWait(lateDelta);
+      yield* claude.emitAndWait(ClaudeSdkFrames.result({ result: "Done." }));
+      yield* harness.awaitMatchingEvent(() => harness.terminals().length >= 1, "terminal");
+
+      const id = compactionId(harness);
+      assert.deepEqual(contextLog(harness), [
+        151_004,
+        167_004,
+        { id, before: 167_577 },
+        86_597,
+        { id, before: 167_577, after: 86_596 },
+      ]);
+    }).pipe(Effect.provide(AdapterHarness.testLayer())),
+  );
+
+  it.effect("leaves a compaction no request followed without a size, then and in later turns", () =>
+    Effect.gen(function* () {
+      const { harness, thread, claude } = yield* openLimbaseThread(noSettings, OPUS);
+      yield* thread.startTurn("/compact");
+      yield* claude.emitAndWait(
+        ClaudeSdkFrames.compactBoundary({ trigger: "manual", pre_tokens: 0, post_tokens: 118_980 }),
+      );
+      yield* claude.emitAndWait(
+        ClaudeSdkFrames.result({
+          result: "Compacted conversation.",
+          localCommand: "compact",
+          modelUsage: reportedWindow("claude-opus-4-6", 1_000_000),
+        }),
+      );
+      yield* harness.awaitMatchingEvent(() => harness.terminals().length >= 1, "terminal #1");
+
+      yield* thread.startTurn("Go on.", { providerTurnOrdinal: 2 });
+      yield* claude.emitAndWait(requestStart("msg_after", usage(5, 61_440, 200_000)));
+      yield* claude.emitAndWait(ClaudeSdkFrames.result({ result: "Done." }));
+      yield* harness.awaitMatchingEvent(() => harness.terminals().length >= 2, "terminal #2");
+
+      const id = compactionId(harness);
+      assert.deepEqual(contextLog(harness), [{ id }, 261_446]);
+    }).pipe(Effect.provide(AdapterHarness.testLayer())),
+  );
+
+  it.effect(
+    "measures context against the window Claude reported, and the policy by the catalog",
+    () =>
+      Effect.gen(function* () {
+        const { harness, thread, claude, limbaseThreadId } = yield* openLimbaseThread(
+          {
+            read: (owner) =>
+              Effect.succeed(
+                owner.scope === "instance"
+                  ? {
+                      limbaseCompaction: {
+                        compactAt: { percent: 60 },
+                        downTo: { tokens: 100_000 },
+                      },
+                    }
+                  : {},
+              ),
+            write: () => Effect.void,
+          },
+          OPUS,
+        );
+        for (const ordinal of [1, 2]) {
+          yield* thread.startTurn(`Request ${ordinal}`, { providerTurnOrdinal: ordinal });
+          yield* claude.emitAndWait(requestStart(`msg_${ordinal}`, usage(10, 0, 90_000)));
+          yield* claude.emitAndWait(
+            ClaudeSdkFrames.result({
+              result: "Done.",
+              modelUsage: reportedWindow("claude-opus-4-6", 400_000),
+            }),
+          );
+          yield* harness.awaitMatchingEvent(
+            () => harness.terminals().length >= ordinal,
+            `terminal #${ordinal}`,
+          );
+        }
+        assert.deepEqual(
+          usagesOf(harness).map((reported) => reported.maxTokens),
+          [1_000_000, 400_000, 400_000],
+        );
+        assert.deepEqual(limbasePolicies.get(limbaseThreadId)?.at(-1), {
+          trigger: 600_000,
+          target: 100_000,
+        });
       }).pipe(Effect.provide(AdapterHarness.testLayer())),
   );
 });
