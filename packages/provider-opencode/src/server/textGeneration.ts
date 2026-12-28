@@ -9,6 +9,7 @@ import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import { brokenVersionDetail } from "@t3tools/provider-core/server/compatibility";
 import type { OpenCodeSettings } from "../settings.ts";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+import { errorTag } from "@t3tools/shared/observability";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
@@ -254,7 +255,18 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
         yield* Effect.addFinalizer(() =>
           OpenCodeRuntime.runOpenCodeSdk("session.delete", (signal) =>
             client.session.delete({ sessionID: session.data.id }, { signal }),
-          ).pipe(Effect.timeout("5 seconds"), Effect.ignore({ log: "Warn" })),
+          ).pipe(
+            Effect.timeout("5 seconds"),
+            // A catch-up's prompt is a private conversation, which OpenCode's error can quote.
+            input.operation === "generateAgentCatchUp"
+              ? Effect.catch((error) =>
+                  Effect.logWarning("Failed to delete OpenCode text generation session.", {
+                    operation: input.operation,
+                    errorTag: errorTag(error),
+                  }),
+                )
+              : Effect.ignore({ log: "Warn" }),
+          ),
         );
         const selectedAgent = getModelSelectionStringOptionValue(input.modelSelection, "agent");
         const selectedVariant = yield* OpenCodeRuntime.resolveOpenCodeVariant(
@@ -295,10 +307,12 @@ export const makeOpenCodeTextGeneration = Effect.fn("makeOpenCodeTextGeneration"
             ).pipe(
               Effect.interruptible,
               Effect.timeout("10 seconds"),
-              Effect.catch(() =>
+              Effect.catch((error) =>
                 Effect.logWarning(
                   "Failed to stop cancelled OpenCode text generation.",
-                  promptContext,
+                  input.operation === "generateAgentCatchUp"
+                    ? { operation: input.operation, errorTag: errorTag(error) }
+                    : promptContext,
                 ),
               ),
               Effect.asVoid,

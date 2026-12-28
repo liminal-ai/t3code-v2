@@ -24,6 +24,7 @@ import { expect } from "vite-plus/test";
 
 import * as Calls from "../../testkit/story/Calls.ts";
 import * as StubAdapter from "../../testkit/story/StubAdapter.ts";
+import { CATCH_UP_REFUSALS } from "../fork/agentCatchUpModel.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerConfig from "../config.ts";
@@ -362,7 +363,11 @@ it.effect.each(
   Effect.gen(function* () {
     const { calls, exit } = yield* catchUpOnCodex(model, CATCH_UP_STATES[state]);
     expect(calls).toEqual(state === "ready" ? [`codex/${model}`] : []);
-    expect(Exit.isSuccess(exit)).toBe(state === "ready");
+    expect(Exit.isSuccess(exit) ? null : Cause.squash(exit.cause)).toEqual(
+      state === "ready"
+        ? null
+        : expect.objectContaining({ detail: CATCH_UP_REFUSALS["model-unavailable"] }),
+    );
   }),
 );
 
@@ -373,7 +378,9 @@ it.effect.each(Object.keys(CATCH_UP_STATES) as Array<keyof typeof CATCH_UP_STATE
     Effect.gen(function* () {
       const { calls, exit } = yield* catchUpOnCodex("gpt-oss-20b", CATCH_UP_STATES[state]);
       expect(calls).toEqual([]);
-      expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain("to no other");
+      expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toMatchObject({
+        detail: CATCH_UP_REFUSALS["model-not-listed"],
+      });
     }),
 );
 

@@ -9,8 +9,10 @@ import type {
   OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
 } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
+import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -18,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -77,7 +80,9 @@ const layerTextGeneration = Layer.effect(
         model.asked.push({ prompt: request.prompt, modelSelection: request.modelSelection });
         return model.answer;
       }).pipe(
-        Effect.flatMap((reply) => TextGenerationOperations.decodeJsonReply(request, "Test", reply)),
+        Effect.flatMap((reply) =>
+          TextGenerationOperations.decodeJsonReply(request, "Claude", reply),
+        ),
       ),
     ),
   ),
@@ -431,7 +436,7 @@ it.layer(Layer.empty)("AgentCatchUpService", (it) => {
       yield* sweepAt("08:25");
       assert.deepInclude(yield* current, {
         status: "unavailable",
-        error: "Usage limit reached.",
+        error: "The catch-up could not be written.",
         brief: null,
       });
       yield* sweepAt("12:00");
@@ -448,6 +453,137 @@ it.layer(Layer.empty)("AgentCatchUpService", (it) => {
       const failed = yield* current;
       assert.equal(failed?.status, "unavailable");
       assert.equal(failed?.brief?.glance.goal, "Ship v2");
+    }),
+  );
+
+  test(
+    "keeps a provider's diagnostics out of what it shows, stores and logs",
+    Effect.suspend(() => {
+      const secrets = ["SYNTHETIC_SECRET_TOKEN_9f8e7d", "/private/test-only/cred.key"];
+      const diagnostics = `Codex CLI command failed: 401\nkey ${secrets[0]}\nread ${secrets.join(" from ")}`;
+      const failWith = (detail: string) =>
+        Effect.fail(
+          new TextGenerationError({
+            operation: "generateAgentCatchUp",
+            detail,
+            cause: new Error(diagnostics),
+          }),
+        );
+      const logs: Array<{ readonly message: unknown; readonly cause: Cause.Cause<unknown> }> = [];
+      const logger = Logger.make(({ message, cause }) => void logs.push({ message, cause }));
+      return Effect.gen(function* () {
+        const catchUps = yield* service;
+        const stand = yield* model;
+        const sql = yield* SqlClient.SqlClient;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const fileSystem = yield* FileSystem.FileSystem;
+        yield* createThread();
+        yield* happen([...turnEvents(request), ...turnEvents(work)]);
+
+        const expectFailure = Effect.fnUntraced(function* (
+          answer: typeof stand.answer,
+          reason: string,
+          error: string,
+          [warning, errorTag] = ["agent catch-up not written", "TextGenerationError"],
+        ) {
+          stand.answer = answer;
+          logs.length = 0;
+          const seen = yield* catchUps.subscribe.pipe(
+            Stream.tap((event) =>
+              event.type === "snapshot" ? catchUps.refresh(threadId) : Effect.void,
+            ),
+            Stream.takeUntil(
+              (event) => event.type === "updated" && event.catchUp.status === "unavailable",
+            ),
+            Stream.runCollect,
+          );
+          const stored = yield* fileSystem.readFileString(yield* fileOf);
+          const listed = yield* catchUps.list;
+          assert.deepEqual(seen.at(-1), { type: "updated", catchUp: listed[0]! });
+          assert.equal((yield* current)?.error, error);
+          assert.equal(listed[0]?.error, error);
+          assert.equal(JSON.parse(stored).catchUp.error, error);
+          assert.deepEqual(logs, [
+            { message: [warning, { threadId, reason, errorTag }], cause: Cause.empty },
+          ]);
+          for (const secret of secrets) {
+            assert.notInclude(JSON.stringify([seen, listed, stored, logs]), secret);
+          }
+        });
+
+        const unknown = "The catch-up could not be written.";
+        for (const detail of [
+          diagnostics,
+          // Words that T3 Code uses itself count only when they are the whole detail.
+          `${diagnostics}\nCodex CLI request timed out.`,
+          "Codex CLI command failed: fixture returned invalid structured output.",
+        ]) {
+          yield* expectFailure(failWith(detail), "unknown", unknown);
+        }
+        const unlisted =
+          "This agent's provider does not list its model right now, and T3 Code sends the conversation to no other.";
+        yield* expectFailure(failWith(unlisted), "model-not-listed", unlisted);
+        yield* expectFailure(
+          failWith(
+            `Codex does not list ${secrets[0]} now, and T3 Code sends the conversation to no other model.`,
+          ),
+          "model-not-listed",
+          unlisted,
+        );
+        const unavailable =
+          "This agent's own model cannot write a catch-up right now, and T3 Code sends the conversation nowhere else.";
+        yield* expectFailure(failWith(unavailable), "model-unavailable", unavailable);
+        const timedOut = "Writing the catch-up timed out.";
+        for (const detail of [
+          "Claude CLI request timed out.",
+          "The ACP agent did not answer in time.",
+          "OpenCode did not finish generating in time.",
+        ]) {
+          yield* expectFailure(failWith(detail), "timed-out", timedOut);
+        }
+        yield* expectFailure(
+          TestClock.adjust("90 seconds").pipe(Effect.andThen(Effect.never)),
+          "timed-out",
+          timedOut,
+        );
+        const unreadable = "The model returned a catch-up T3 Code could not read.";
+        for (const detail of [
+          "Claude CLI returned unexpected output format.",
+          "Codex returned invalid structured output.",
+          "The ACP agent returned no text.",
+          "OpenCode returned empty output.",
+        ]) {
+          yield* expectFailure(failWith(detail), "invalid-output", unreadable);
+        }
+        yield* expectFailure(
+          Effect.succeed(`{"glance": ${JSON.stringify(diagnostics)}}`),
+          "invalid-output",
+          unreadable,
+        );
+        yield* settings.updateSettings({
+          providerInstances: {
+            [appThread.providerInstanceId]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: false,
+            },
+          },
+        });
+        yield* expectFailure(
+          failWith(diagnostics),
+          "provider-off",
+          "This agent's provider is turned off, and T3 Code sends the conversation to no other.",
+        );
+        yield* settings.updateSettings({ providerInstances: {} });
+        // What fails around the request is logged elsewhere, under the same rule.
+        const corrupt = sql`
+          UPDATE orchestration_v2_projection_messages
+          SET payload_json = json_set(payload_json, '$.createdBy', ${diagnostics})
+        `.pipe(Effect.orDie, Effect.as(ANSWER));
+        yield* expectFailure(corrupt, "unknown", unknown, [
+          "agent catch-up failed",
+          "ProjectionStoreReadError",
+        ]);
+      }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
     }),
   );
 
@@ -513,6 +649,42 @@ it.layer(Layer.empty)("AgentCatchUpService", (it) => {
       });
       assert.isNull(yield* restart);
       assert.isFalse(yield* (yield* FileSystem.FileSystem).exists(yield* fileOf));
+    }),
+  );
+
+  test(
+    "removes the provider's words that an earlier build stored in a failed one",
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      (yield* model).answer = Effect.fail(
+        new TextGenerationError({ operation: "generateAgentCatchUp", detail: "exit 1" }),
+      );
+      yield* createThread();
+      yield* happen([...turnEvents(request), ...turnEvents(work)]);
+      yield* sweepAt("08:25");
+      const safe = (yield* current)!;
+      const file = yield* fileOf;
+      const written = JSON.parse(yield* fileSystem.readFileString(file));
+      const legacy = { ...safe, error: "key SYNTHETIC_SECRET_TOKEN_9f8e7d was refused" };
+      yield* fileSystem.writeFileString(file, JSON.stringify({ ...written, catchUp: legacy }));
+
+      const next = Context.get(yield* Layer.build(Layer.fresh(layerCatchUp)), service);
+      const seen = yield* next.subscribe.pipe(
+        Stream.tap((event) => (event.type === "snapshot" ? next.sweep : Effect.void)),
+        Stream.take(2),
+        Stream.runCollect,
+      );
+      assert.deepEqual(seen, [
+        { type: "snapshot", catchUps: [] },
+        { type: "updated", catchUp: safe },
+      ]);
+      assert.deepEqual(yield* next.get(threadId), safe);
+      assert.deepEqual(yield* next.list, [safe]);
+      assert.deepEqual(yield* next.subscribe.pipe(Stream.take(1), Stream.runCollect), [
+        { type: "snapshot", catchUps: [safe] },
+      ]);
+      assert.deepEqual(JSON.parse(yield* fileSystem.readFileString(file)), written);
+      assert.equal(yield* askedCount, 1);
     }),
   );
 

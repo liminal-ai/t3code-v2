@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as NetService from "@t3tools/shared/Net";
@@ -37,6 +38,7 @@ const runtimeMock = {
       | ((signal?: AbortSignal) => Promise<{ data: { parts: ReadonlyArray<unknown> } }>)
       | undefined,
     onAbort: undefined as ((signal?: AbortSignal) => Promise<never>) | undefined,
+    onDelete: undefined as (() => Promise<never>) | undefined,
     connectionError: undefined as Error | undefined,
     sessionCreateError: undefined as unknown,
     sessionResult: undefined as { data?: { id: string } } | undefined,
@@ -57,6 +59,7 @@ const runtimeMock = {
     this.state.onSessionCreate = undefined;
     this.state.onPrompt = undefined;
     this.state.onAbort = undefined;
+    this.state.onDelete = undefined;
     this.state.connectionError = undefined;
     this.state.sessionCreateError = undefined;
     this.state.sessionResult = undefined;
@@ -138,6 +141,7 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntime.OpenCodeRuntime["Service"] = {
         },
         delete: async (input: { readonly sessionID: string }) => {
           runtimeMock.state.sessionCalls.push(`delete ${input.sessionID}`);
+          if (runtimeMock.state.onDelete) return runtimeMock.state.onDelete();
           return { data: true };
         },
         prompt: async (
@@ -369,6 +373,53 @@ it.layer(layerOpenCodeTextGenerationTest)("OpenCodeTextGeneration", (it) => {
       }),
     ),
   );
+
+  it.effect("names only the kind of failure when a catch-up's cleanup fails", () => {
+    const logs: Array<{ readonly message: unknown; readonly cause: Cause.Cause<unknown> }> = [];
+    const logger = Logger.make(({ message, cause }) => void logs.push({ message, cause }));
+    return withOpenCodeTextGeneration(DEFAULT_OPENCODE_SETTINGS, (textGeneration) =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const reject = () => Promise.reject(new Error("SYNTHETIC_SECRET_TOKEN_9f8e7d"));
+        runtimeMock.state.sessionResult = { data: { id: "private-session" } };
+        runtimeMock.state.onPrompt = () => {
+          Deferred.doneUnsafe(started, Effect.void);
+          return new Promise<never>(() => {});
+        };
+        runtimeMock.state.onAbort = reject;
+        runtimeMock.state.onDelete = reject;
+        const fiber = yield* textGeneration
+          .generateAgentCatchUp({
+            cwd: "/private/test-only",
+            prompt: "The conversation",
+            modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+            responseTimeout: "90 seconds",
+          })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        yield* TestClock.adjust("90 seconds");
+        expect((yield* Fiber.join(fiber).pipe(Effect.flip)).detail).toBe(
+          "Timed out after 90 seconds.",
+        );
+        expect(runtimeMock.state.sessionCalls).toEqual([
+          "abort private-session",
+          "delete private-session",
+        ]);
+        // The whole entries: no diagnostic, folder, session or model, in the message or the cause.
+        const facts = { operation: "generateAgentCatchUp", errorTag: "OpenCodeRuntimeError" };
+        expect(logs).toEqual([
+          {
+            message: ["Failed to stop cancelled OpenCode text generation.", facts],
+            cause: Cause.empty,
+          },
+          {
+            message: ["Failed to delete OpenCode text generation session.", facts],
+            cause: Cause.empty,
+          },
+        ]);
+      }),
+    ).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+  });
 
   it.effect("parses JSON returned as plain text output", () =>
     withOpenCodeTextGeneration(DEFAULT_OPENCODE_SETTINGS, (textGeneration) =>
