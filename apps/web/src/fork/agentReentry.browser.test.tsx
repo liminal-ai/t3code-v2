@@ -1303,11 +1303,17 @@ it("saves a comment under way when the user goes on to cite something else", asy
   await userEvent.click(inspect("Retry-backoff PR"));
   await userEvent.click(panel.getByRole("button", { name: "Cite Goal" }));
   await userEvent.keyboard("Is it still this?");
+  // Citing the words the comment is about already goes back to it.
+  await userEvent.click(panel.getByRole("button", { name: "Cite Goal" }));
+  await expect.element(comment).toHaveFocus();
+  await expect.element(comment).toHaveValue("Is it still this?");
+  expect(draftOf(id)).toBe("");
   await userEvent.click(panel.getByRole("button", { name: "Cite Next" }));
   await expect.element(comment).toHaveFocus();
   await expect.element(comment).toHaveValue("");
   const { goal } = RETRY_CATCH_UP.glance;
   expect(draftOf(id).endsWith(`\n> ${goal}\n\nIs it still this?`)).toBe(true);
+  expect(draftOf(id).split("Is it still this?")).toHaveLength(2);
   // An empty comment is dropped, not saved, when the panel goes.
   await userEvent.click(page.elementLocator(document.body), { position: { x: 1270, y: 400 } });
   await expect.element(panel).not.toBeInTheDocument();

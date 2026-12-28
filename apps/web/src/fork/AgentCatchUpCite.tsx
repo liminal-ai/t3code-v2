@@ -5,7 +5,14 @@ import {
 } from "@t3tools/contracts/assistantCitations";
 import { MessageId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { type KeyboardEvent, useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  type RefObject,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 
 import {
   AssistantCitationCommentEditor,
@@ -158,16 +165,16 @@ export function useCatchUpSelection(scroller: HTMLElement | null, cite: CiteCatc
  * close the panel saves a comment under way first, as it does there, and Escape asks.
  */
 export function CatchUpCommentBox(props: {
+  readonly inputRef: RefObject<HTMLTextAreaElement | null>;
   readonly threadRef: ScopedThreadRef;
   readonly quote: AgentCatchUpQuote;
   readonly onSave: (comment: string) => void;
   readonly onCancel: () => void;
 }) {
-  const { quote, threadRef } = props;
+  const { inputRef, quote, threadRef } = props;
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const { author, rest } = quoteByline(quote, timestampFormat);
   const editorRef = useRef<AssistantCitationCommentEditorHandle>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
   const comment = useRef("");
   const settingUpVoice = useRef(false);
   const settle = useEffectEvent((reason: string) => {
@@ -186,7 +193,7 @@ export function CatchUpCommentBox(props: {
   useEffect(() => {
     inputRef.current?.focus({ preventScroll: true });
     return holdAgentReentryPanel((reason) => settle(reason));
-  }, []);
+  }, [inputRef]);
   return (
     <div
       data-testid="catch-up-comment"

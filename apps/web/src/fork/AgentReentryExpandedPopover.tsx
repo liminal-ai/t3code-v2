@@ -485,10 +485,17 @@ function ReentryPanel({
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const catchUp = useHeldCatchUp(threadRef, catchUpOnCard);
   const [quote, setQuote] = useState<AgentCatchUpQuote | null>(null);
+  const commentRef = useRef<HTMLTextAreaElement>(null);
   const [added, setAdded] = useState<"added" | "refused" | null>(null);
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   const cite: CiteCatchUp = (part, text) => {
-    if (catchUp.held === null || agentReentryPanelStays("cite")) return;
+    if (catchUp.held === null) return;
+    if (quote?.catchUp === catchUp.held && quote.part === part && quote.text === text) {
+      // The comment under way is about these words already.
+      commentRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (agentReentryPanelStays("cite")) return;
     setAdded(null);
     setQuote({ catchUp: catchUp.held, part, text });
   };
@@ -574,7 +581,8 @@ function ReentryPanel({
         </footer>
       ) : (
         <CatchUpCommentBox
-          key={`${quote.part}\n${quote.text}`}
+          key={`${quote.catchUp.generatedAt}\n${quote.part}\n${quote.text}`}
+          inputRef={commentRef}
           threadRef={threadRef}
           quote={quote}
           onSave={(comment) => {

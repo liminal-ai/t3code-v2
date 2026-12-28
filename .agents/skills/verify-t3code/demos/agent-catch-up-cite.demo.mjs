@@ -260,13 +260,17 @@ function installSceneHooks(page, updateElsewhere) {
     await page.mouse.move(...box.to, { steps: 30 });
     await page.mouse.up();
   };
+  const press = page.keyboard.press.bind(page.keyboard);
   const hooks = {
     F7: select,
     F8: () => page.keyboard.type(QUESTION, { delay: 45 }),
     F9: updateElsewhere,
+    // Empty lines lift the draft clear of the caption. T3 Code trims them when it sends.
+    F11: async () => {
+      for (let line = 0; line < 4; line++) await press("Shift+Enter");
+    },
     F10: () => page.mouse.move(PARK.x, PARK.y, { steps: 20 }),
   };
-  const press = page.keyboard.press.bind(page.keyboard);
   page.keyboard.press = (key, options) => (hooks[key] ? hooks[key]() : press(key, options));
 }
 
@@ -333,7 +337,10 @@ export default {
       caption: "Your draft, plus the quote",
       ready: OPEN_DRAFT,
       highlight: [COMPOSER_BOX],
-      steps: [{ atMs: 400, action: "click", target: OPEN_DRAFT }],
+      steps: [
+        { atMs: 400, action: "click", target: OPEN_DRAFT },
+        { atMs: 1500, action: "press", key: "F11" },
+      ],
       key: true,
     },
     {
