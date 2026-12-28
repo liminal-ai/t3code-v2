@@ -510,6 +510,14 @@ export const allowsBackgroundCompaction = (
   (settings?.limbaseHome ?? "") === "" &&
   providerThread?.nativeMetadata?.limbaseThreadId === undefined;
 
+/** Whether Limbase serves the thread's sessions, so its views replace Claude's own compaction summaries. */
+export const servesThread = (
+  settings: ClaudeSettings | undefined,
+  providerThread: OrchestrationV2ProviderThread,
+) =>
+  (settings?.limbaseHome ?? "") !== "" &&
+  providerThread.nativeMetadata?.limbaseThreadId !== undefined;
+
 export const sessionFileHoldsUnsentLines = (providerThread: OrchestrationV2ProviderThread) =>
   providerThread.nativeMetadata?.limbaseThreadId !== undefined;
 

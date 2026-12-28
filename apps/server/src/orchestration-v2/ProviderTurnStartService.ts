@@ -51,6 +51,7 @@ import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
+import * as LimbaseContext from "../fork/LimbaseContext.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -2123,9 +2124,11 @@ export const layer: Layer.Layer<
           loadedProviderThread.nativeThreadRef?.nativeId ===
           providerThread.nativeThreadRef?.nativeId;
         const threadUsage = loadedProviderThread.contextUsage ?? providerThread.contextUsage;
-        const previousUsage = measuredContext
-          ? { ...threadUsage, ...measuredContext.usage }
-          : threadUsage;
+        const previousUsage = LimbaseContext.isUnmeasured(providerThread, projection.providerTurns)
+          ? null
+          : measuredContext
+            ? { ...threadUsage, ...measuredContext.usage }
+            : threadUsage;
         const reuseTelemetry =
           sameSelection ||
           (previousSelection !== undefined &&

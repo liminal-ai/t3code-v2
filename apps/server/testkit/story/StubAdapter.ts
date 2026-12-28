@@ -43,6 +43,8 @@ export interface StoryProviderConfig {
   readonly hasRunningDetachedCommand?: Effect.Effect<boolean>;
   readonly idleTimeoutMs?: number;
   readonly continuationKey?: string;
+  /** Metadata the provider puts on every row it makes, such as a Limbase thread's id. */
+  readonly nativeMetadata?: NonNullable<OrchestrationV2ProviderThread["nativeMetadata"]>;
   readonly planSelectionTransition?: ProviderAdapter.ProviderAdapter["Service"]["planSelectionTransition"];
   readonly needsOwnTurn?: ProviderAdapter.ProviderAdapter["Service"]["needsOwnTurn"];
   /** Sessions offer background compaction; the stub never expects it to be called. */
@@ -139,6 +141,9 @@ export const make = (input: {
             nativeId: `native:${forkedFrom === null ? "" : "fork:"}${instanceId}:${threadId}`,
             strength: "strong",
           },
+          ...(input.config.nativeMetadata === undefined
+            ? {}
+            : { nativeMetadata: input.config.nativeMetadata }),
           firstRunOrdinal: null,
           lastRunOrdinal: null,
           forkedFrom,
