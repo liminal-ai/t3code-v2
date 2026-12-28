@@ -6395,13 +6395,11 @@ interface ActiveClaudeTurnContext {
     usage: ClaudeMessageUsage | null;
   } | null;
   compactionTokens: number | undefined;
-  // A Limbase compaction whose size only Claude's next request can tell, named once that request starts.
-  unmeasuredCompaction:
-    | {
-        readonly item: Extract<OrchestrationV2TurnItem, { type: "compaction" }>;
-        requestMessageId?: string;
-      }
-    | undefined;
+  // A Limbase compaction whose size only Claude's next request can tell.
+  unmeasuredCompaction: Extract<OrchestrationV2TurnItem, { type: "compaction" }> | undefined;
+  readonly seenMessageIds: Set<string>;
+  // Messages from before a Limbase compaction, whose late frames measure the context it dropped.
+  readonly preCompactionMessageIds: Set<string>;
   readonly toolCalls: Map<string, ActiveClaudeToolCall>;
   readonly streamToolBlocks: Map<
     number,
@@ -7114,6 +7112,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   // Results report the window Claude Code compacts against; outside the catalog it is the only source.
   const reportedContextWindows = new Map<string, number>();
   // By the exact model id a Limbase session ran, since results drop the `[1m]` that sets two windows apart.
+  // It is the usage's `maxTokens`, for the meter and handoff budgets; the compaction policy never reads it.
   const limbaseContextWindows = new Map<string, number>();
   // A resumed session's result totals include its earlier turns; this anchor outlives idle release.
   const modelLedgers = new Map<string, ClaudeModelLedger>();
@@ -8405,13 +8404,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             },
           });
           const compaction = context.unmeasuredCompaction;
-          if (compaction?.requestMessageId !== undefined && "inputTokens" in tokenUsage) {
+          if (compaction !== undefined && "inputTokens" in tokenUsage) {
             context.unmeasuredCompaction = undefined;
             yield* emitProviderEvent({
               type: "turn_item.updated",
               driver: CLAUDE_PROVIDER,
               turnItem: {
-                ...compaction.item,
+                ...compaction,
                 afterTokenCount: tokenUsage.inputTokens,
                 updatedAt: now,
               },
@@ -13786,10 +13785,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 for (const c of abandoned) context.toolCalls.delete(c.nativeItemId);
               }
               const usage: ClaudeMessageUsage = event.message.usage ?? {};
-              const unmeasured = context.unmeasuredCompaction;
-              // A request from before the compaction measured the context it dropped.
-              if (unmeasured === undefined || context.streamUsage?.messageId !== event.message.id) {
-                if (unmeasured !== undefined) unmeasured.requestMessageId = event.message.id;
+              if (!context.preCompactionMessageIds.has(event.message.id)) {
+                context.seenMessageIds.add(event.message.id);
                 context.streamUsage = { messageId: event.message.id, usage };
                 yield* emitContextUsage(context, usage, true);
               }
@@ -13802,7 +13799,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             } else if (event.type === "message_delta") {
               const usage: typeof event.usage | null | undefined = event.usage;
               const stream = context.streamUsage;
-              if (stream?.usage && usage != null) {
+              // A delta names no message, so it belongs to the one that started last.
+              const late = context.preCompactionMessageIds.has(reasoning.messageId ?? "");
+              if (stream?.usage && usage != null && !late) {
                 stream.usage = mergeClaudeStreamUsage(stream.usage, usage);
                 yield* emitContextUsage(context, stream.usage);
               }
@@ -14266,7 +14265,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 : { beforeTokenCount: preTokens }),
               ...(afterTokenCount === undefined ? {} : { afterTokenCount }),
             };
-            context.unmeasuredCompaction = onLimbase ? { item: compacted } : undefined;
+            if (onLimbase) {
+              context.unmeasuredCompaction = compacted;
+              for (const id of context.seenMessageIds) context.preCompactionMessageIds.add(id);
+            }
             yield* emitProviderEvent({
               type: "turn_item.updated",
               driver: CLAUDE_PROVIDER,
@@ -14430,8 +14432,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             if (
               message.parent_tool_use_id === null &&
               message.message.usage != null &&
-              message.message.model !== "<synthetic>"
+              message.message.model !== "<synthetic>" &&
+              !context.preCompactionMessageIds.has(message.message.id)
             ) {
+              context.seenMessageIds.add(message.message.id);
               const snapshotUsage = message.message.usage;
               const stream = context.streamUsage;
               if (stream === null || stream.messageId !== message.message.id) {
@@ -17482,6 +17486,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               streamUsage: null,
               compactionTokens: undefined,
               unmeasuredCompaction: undefined,
+              seenMessageIds: new Set(),
+              preCompactionMessageIds: new Set(),
               toolCalls: new Map(),
               streamToolBlocks: new Map(),
               compaction: null,

@@ -2107,6 +2107,12 @@ export const layer: Layer.Layer<
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
+      const limbaseCompactions = LimbaseContext.onLimbase(providerThread)
+        ? (yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+            turnItemTypes: ["compaction"],
+            turnItemStatuses: ["completed"],
+          })).turnItems
+        : [];
       const handoffContextForThread = (loadedProviderThread: OrchestrationV2ProviderThread) => {
         const measuredContext = latestNativeContextUsage(projection, providerThread);
         const previousSelection =
@@ -2124,7 +2130,12 @@ export const layer: Layer.Layer<
           loadedProviderThread.nativeThreadRef?.nativeId ===
           providerThread.nativeThreadRef?.nativeId;
         const threadUsage = loadedProviderThread.contextUsage ?? providerThread.contextUsage;
-        const previousUsage = LimbaseContext.isUnmeasured(providerThread, projection.providerTurns)
+        const previousUsage = LimbaseContext.isUnmeasured({
+          providerThread,
+          turnItems: limbaseCompactions,
+          runs: projection.runs,
+          measuredAt: measuredContext?.reportedAt,
+        })
           ? null
           : measuredContext
             ? { ...threadUsage, ...measuredContext.usage }

@@ -315,6 +315,50 @@ describe("Claude adapter compaction on a Limbase thread", () => {
     }).pipe(Effect.provide(AdapterHarness.testLayer())),
   );
 
+  it.effect("measures nothing from a message Claude started before the compaction", () =>
+    Effect.gen(function* () {
+      const { harness, thread, claude } = yield* openLimbaseThread(noSettings, OPUS);
+      yield* thread.startTurn("Work.");
+      yield* claude.emitAndWait(requestStart("msg_a", usage(3, 1_000, 150_000)));
+      yield* claude.emitAndWait(requestStart("msg_b", usage(3, 1_000, 166_000)));
+      yield* claude.emitAndWait(
+        ClaudeSdkFrames.compactBoundary({
+          trigger: "auto",
+          pre_tokens: 167_577,
+          post_tokens: 32_897,
+        }),
+      );
+      const lateDelta = ClaudeSdkFrames.streamDelta({
+        type: "message_delta",
+        delta: {},
+        usage: usage(3, 1_000, 150_000, 500),
+      });
+      yield* claude.emitAndWait(requestStart("msg_a", usage(3, 1_000, 150_000)));
+      yield* claude.emitAndWait(lateDelta);
+
+      yield* claude.emitAndWait(requestStart("msg_c", usage(2, 58_799, 27_795)));
+      yield* claude.emitAndWait(
+        ClaudeSdkFrames.assistantText("Before.", {
+          messageId: "msg_b",
+          usage: usage(3, 1_000, 166_000),
+        }),
+      );
+      yield* claude.emitAndWait(requestStart("msg_a", usage(3, 1_000, 150_000)));
+      yield* claude.emitAndWait(lateDelta);
+      yield* claude.emitAndWait(ClaudeSdkFrames.result({ result: "Done." }));
+      yield* harness.awaitMatchingEvent(() => harness.terminals().length >= 1, "terminal");
+
+      const id = compactionId(harness);
+      assert.deepEqual(contextLog(harness), [
+        151_004,
+        167_004,
+        { id, before: 167_577 },
+        86_597,
+        { id, before: 167_577, after: 86_596 },
+      ]);
+    }).pipe(Effect.provide(AdapterHarness.testLayer())),
+  );
+
   it.effect("leaves a compaction no request followed without a size, then and in later turns", () =>
     Effect.gen(function* () {
       const { harness, thread, claude } = yield* openLimbaseThread(noSettings, OPUS);
