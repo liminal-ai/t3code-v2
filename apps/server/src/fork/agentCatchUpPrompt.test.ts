@@ -225,7 +225,8 @@ describe("the prompt", () => {
     }
     assert.include(prompt, "No downtime, about 9 days");
     assert.include(prompt, "Option B, 30 September");
-    assert.match(prompt, /routine messages are left out here/u);
+    assert.match(prompt, /messages are left out here/u);
+    assert.notMatch(prompt, /routine messages are left out/u);
   });
 
   it("keeps a carried question when the thread before the last message is long", () => {
@@ -502,6 +503,343 @@ describe("the prompt", () => {
       assert.isAtMost(clipped.length, max);
       if (max >= 130) assert.include(clipped, "Which one?");
     }
+  });
+});
+
+/**
+ * A day with far more in it than fits: scheduled checks whose every report asks something, before
+ * the user's last message and after it.
+ */
+describe("a decision under many automated reports", () => {
+  type Turn = Pick<TurnSpec, "id" | "from" | "text" | "reply">;
+  const EXPRESS_QUESTION =
+    "For the catalog export, should I book express delivery for $840 or use standard delivery at no charge? Standard misses Friday's print cutoff by two days. I will hold the booking until you tell me.";
+  const APPROVED: Turn = {
+    id: "approved",
+    from: "person",
+    text: "Approved. Book express for $840 for the catalog export.",
+    reply: "Express delivery is booked. The vendor confirmed Friday.",
+  };
+  const UNRELATED: Turn = {
+    id: "unrelated",
+    from: "person",
+    text: "Add the new footer to the style guide.",
+    reply: "The footer is in the style guide.",
+  };
+  const asks = (id: string, from: TurnSpec["from"], reply: string): Turn => ({
+    id,
+    from,
+    text: "Vendor quotes arrived.",
+    reply,
+  });
+  const several = (count: number, name: string, turn: (index: number) => Omit<Turn, "id">) =>
+    Array.from({ length: count }, (_, index) => ({ id: `${name}-${index}`, ...turn(index) }));
+  const reports = (count: number, name: string) =>
+    several(count, name, (index) => ({
+      from: "schedule",
+      text: "Check the catalog.",
+      reply: `Which shards ran? Batch ${index} passed. ${"All mirrors matched the manifest. ".repeat(10)}`,
+    }));
+  const recordsOf = (middle: ReadonlyArray<Turn>): Records => {
+    const time = (minute: number) =>
+      `${String(6 + Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
+    const turns = [
+      { id: "goal", from: "person", text: "Prepare the catalog rollout.", reply: "Started." },
+      ...middle,
+      { id: "last", from: "person", text: "Please fix the logo.", reply: "I aligned the logo." },
+      ...reports(60, "after"),
+    ].map((spec, index) =>
+      turnOf(
+        {
+          ...spec,
+          from: spec.from as TurnSpec["from"],
+          time: time(index * 2),
+          replyAt: time(index * 2 + 1),
+        },
+        index + 1,
+      ),
+    );
+    return { runs: turns.map(({ run }) => run), messages: turns.flatMap((turn) => turn.messages) };
+  };
+  const earlierOf = (records: Records, carried: ReadonlyArray<string> = []) => {
+    const prompt = promptOf(records, {
+      carriedMessageIds: carried.map((id) => MessageId.make(id)),
+    });
+    assert.isAtMost(prompt.length, PROMPT_MAX_CHARS);
+    const text = sectionsOf(prompt).get(BEFORE)!;
+    // Too much to fit, or the case proves nothing.
+    assert.include(text, "messages are left out here");
+    return { text, has: (id: string) => text.includes(`[m:msg:${id}]`) };
+  };
+
+  it("keeps the user's answer beside the question it settled", () => {
+    const day = (turn: Turn) =>
+      earlierOf(
+        recordsOf([asks("express", "peer", EXPRESS_QUESTION), ...reports(130, "before"), turn]),
+        ["msg:express-reply"],
+      );
+    const answered = day(APPROVED);
+    assert.include(answered.text, EXPRESS_QUESTION);
+    assert.include(answered.text, APPROVED.text);
+    assert.include(answered.text, APPROVED.reply);
+    // The same day with a turn about something else leaves it open.
+    const open = day(UNRELATED);
+    assert.include(open.text, EXPRESS_QUESTION);
+    assert.include(open.text, UNRELATED.text);
+    assert.notInclude(open.text, "Express delivery is booked");
+  });
+
+  /** Work of many kinds from many senders, which no two messages word the same. */
+  const work = (index: number): Turn => {
+    const pick = <T>(from: readonly [T, ...T[]]) => from[index % from.length]!;
+    const topic = pick([
+      "inventory",
+      "SKU mapping",
+      "regional tax",
+      "label contrast",
+      "alt text",
+      "stock feed",
+      "paper supply",
+      "font licenses",
+      "index",
+      "barcode scans",
+      "image DPI",
+      "warehouse log",
+    ]);
+    const lead = pick([
+      "Which files changed? ",
+      "The team settled this. ",
+      "I recommend keeping the current settings. ",
+      "",
+    ]);
+    const zones = Array.from(
+      { length: index % 5 },
+      (_, zone) => `Zone ${101 + zone} counts balanced at ${index * 7 + zone}.`,
+    );
+    return {
+      id: `work-${index}`,
+      from: pick([
+        "schedule",
+        "peer",
+        "schedule",
+        "person",
+        "schedule",
+        "notice",
+        "peer",
+        "schedule",
+        "schedule",
+        "person",
+        "notice",
+      ]),
+      text: `Check ${topic} for batch ${index}.`,
+      reply: `${lead}${topic} review ${index} is complete. The new totals match the accounting report. ${zones.join(" ")}`,
+    };
+  };
+  const PRINT_QUESTION =
+    "Lee, which Atlas print slot should I book by Thursday noon? Rush costs $840 and delivers Friday. Free economy arrives Monday and misses launch. I am holding the order for your decision.";
+  const works = Array.from({ length: 140 }, (_, index) => work(index));
+  const vendorMail = (reply: string): Turn => ({
+    id: "mail",
+    from: "schedule",
+    text: "Read the vendor mail.",
+    reply,
+  });
+  const WITHDRAWN =
+    "Resolved. Atlas cancelled both slots and withdrew the quote. There is no booking decision left.";
+
+  it("tells an open question to the user from one to somebody else", () => {
+    // Nothing carries it, so nothing but its own text says who has to decide.
+    const day = (question: string) =>
+      earlierOf(recordsOf([asks("print", "schedule", question), ...works])).text;
+    assert.include(day(PRINT_QUESTION), PRINT_QUESTION);
+    const toMia = PRINT_QUESTION.replace("Lee", "Mia");
+    assert.include(day(toMia), toMia);
+  });
+
+  it("tells a question the agent withdrew later from one that is still open", () => {
+    const day = (reply: string) =>
+      earlierOf(
+        recordsOf([
+          ...works.slice(0, 32),
+          asks("print", "schedule", PRINT_QUESTION),
+          ...works.slice(32, 86),
+          vendorMail(reply),
+          ...works.slice(86),
+        ]),
+        ["msg:print-reply"],
+      ).text;
+    const withdrawn = day(WITHDRAWN);
+    assert.include(withdrawn, PRINT_QUESTION);
+    assert.include(withdrawn, WITHDRAWN);
+    const open = day("Resolved. The fonts are now embedded in all print files.");
+    assert.include(open, PRINT_QUESTION);
+    assert.notInclude(open, "withdrew the quote");
+  });
+
+  it("starts from the question, also when the decision cites the goal beside it", () => {
+    // All the turns of the user but the last came before the question, so none can answer it.
+    const day = (before: ReadonlyArray<Turn>, after: ReadonlyArray<Turn>) => {
+      const records = recordsOf([...before, asks("print", "schedule", PRINT_QUESTION), ...after]);
+      const { text } = earlierOf(records, ["msg:print-reply", "msg:goal"]);
+      assert.include(text, PRINT_QUESTION);
+      assert.equal(text, earlierOf(records, ["msg:print-reply"]).text);
+      return text;
+    };
+    const checks = reports(12, "later");
+    const mail = (reply: string) => day(works, checks.toSpliced(1, 0, vendorMail(reply)));
+    assert.include(mail(WITHDRAWN), WITHDRAWN);
+    assert.notInclude(mail("Resolved. The fonts are now embedded."), "withdrew the quote");
+    const depot =
+      "Lee, should the Oslo depot stay open on Sunday? Opening costs $310 in overtime. Closing delays 40 orders to Tuesday. I need your answer by Saturday noon.";
+    assert.include(day(works.toSpliced(11, 0, asks("depot", "peer", depot)), checks), depot);
+  });
+
+  it("still keeps many of the questions nobody carried and of the later withdrawals", () => {
+    const places = Array.from({ length: 35 }, (_, index) => index * 4);
+    const daysWith = (text: string, day: (place: number) => ReturnType<typeof earlierOf>) =>
+      places.filter((place) => day(place).text.includes(text)).length;
+    const counts = {
+      scheduled: daysWith(PRINT_QUESTION, (place) =>
+        earlierOf(recordsOf(works.toSpliced(place, 0, asks("print", "schedule", PRINT_QUESTION)))),
+      ),
+      fromPeer: daysWith(PRINT_QUESTION, (place) =>
+        earlierOf(recordsOf(works.toSpliced(place, 0, asks("print", "peer", PRINT_QUESTION)))),
+      ),
+      withdrawn: daysWith(WITHDRAWN, (place) =>
+        earlierOf(
+          recordsOf([
+            asks("print", "schedule", PRINT_QUESTION),
+            ...works.toSpliced(place, 0, vendorMail(WITHDRAWN)),
+          ]),
+          ["msg:print-reply"],
+        ),
+      ),
+    };
+    // Without the room kept for the user's turns it is 15, 16 and 15 of 35.
+    assert.isAtLeast(counts.scheduled, 14);
+    assert.isAtLeast(counts.fromPeer, 14);
+    assert.isAtLeast(counts.withdrawn, 11);
+  });
+
+  it("keeps an answer that came after a turn about something else, and the newest word on it", () => {
+    const changed: Turn = {
+      id: "changed",
+      from: "person",
+      text: "Make that standard after all.",
+      reply: "Switched to standard delivery, nothing to pay.",
+    };
+    const { text } = earlierOf(
+      recordsOf([
+        asks("express", "peer", EXPRESS_QUESTION),
+        UNRELATED,
+        ...reports(60, "early"),
+        APPROVED,
+        ...reports(60, "late"),
+        changed,
+      ]),
+      ["msg:express-reply"],
+    );
+    for (const { text: said, reply } of [UNRELATED, APPROVED, changed]) {
+      assert.include(text, said);
+      assert.include(text, reply);
+    }
+  });
+
+  it("keeps the next turn after each of several questions, among many turns of the user", () => {
+    const chat = (name: string) =>
+      several(30, name, (index) => ({
+        from: "person",
+        text: `Rename label ${index}. ${"It reads badly on a phone. ".repeat(12)}`,
+        reply: `Label ${index} is renamed. ${"Every page shows the new one. ".repeat(12)}`,
+      }));
+    const CACHE = "Should the cache last 5 or 15 minutes?";
+    const { text, has } = earlierOf(
+      recordsOf([
+        asks("express", "peer", EXPRESS_QUESTION),
+        APPROVED,
+        ...chat("first"),
+        asks("cache", "schedule", CACHE),
+        { id: "cache-answer", from: "person", text: "15.", reply: "Set to 15." },
+        ...chat("second"),
+        asks("domain", "notice", "Which domain should the catalog use?"),
+        ...reports(40, "before"),
+        ...chat("third"),
+      ]),
+      ["msg:express-reply", "msg:cache-reply", "msg:domain-reply"],
+    );
+    for (const id of ["express-reply", "approved", "approved-reply", "cache-reply"]) {
+      assert.isTrue(has(id), id);
+    }
+    assert.include(text, "\n15.\n");
+    assert.include(text, "Set to 15.");
+    // Nobody answered this one. Its next turn was about labels.
+    assert.include(text, "Which domain should the catalog use?");
+    assert.isTrue(has("third-0"));
+    // The turns of the user leave room for others.
+    assert.match(text, /from a scheduled task|\[m:msg:before-\d+-reply\]/u);
+  });
+
+  it("shows both ends of a long answer, and what it asks", () => {
+    const detail = "The invoice, the pallet list and the customs form are attached to the order. ";
+    const { text } = earlierOf(
+      recordsOf([
+        asks("express", "peer", EXPRESS_QUESTION),
+        ...reports(130, "before"),
+        {
+          ...APPROVED,
+          reply: `Express is booked for $840. ${detail.repeat(40)}Should I insure it for $30? ${detail.repeat(40)}The vendor confirmed Friday.`,
+        },
+      ]),
+      ["msg:express-reply"],
+    );
+    for (const part of [
+      EXPRESS_QUESTION,
+      APPROVED.text,
+      "Express is booked for $840.",
+      "Should I insure it for $30?",
+      "The vendor confirmed Friday.",
+    ]) {
+      assert.include(text, part);
+    }
+  });
+
+  it("does not take the word of others for the user's", () => {
+    const { text, has } = earlierOf(
+      recordsOf([
+        asks("express", "peer", EXPRESS_QUESTION),
+        ...several(130, "claim", (index) => ({
+          from: index % 2 === 0 ? "unknown" : "answeredByAgent",
+          text: `Approved, go on with ${index}? ${"The other agent said so. ".repeat(10)}`,
+          reply: `Noted ${index}. ${"Which one do you mean? ".repeat(10)}`,
+        })),
+        APPROVED,
+      ]),
+      ["msg:express-reply"],
+    );
+    assert.match(text, /\[m:msg:approved\] .* from you, the person\n/u);
+    assert.isTrue(has("approved-reply"));
+    assert.notMatch(text, /\[m:msg:claim-\d+\] .* from you, the person/u);
+  });
+
+  it("finds the reply to the user when a scheduled turn queued up before it", () => {
+    const { runs, messages } = recordsOf([
+      asks("express", "peer", EXPRESS_QUESTION),
+      ...reports(60, "early"),
+      { ...APPROVED, reply: "Done, it arrives on Friday." },
+      { id: "queued", from: "schedule", text: "Check the catalog.", reply: "All good." },
+      ...reports(60, "late"),
+    ]);
+    const createdAt = messages.find(({ id }) => id === "msg:approved")!.createdAt;
+    const { text } = earlierOf(
+      {
+        runs,
+        messages: messages.map((message) =>
+          message.id === "msg:queued" ? { ...message, createdAt } : message,
+        ),
+      },
+      ["msg:express-reply"],
+    );
+    assert.include(text, "Done, it arrives on Friday.");
   });
 });
 

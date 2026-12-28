@@ -39,6 +39,10 @@ const EARLIER_SHARE = 0.35;
 const TEXT_MIN = 80;
 /** The least of any other message, the first of these that fits. */
 const IMPORTANT_MINS = [1_200, 500, 200] as const;
+/** For a question that was open before, and for what may have answered it since. */
+const CARRIED_WEIGHT = 2;
+/** The most of the room those turns get. What they take, other questions and answers lose. */
+const ANSWERS_SHARE = 0.35;
 
 /**
  * Written by the user, as far as the record proves it. T3 Code marks an answer an agent gave for
@@ -69,6 +73,10 @@ export interface CatchUpThread {
   readonly lastHumanAt: DateTime.Utc;
   /** The agent's answer in that same run, before anything else came into it. */
   readonly directReply: Message | null;
+  /** The agent's last reply to each message, in the same run and before the next one there. */
+  readonly replies: ReadonlyMap<MessageId, Message>;
+  /** What set off each message of the agent, by its run, or else the last message to it. */
+  readonly causes: ReadonlyMap<MessageId, Message>;
   /** When the newest thing since then happened. Null when nothing did. */
   readonly activityAt: DateTime.Utc | null;
   /** All that was read, rewound turns included, for the rules the sidebar applies to all of it. */
@@ -107,14 +115,21 @@ export function readCatchUpThread(input: {
   const lastHumanAt = lastHuman?.createdAt ?? input.createdAt;
   const since = ms(lastHumanAt);
 
-  let directReply: Message | null = null;
-  if (lastHuman !== null) {
-    const runId = runIdOf(lastHuman);
-    for (const message of messages.slice(messages.indexOf(lastHuman) + 1)) {
-      if (runIdOf(message) !== runId) continue;
-      if (message.role === "user") break;
-      directReply = message;
+  const replies = new Map<MessageId, Message>();
+  const causes = new Map<MessageId, Message>();
+  const askedIn = new Map<RunId | null, Message>();
+  let lastAsked: Message | undefined;
+  for (const message of messages) {
+    const runId = runIdOf(message);
+    if (message.role === "user") {
+      askedIn.set(runId, message);
+      lastAsked = message;
+      continue;
     }
+    const asked = askedIn.get(runId);
+    if (asked !== undefined) replies.set(asked.id, message);
+    const cause = asked ?? lastAsked;
+    if (cause !== undefined) causes.set(message.id, cause);
   }
 
   const activity = [
@@ -131,7 +146,9 @@ export function readCatchUpThread(input: {
     runs,
     lastHuman,
     lastHumanAt,
-    directReply,
+    directReply: (lastHuman && replies.get(lastHuman.id)) ?? null,
+    replies,
+    causes,
     activityAt:
       activity.length === 0
         ? null
@@ -304,7 +321,7 @@ function fitEntries(entries: ReadonlyArray<Entry>, budget: number): string {
   const rest = entries.filter((entry) => kept.has(entry));
   const dropped = entries.length - rest.length;
   return [
-    ...(dropped > 0 ? [`(${dropped} routine messages are left out here.)`] : []),
+    ...(dropped > 0 ? [`(${dropped} messages are left out here for lack of room.)`] : []),
     ...fillRoom(rest, (entry) => leastOf(entry, least), budget),
   ].join("\n\n");
 }
@@ -458,16 +475,14 @@ export function buildAgentCatchUpPrompt(input: CatchUpPromptInput): string {
       };
     }
     const mayMatter = MAY_MATTER.test(text);
-    const cause = messages.slice(0, index).findLast(({ role }) => role === "user");
+    const cause = thread.causes.get(message.id);
     const isRoutine =
-      message.role === "assistant" &&
-      cause !== undefined &&
-      (cause.scheduledTaskId !== undefined || isNotice(cause));
+      cause !== undefined && (cause.scheduledTaskId !== undefined || isNotice(cause));
     return {
       header: tag(message),
       text,
       weight: carried.has(message.id)
-        ? 2
+        ? CARRIED_WEIGHT
         : isNotice(message)
           ? 0.2
           : mayMatter
@@ -496,6 +511,51 @@ export function buildAgentCatchUpPrompt(input: CatchUpPromptInput): string {
     ...pinned(lastHuman, ANCHOR_MIN, ", THEIR LAST MESSAGE"),
     ...pinned(directReply, ANCHOR_MIN, ", the answer to it"),
   ];
+
+  /**
+   * `earlier`, where what may answer a carried question weighs as much as it does, as far as there
+   * is room: the user's next turn after each and the reply to it, then the user's newest turns,
+   * then the replies to those.
+   */
+  const withLikelyAnswers = (room: number): ReadonlyArray<Entry> => {
+    const entryOfId = new Map<MessageId, Entry>();
+    const next: Message[] = [];
+    const turns: Message[] = [];
+    let asked = false;
+    let answered = true;
+    for (const [index, message] of messages.slice(0, Math.max(anchorIndex, 0)).entries()) {
+      if (message !== objective) entryOfId.set(message.id, entries[index]!);
+      if (asked && isHumanMessage(message)) {
+        turns.push(message);
+        if (!answered) next.push(message);
+        answered = true;
+      }
+      // A decision often cites the goal beside its question. The goal is pinned, and asks nothing.
+      if (message !== objective && carried.has(message.id)) {
+        asked = true;
+        answered = false;
+      }
+    }
+    const newest = turns.toReversed();
+    const repliesTo = (some: ReadonlyArray<Message>) =>
+      some.flatMap(({ id }) => thread.replies.get(id) ?? []);
+    const cost = (entry: Entry) =>
+      headerOf(entry) + Math.min(entry.text.length, IMPORTANT_MINS.at(-1)! * CARRIED_WEIGHT);
+    let left = room;
+    for (const entry of earlier) if (entry.weight === CARRIED_WEIGHT) left -= cost(entry);
+    left *= ANSWERS_SHARE;
+    const answers = new Set<Entry>();
+    for (const { id } of [...next, ...repliesTo(next), ...newest, ...repliesTo(newest)]) {
+      const entry = entryOfId.get(id);
+      if (entry === undefined || entry.weight === CARRIED_WEIGHT || answers.has(entry)) continue;
+      if (cost(entry) > left) continue;
+      left -= cost(entry);
+      answers.add(entry);
+    }
+    return earlier.map((entry) =>
+      answers.has(entry) ? { ...entry, weight: CARRIED_WEIGHT } : entry,
+    );
+  };
 
   const status = shell.activityRunStatus ?? shell.status;
   const tasks = shell.pendingBackgroundTasks ?? [];
@@ -559,7 +619,7 @@ export function buildAgentCatchUpPrompt(input: CatchUpPromptInput): string {
   );
   return compose(
     fillRoom(fixed, leastOf, fixedRoom),
-    earlier.length === 0 ? "" : fitEntries(earlier, earlierRoom),
+    earlier.length === 0 ? "" : fitEntries(withLikelyAnswers(earlierRoom), earlierRoom),
     since.length === 0 ? "" : fitEntries(since, room - earlierRoom),
   );
 }
