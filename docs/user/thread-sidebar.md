@@ -80,12 +80,12 @@ Enable **Settings → Labs → Boring sidebar (group by project)** on web, deskt
 
 On web and desktop, set **Settings → General → Project order** to **Manual**, then drag a project heading onto another heading to move the folder and its threads. Pinned projects stay above unpinned projects.
 
-### Pin a thread as an agent
+### Promote a thread to an agent
 
 Here an agent is a thread you keep open for a long time to run other work, such as a lead
 thread that delegates tasks. It is not a provider or a subagent.
 
-On web and desktop, choose **Pin as agent** from a thread's menu, beside **Pin** in the sidebar
+On web and desktop, choose **Promote to agent** from a thread's menu, beside **Pin** in the sidebar
 menu and **Pin thread** in the thread's title menu. The thread leaves the thread list and joins
 **Agents**.
 
@@ -136,13 +136,38 @@ its row has no pin or settle button, and the pin shortcut does nothing on it. Dr
 out of the sidebar onto the composer still mentions it. An agent thread never shows under a thread
 group's heading, and group actions on several selected threads leave agent threads out.
 
-The thread details pane shows **Pinned as agent** in one row at its foot. To return the thread to
-**Inbox**, choose **Unpin agent** from its menu, or click **Unpin** on that row. Pinning it as an
-agent again places it at the end of **Agents**.
+#### Hide an agent
 
-**Pin as agent** pins the thread and then tags it. **Unpin agent** removes the tag and then
+Some agents only watch other work, and you do not need to see them every day. Choose **Hide agent**
+from the agent's menu to move it to **Hidden**, at the bottom of **Agents**. **Hidden** starts
+collapsed and shows how many agents it holds. Select it to list them. You can still hover, open,
+reorder and answer a hidden agent there, and it keeps running and sending notifications as before.
+**Unhide agent** puts it back in its old place. With no agent under it, **Hidden** goes away.
+
+A hidden agent comes back to the main list while it needs you: an approval, a question, something
+only you can finish, a guest's request, a failed run or a usage limit. It takes its own place in
+your order, with a crossed-out eye and the reason beside its status icon. It stays there until that
+is resolved, and then returns to **Hidden** by itself. Opening the thread does not resolve a request
+or a usage limit. A failed run stops counting once you open the thread, as it does for every thread.
+To keep the agent in the main list, choose **Unhide agent**.
+
+Work, wake-ups and finished turns never bring a hidden agent back. An agent can also ask you
+something in the text of a finished turn, which T3 Code cannot tell from an ordinary reply. So the
+collapsed **Hidden** heading says how many of its agents have a turn you have not opened, such as
+**2 unread**. The dot on the **Agents** button leaves those out.
+
+Each device remembers its own hidden agents, as it does the order. Search in **Agents** still finds
+them.
+
+#### Return an agent to Inbox
+
+The thread details pane shows **Pinned as agent** in one row at its foot. To return the thread to
+**Inbox**, choose **Unpin agent** from its menu, or click **Unpin** on that row. Promoting it to an
+agent again shows it at the end of **Agents**, also when it was hidden before.
+
+**Promote to agent** pins the thread and then tags it. **Unpin agent** removes the tag and then
 unpins it. If the second step fails, you see an error and the thread stays in **Pinned**. Choose
-**Pin as agent** again to finish marking it, or **Unpin thread** to finish unpinning it.
+**Promote to agent** again to finish marking it, or **Unpin thread** to finish unpinning it.
 
 The mark is the thread tag `agent` together with the pin. A thread that has the tag but no pin
 shows as an ordinary thread, and pinning it with **Pin thread** makes it an agent again. This

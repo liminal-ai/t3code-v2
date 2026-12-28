@@ -111,8 +111,10 @@ export function SidebarDragBoundary(props: {
 }
 
 export function SidebarSectionHeader(props: {
-  marker: "working-header" | "snoozed-header" | "settled-header";
+  marker: "working-header" | "snoozed-header" | "settled-header" | "hidden-agents-header";
   label: string;
+  /** Shown before the count. */
+  note?: ReactNode;
   /** A muted trailing count. */
   count: number;
   className?: string;
@@ -125,7 +127,9 @@ export function SidebarSectionHeader(props: {
       ? "working"
       : props.marker === "snoozed-header"
         ? "snoozed"
-        : "settled";
+        : props.marker === "settled-header"
+          ? "settled"
+          : "hidden-agents";
   return (
     <SortableSidebarMarker
       marker={props.marker}
@@ -138,7 +142,12 @@ export function SidebarSectionHeader(props: {
         expanded={props.count > 0 ? props.toggle.expanded : undefined}
         tone={props.isDropTarget ? "accent" : props.dragging ? "emphasized" : "muted"}
         data-testid={props.count > 0 ? `sidebar-${shelf}-shelf-toggle` : undefined}
-        accessory={<span className="font-normal tabular-nums">{props.count}</span>}
+        accessory={
+          <>
+            {props.note}
+            <span className="font-normal tabular-nums">{props.count}</span>
+          </>
+        }
       >
         {props.label}
       </CollapsibleSectionHeader>

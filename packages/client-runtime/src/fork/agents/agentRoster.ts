@@ -99,13 +99,21 @@ function mergeAgentOrder(rosterOrder: readonly string[], savedOrder: readonly st
   ];
 }
 
-/** Moves `activeKey` into `overKey`'s place. Null when nothing moves. */
-export function moveAgent(input: {
+interface AgentMove {
+  /** Every agent in order, hidden ones too, so a move keeps the places of those not on screen. */
   readonly rosterKeys: readonly string[];
+  /** The rows the moved agent lists with. It never moves past them into another section. */
+  readonly listKeys: readonly string[];
   readonly savedOrder: readonly string[];
-  readonly activeKey: string;
-  readonly overKey: string;
-}): string[] | null {
+}
+
+/** Moves `activeKey` into `overKey`'s place. Null when nothing moves. */
+export function moveAgent(
+  input: AgentMove & { readonly activeKey: string; readonly overKey: string },
+): string[] | null {
+  if (!input.listKeys.includes(input.activeKey) || !input.listKeys.includes(input.overKey)) {
+    return null;
+  }
   const from = input.rosterKeys.indexOf(input.activeKey);
   const to = input.rosterKeys.indexOf(input.overKey);
   if (from < 0 || to < 0 || from === to) return null;
@@ -114,15 +122,12 @@ export function moveAgent(input: {
   return mergeAgentOrder(moved, input.savedOrder);
 }
 
-/** Moves an agent one place up or down. Null at either end. */
-export function stepAgent(input: {
-  readonly rosterKeys: readonly string[];
-  readonly savedOrder: readonly string[];
-  readonly key: string;
-  readonly step: -1 | 1;
-}): string[] | null {
-  const index = input.rosterKeys.indexOf(input.key);
-  const overKey = index < 0 ? undefined : input.rosterKeys[index + input.step];
+/** Moves an agent one place up or down among the rows it lists with. Null at either end. */
+export function stepAgent(
+  input: AgentMove & { readonly key: string; readonly step: -1 | 1 },
+): string[] | null {
+  const index = input.listKeys.indexOf(input.key);
+  const overKey = index < 0 ? undefined : input.listKeys[index + input.step];
   return overKey === undefined ? null : moveAgent({ ...input, activeKey: input.key, overKey });
 }
 

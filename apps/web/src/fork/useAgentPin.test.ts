@@ -105,7 +105,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("Pin as agent", () => {
+describe("Promote to agent", () => {
   it.each([
     ["settled", (actions: ReturnType<typeof useThreadActions>) => actions.settleThread(target)],
     [

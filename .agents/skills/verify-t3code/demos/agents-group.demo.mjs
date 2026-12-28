@@ -26,7 +26,7 @@ const SWITCH = "[data-sidebar-mode-switch]";
 const SIDEBAR = 'role=navigation[name="Threads"]';
 const RESIZE = 'role=button[name="Resize Sidebar"]';
 const SHELF_HEADER = "role=button[name=/^Agents \\d/]";
-const PIN_AS_AGENT = 'role=menuitem[name="Pin as agent"]';
+const PIN_AS_AGENT = "role=menuitem[name=/^(Promote to|Pin as) agent$/]";
 
 export async function seed({ page, t3v, checkout }) {
   const cli = (...args) =>
@@ -91,7 +91,7 @@ export async function seed({ page, t3v, checkout }) {
   };
   for (const title of SEEDED_AGENTS) {
     for (let attempt = 1; !(await isAgent(title)); attempt++) {
-      if (attempt > 3) throw new Error(`Pin as agent did not tag ${title}`);
+      if (attempt > 3) throw new Error(`Promote to agent did not tag ${title}`);
       await page.keyboard.press("Escape");
       await page.locator(row(title)).click({ button: "right" });
       await page
@@ -245,7 +245,7 @@ export default {
   after: [
     {
       id: "promote",
-      say: "Pin Infra as an agent. It leaves Inbox immediately and keeps the tasks in place.",
+      say: "Promote Infra to an agent. It leaves Inbox immediately and keeps the tasks in place.",
       caption: "Promote without crowding Inbox",
       ready: row("Infra lead"),
       highlight: [row("Infra lead"), SWITCH, PIN_AS_AGENT],

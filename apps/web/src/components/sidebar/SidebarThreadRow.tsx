@@ -100,6 +100,7 @@ import { AgentReentryButton } from "../../fork/AgentReentryButton";
 import { useAgentReentryPanelOpen } from "../../fork/agentReentryPanel";
 import { AgentReentryQuickView } from "../../fork/AgentReentryQuickView";
 import { AgentStatusGlyph } from "../../fork/AgentStatusGlyph";
+import { SURFACED_AGENT_LABEL, SurfacedAgentMark } from "../../fork/HiddenAgents";
 import {
   AlarmClockFilledIcon,
   CircleAlertFilledIcon,
@@ -899,6 +900,8 @@ type SidebarThreadRowProps = {
   navigationParent?: string | undefined;
   /** Read by the list motion, which fades a row that moves into or out of Working. */
   section?: SidebarSection | undefined;
+  /** Agent rows: the user hid this agent, and it lists here only while it needs them. */
+  surfacedAgent?: boolean | undefined;
   variantAction: SidebarSweepAction;
   settlementSupported: boolean;
   snoozeSupported: boolean;
@@ -1374,7 +1377,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
-    statusLabel: pendingSync ? gt`Pending` : (topStatus?.label ?? null),
+    statusLabel:
+      [
+        pendingSync ? gt`Pending` : topStatus?.label,
+        props.surfacedAgent ? SURFACED_AGENT_LABEL : null,
+      ]
+        .filter(Boolean)
+        .join(", ") || null,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,
   });
@@ -2072,6 +2081,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 >
                   {variant === "agent" ? (
                     <span className="inline-flex items-center">
+                      {props.surfacedAgent ? <SurfacedAgentMark status={topStatus} /> : null}
                       <AgentReentryButton
                         threadRef={threadRef}
                         title={thread.title}

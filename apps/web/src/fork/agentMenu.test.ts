@@ -50,7 +50,7 @@ const allIds = (items: ReadonlyArray<ContextMenuItem>): string[] =>
 const GROUP_IDS = ["groups", "group", "group:g1", "ungroup"];
 
 describe("agent menu items", () => {
-  it("puts Pin as agent directly under the pin item", () => {
+  it("puts Promote to agent directly under the pin item", () => {
     expect(ids({ ...state, isPinned: false }).slice(0, 4)).toEqual([
       "pin",
       "agent-pin",
@@ -60,10 +60,10 @@ describe("agent menu items", () => {
     expect(ids(state).slice(0, 2)).toEqual(["unpin", "agent-pin"]);
   });
 
-  it("gives an agent only Unpin agent, with no pin, settle, snooze or auto-settle item", () => {
+  it("gives an agent Hide and Unpin agent, with no pin, settle, snooze or auto-settle item", () => {
     expect(ids(state)).toContain("auto-settle");
     const agentIds = ids({ ...state, isAgent: true, isSettled: true, isSnoozed: true });
-    expect(agentIds[0]).toBe("agent-unpin");
+    expect(agentIds.slice(0, 2)).toEqual(["agent-hide", "agent-unpin"]);
     for (const id of [
       "pin",
       "unpin",
@@ -81,11 +81,32 @@ describe("agent menu items", () => {
   it("needs operate access", () => {
     const items = buildThreadActionMenuItems({ ...state, isAgent: true, canOperate: false });
     expect(items.find((item) => item.id === "agent-unpin")?.disabled).toBe(true);
+    // Hiding changes only this client, so a read-only connection can still do it.
+    expect(items.find((item) => item.id === "agent-hide")?.disabled).toBeFalsy();
+  });
+
+  it("offers Unhide agent instead of Hide agent on a hidden one", () => {
+    const agent = { ...state, isAgent: true };
+    const hide = (input: ThreadActionMenuState) =>
+      buildThreadActionMenuItems(input).filter((item) => item.id.endsWith("hide"));
+    expect(hide(agent)).toEqual([{ id: "agent-hide", label: "Hide agent", icon: "eye-off" }]);
+    expect(hide({ ...agent, isAgentHidden: true })).toEqual([
+      { id: "agent-unhide", label: "Unhide agent", icon: "eye" },
+    ]);
+  });
+
+  it("offers Hide on an agent while its machine is away, and never on a plain thread", () => {
+    const supports = { ...state.supports, settlement: false, snooze: false, pinning: false };
+    const away = ids({ ...state, isAgent: true, supports });
+    expect(away[0]).toBe("agent-hide");
+    expect(away).not.toContain("agent-unpin");
+    expect(ids({ ...state, isAgentHidden: true })).not.toContain("agent-unhide");
+    expect(ids({ ...state, isAgentHidden: true })).not.toContain("agent-hide");
   });
 });
 
 describe("agent items in the sidebar row menu", () => {
-  it("puts a text-only Pin as agent right after Pin or Unpin", () => {
+  it("puts a text-only Promote to agent right after Pin or Unpin", () => {
     const items = buildSidebarThreadMenuItems({ ...sidebarState, isPinned: false });
     expect(items.slice(0, 4).map((item) => item.id)).toEqual([
       "pin",
@@ -93,7 +114,7 @@ describe("agent items in the sidebar row menu", () => {
       "snooze",
       "settle",
     ]);
-    expect(items[1]).toEqual({ id: "agent-pin", label: "Pin as agent" });
+    expect(items[1]).toEqual({ id: "agent-pin", label: "Promote to agent" });
     expect(
       buildSidebarThreadMenuItems(sidebarState)
         .slice(0, 2)
@@ -101,18 +122,22 @@ describe("agent items in the sidebar row menu", () => {
     ).toEqual(["unpin", "agent-pin"]);
   });
 
-  it("gives an agent Unpin agent and no pin, settle, snooze or group item", () => {
+  it("gives an agent Hide and Unpin agent, and no pin, settle, snooze or group item", () => {
     const grouped = { ...sidebarState, grouped: true, canMoveWorkspace: true };
     expect(allIds(buildSidebarThreadMenuItems(grouped))).toEqual(
       expect.arrayContaining(["group", "ungroup"]),
     );
     const items = buildSidebarThreadMenuItems({ ...grouped, isAgent: true });
-    expect(items[0]).toEqual({ id: "agent-unpin", label: "Unpin agent" });
+    expect(items.slice(0, 2)).toEqual([
+      { id: "agent-hide", label: "Hide agent" },
+      { id: "agent-unpin", label: "Unpin agent" },
+    ]);
     const agentIds = allIds(items);
     for (const id of ["pin", "unpin", "agent-pin", "settle", "unsettle", "snooze", "unsnooze"]) {
       expect(agentIds).not.toContain(id);
     }
     for (const id of GROUP_IDS) expect(agentIds).not.toContain(id);
+    expect(agentIds.filter((id) => id === "agent-hide")).toHaveLength(1);
     // With the group items gone, Move to project is Organize's only entry and shows directly.
     expect(agentIds).toContain("move-workspace");
     expect(agentIds).not.toContain("organize");

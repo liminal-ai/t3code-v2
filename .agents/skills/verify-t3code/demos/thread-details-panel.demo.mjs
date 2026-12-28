@@ -130,8 +130,7 @@ export async function seed({ page, t3v, checkout }) {
   ]) {
     await sidebar.locator(sidebarRow(title)).first().click({ button: "right" });
     const item = page.getByRole("menuitem", {
-      name: agent ? "Pin as agent" : "Unpin agent",
-      exact: true,
+      name: agent ? /^(Promote to|Pin as) agent$/ : /^Unpin agent$/,
     });
     if ((await item.count()) > 0) await item.click();
     else await page.keyboard.press("Escape");

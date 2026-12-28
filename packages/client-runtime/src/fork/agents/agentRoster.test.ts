@@ -135,19 +135,43 @@ describe("moveAgent", () => {
 
   it("moves an agent down and up", () => {
     expect(
-      moveAgent({ rosterKeys, savedOrder: [], activeKey: key("a"), overKey: key("c") }),
+      moveAgent({
+        rosterKeys,
+        listKeys: rosterKeys,
+        savedOrder: [],
+        activeKey: key("a"),
+        overKey: key("c"),
+      }),
     ).toEqual([key("b"), key("c"), key("a")]);
     expect(
-      moveAgent({ rosterKeys, savedOrder: [], activeKey: key("c"), overKey: key("a") }),
+      moveAgent({
+        rosterKeys,
+        listKeys: rosterKeys,
+        savedOrder: [],
+        activeKey: key("c"),
+        overKey: key("a"),
+      }),
     ).toEqual([key("c"), key("a"), key("b")]);
   });
 
   it("returns null when nothing moves", () => {
     expect(
-      moveAgent({ rosterKeys, savedOrder: [], activeKey: key("a"), overKey: key("a") }),
+      moveAgent({
+        rosterKeys,
+        listKeys: rosterKeys,
+        savedOrder: [],
+        activeKey: key("a"),
+        overKey: key("a"),
+      }),
     ).toBeNull();
     expect(
-      moveAgent({ rosterKeys, savedOrder: [], activeKey: key("x"), overKey: key("a") }),
+      moveAgent({
+        rosterKeys,
+        listKeys: rosterKeys,
+        savedOrder: [],
+        activeKey: key("x"),
+        overKey: key("a"),
+      }),
     ).toBeNull();
   });
 
@@ -160,8 +184,50 @@ describe("moveAgent", () => {
       key("c"),
     ];
     expect(
-      moveAgent({ rosterKeys, savedOrder: saved, activeKey: key("c"), overKey: key("b") }),
+      moveAgent({
+        rosterKeys,
+        listKeys: rosterKeys,
+        savedOrder: saved,
+        activeKey: key("c"),
+        overKey: key("b"),
+      }),
     ).toEqual([key("offline-first", remote), key("a"), key("offline", remote), key("c"), key("b")]);
+  });
+});
+
+describe("moves around hidden agents", () => {
+  const rosterKeys = [key("a"), key("hidden-1"), key("b"), key("hidden-2"), key("c")];
+  const listKeys = [key("a"), key("b"), key("c")];
+
+  it("steps past a hidden agent, which keeps its place among the rest", () => {
+    expect(
+      stepAgent({ rosterKeys, listKeys, savedOrder: rosterKeys, key: key("a"), step: 1 }),
+    ).toEqual([key("hidden-1"), key("b"), key("a"), key("hidden-2"), key("c")]);
+    expect(
+      stepAgent({ rosterKeys, listKeys, savedOrder: rosterKeys, key: key("c"), step: -1 }),
+    ).toEqual([key("a"), key("hidden-1"), key("c"), key("b"), key("hidden-2")]);
+    expect(
+      stepAgent({ rosterKeys, listKeys, savedOrder: rosterKeys, key: key("a"), step: -1 }),
+    ).toBeNull();
+  });
+
+  it("never moves an agent into the other section", () => {
+    const move = { rosterKeys, savedOrder: rosterKeys };
+    expect(
+      moveAgent({ ...move, listKeys, activeKey: key("a"), overKey: key("hidden-2") }),
+    ).toBeNull();
+    const hiddenKeys = [key("hidden-1"), key("hidden-2")];
+    expect(
+      moveAgent({ ...move, listKeys: hiddenKeys, activeKey: key("hidden-1"), overKey: key("c") }),
+    ).toBeNull();
+    expect(
+      moveAgent({
+        ...move,
+        listKeys: hiddenKeys,
+        activeKey: key("hidden-2"),
+        overKey: key("hidden-1"),
+      }),
+    ).toEqual([key("a"), key("hidden-2"), key("hidden-1"), key("b"), key("c")]);
   });
 });
 
@@ -169,19 +235,21 @@ describe("stepAgent", () => {
   const rosterKeys = [key("a"), key("b"), key("c")];
 
   it("moves one place and stops at either end", () => {
-    expect(stepAgent({ rosterKeys, savedOrder: [], key: key("b"), step: -1 })).toEqual([
-      key("b"),
-      key("a"),
-      key("c"),
-    ]);
-    expect(stepAgent({ rosterKeys, savedOrder: [], key: key("b"), step: 1 })).toEqual([
-      key("a"),
-      key("c"),
-      key("b"),
-    ]);
-    expect(stepAgent({ rosterKeys, savedOrder: [], key: key("a"), step: -1 })).toBeNull();
-    expect(stepAgent({ rosterKeys, savedOrder: [], key: key("c"), step: 1 })).toBeNull();
-    expect(stepAgent({ rosterKeys, savedOrder: [], key: key("x"), step: 1 })).toBeNull();
+    expect(
+      stepAgent({ rosterKeys, listKeys: rosterKeys, savedOrder: [], key: key("b"), step: -1 }),
+    ).toEqual([key("b"), key("a"), key("c")]);
+    expect(
+      stepAgent({ rosterKeys, listKeys: rosterKeys, savedOrder: [], key: key("b"), step: 1 }),
+    ).toEqual([key("a"), key("c"), key("b")]);
+    expect(
+      stepAgent({ rosterKeys, listKeys: rosterKeys, savedOrder: [], key: key("a"), step: -1 }),
+    ).toBeNull();
+    expect(
+      stepAgent({ rosterKeys, listKeys: rosterKeys, savedOrder: [], key: key("c"), step: 1 }),
+    ).toBeNull();
+    expect(
+      stepAgent({ rosterKeys, listKeys: rosterKeys, savedOrder: [], key: key("x"), step: 1 }),
+    ).toBeNull();
   });
 });
 

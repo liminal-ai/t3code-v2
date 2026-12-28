@@ -106,6 +106,7 @@
     "./fork/agent-pin": "./src/fork/agents/agentPin.ts",
     "./fork/agent-menu-rules": "./src/fork/agents/agentMenuRules.ts",
     "./fork/agent-roster": "./src/fork/agents/agentRoster.ts",
+    "./fork/hidden-agents": "./src/fork/agents/hiddenAgents.ts",
     "./fork/agent-reentry": "./src/fork/agents/agentReentry.ts",
     "./fork/agent-catch-up": "./src/fork/agents/agentCatchUp.ts",
     "./fork/sidebar-mode": "./src/fork/agents/sidebarMode.ts",

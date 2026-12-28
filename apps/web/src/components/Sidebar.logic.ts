@@ -203,7 +203,7 @@ export const animateSidebarLayoutChanges: AnimateLayoutChanges = (args) =>
 
 // Snoozed rows cannot accept drops without a wake time. Working rows only drag out as chat context.
 
-export type SidebarSection = ThreadListSection | "agents";
+export type SidebarSection = ThreadListSection | "agents" | "hidden-agents";
 
 const SIDEBAR_MARKER_PREFIX = "sidebar-marker-";
 
@@ -214,7 +214,8 @@ export type SidebarListMarker =
   | "pinned-divider"
   | "working-header"
   | "snoozed-header"
-  | "settled-header";
+  | "settled-header"
+  | "hidden-agents-header";
 
 export function sidebarMarkerId(marker: SidebarListMarker): string {
   return `${SIDEBAR_MARKER_PREFIX}${marker}`;
@@ -325,7 +326,13 @@ export function resolveSidebarDropTarget(
   }
   const moved = [...rest.slice(0, at), ...block, ...rest.slice(at)];
   const section = sectionAtSidebarSlot(moved, at);
-  if (section === "agents" || section === "working" || section === "snoozed") return null;
+  if (
+    section === "agents" ||
+    section === "hidden-agents" ||
+    section === "working" ||
+    section === "snoozed"
+  )
+    return null;
   if (active.kind === "group" && (section !== active.section || section === "settled")) return null;
   const pinnedOrder: string[] = [];
   const activeOrder: string[] = [];
