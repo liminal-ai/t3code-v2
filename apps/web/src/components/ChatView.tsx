@@ -400,6 +400,7 @@ import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
+import { useStandingThreadError } from "../fork/boat/boatLaunch";
 import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
 import { useRemoteOpenState } from "~/remoteOpen";
 import { shouldShowOpenInPicker } from "./chat/OpenInPicker.logic";
@@ -1032,7 +1033,10 @@ export default function ChatView(props: ChatViewProps) {
   const localDraftError = serverThread
     ? null
     : ((draftId ? localDraftErrorsByDraftId[draftId]?.message : null) ?? null);
-  const localServerError = localServerErrorsByThreadKey[routeThreadKey]?.message ?? null;
+  const localServerError = useStandingThreadError(
+    routeThreadRef,
+    localServerErrorsByThreadKey[routeThreadKey]?.message ?? null,
+  );
   const promotedDraftError =
     serverThread && draftId ? localDraftErrorsByDraftId[draftId] : undefined;
   if (promotedDraftError !== undefined && draftId) {
@@ -1189,11 +1193,12 @@ export default function ChatView(props: ChatViewProps) {
       ? originRef.environmentId
       : null);
   const originEnvironmentLabel = useEnvironmentLabel(originEnvironmentId);
+  const runtimeError = useStandingThreadError(routeThreadRef, serverRuntime?.lastError ?? null);
   const { threadError, sessionDismissal: threadErrorSessionDismissal } = resolveThreadErrorBanner({
     isServerThread,
     localServerError,
     localDraftError,
-    runtimeError: serverRuntime?.lastError ?? null,
+    runtimeError,
     runtimeErrorSource: serverRuntime?.lastErrorSource ?? null,
   });
   const threadErrorBannerKey =

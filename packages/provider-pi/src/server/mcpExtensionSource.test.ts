@@ -118,6 +118,18 @@ describe("Pi orchestration prompt section", () => {
     }
   });
 
+  it("adds a Boat thread's rules to every turn's system prompt", async () => {
+    const rules = "<boat_vm>rules</boat_vm>";
+    const start = async (env?: Record<string, string>) => {
+      const bridge = await loadMcpBridge(env === undefined ? {} : { env });
+      const event = { systemPrompt: "base" };
+      const context = { ui: { notify: assert.fail } };
+      return (await bridge.handlers.get("before_agent_start")!(event, context))!.systemPrompt;
+    };
+    const plain = await start();
+    assert.equal(await start({ T3_PI_BOAT_INSTRUCTIONS: rules }), `${plain}\n\n${rules}`);
+  });
+
   it("routes delegation according to the active Pi tools on each turn", async () => {
     const bridge = await loadMcpBridge({ activatesOnRegistration: true });
     const sections: Record<string, string> = {};

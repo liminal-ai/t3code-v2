@@ -13,6 +13,7 @@ import {
   type ScheduledTaskId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { BoatLaunch } from "@t3tools/contracts/fork/boat";
 import type { GitCommandError } from "@t3tools/contracts/git";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
@@ -61,6 +62,7 @@ import {
 } from "@t3tools/shared/git";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as BoatLaunches from "../fork/boat/BoatLaunches.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
@@ -100,6 +102,7 @@ export type ThreadLaunchWorkspaceStrategy =
       readonly startFromOrigin?: boolean | undefined;
       readonly repositories?: ReadonlyArray<{ readonly path: string }> | undefined;
       readonly discoveredOptional?: boolean | undefined;
+      readonly boat?: BoatLaunch | undefined;
     };
 
 export interface ThreadLaunchInitialMessage {
@@ -191,6 +194,7 @@ export class ThreadLaunchError extends Schema.TaggedError<ThreadLaunchError>()(
       "read-receipt",
       "generate-metadata",
       "provision-worktree",
+      "start-boat-box",
       "run-setup-script",
       "create-thread",
       "update-thread",
@@ -382,6 +386,7 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const boatLaunches = yield* BoatLaunches.make;
   // A project-folder launch that names no branch records the folder's checkout, as the composer does.
   const launchBranch = (strategy: ThreadLaunchWorkspaceStrategy, workspaceRoot: string) =>
     strategy.type === "root" && strategy.branch === undefined
@@ -528,7 +533,7 @@ const make = Effect.gen(function* () {
       { concurrency: "unbounded" },
     );
     // launch() turns a Scratch worktree request into a root launch.
-    if (isScratch) return;
+    if (isScratch) return yield* BoatLaunches.requireOneRepository(strategy.boat, false);
     if (Option.isSome(receipt) && receipt.value.status === "accepted") return;
     const project = Option.getOrUndefined(projectOption);
     if (project === undefined) return;
@@ -537,6 +542,7 @@ const make = Effect.gen(function* () {
       projectId: project.id,
       repositories: strategy.repositories,
     });
+    yield* BoatLaunches.requireOneRepository(strategy.boat, taskPlan === null);
     // Each repository of a plain project folder starts from its own default branch.
     if (taskPlan !== null && !taskPlan.projectIsRepository) return;
     const { baseRef, branch } = strategy;
@@ -863,6 +869,13 @@ const make = Effect.gen(function* () {
             discoveredOptional: input.workspaceStrategy.discoveredOptional,
           })
           .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+        yield* BoatLaunches.requireOneRepository(
+          input.workspaceStrategy.boat,
+          taskPlan === null,
+        ).pipe(Effect.mapError(mapError(input, "start-boat-box", threadId)));
+        yield* boatLaunches
+          .bind(threadId, input.workspaceStrategy.boat)
+          .pipe(Effect.mapError(mapError(input, "start-boat-box", threadId)));
         // A plain project folder has no branch of its own to fetch or start from.
         const projectIsRepository = taskPlan === null || taskPlan.projectIsRepository;
         if (runId !== null) {
@@ -1259,8 +1272,21 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
       yield* setupTracker.stageStatus(threadId, "setup-script", "running");
+      // On Boat the box stands in for the setup script, which would install on this machine. The
+      // agent starts only once the box is up, and never without it.
+      const boatBox =
+        worktreePath === null || !tracked
+          ? null
+          : yield* boatLaunches
+              .startBox({
+                threadId,
+                worktreePath,
+                onStart: (detail) => setupTracker.stage(threadId, "setup-script", { detail }),
+                onNote: (line) => setupTracker.appendTail(threadId, "setup-script", line),
+              })
+              .pipe(Effect.mapError(mapError(input, "start-boat-box", threadId)));
       const setup =
-        worktreePath === null || (yield* projectCommandsNow) !== "permitted"
+        worktreePath === null || boatBox !== null || (yield* projectCommandsNow) !== "permitted"
           ? ({ status: "no-script" } as const)
           : yield* setupScripts
               .runForThread({
@@ -1340,6 +1366,8 @@ const make = Effect.gen(function* () {
         } else {
           yield* setupTracker.stageStatus(threadId, "setup-script", "done");
         }
+      } else if (boatBox !== null) {
+        yield* setupTracker.stageStatus(threadId, "setup-script", "done", boatBox);
       } else {
         yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
       }
@@ -1436,6 +1464,8 @@ const make = Effect.gen(function* () {
             yield* Effect.gen(function* () {
               // An explicit launch can bind a repository inside a task folder during setup.
               if (yield* worktreeIsShared(removedTaskFolder ?? removedPath, threadId)) return;
+              // Cancelled after its Boat box came up: the box would outlive the checkout it serves.
+              if (yield* boatLaunches.holdsWorktree(removedPath)) return;
               // Keep the binding if removal fails so a retry can find the checkout.
               yield* remove;
               yield* threads
@@ -1628,6 +1658,7 @@ const make = Effect.gen(function* () {
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
         request.workspaceStrategy.type === "worktree" &&
+        request.workspaceStrategy.boat === undefined &&
         (yield* managedFolders.isScratchProject(request.projectId))
           ? { ...request, workspaceStrategy: { type: "root" } }
           : request;
@@ -2092,7 +2123,8 @@ const make = Effect.gen(function* () {
           const taskPlan = yield* taskFolders
             .plan({ projectId: input.projectId })
             .pipe(Effect.orElseSucceed(() => undefined));
-          if (taskPlan === null) return { type: "root" };
+          // checkWorktreeBase refuses a Boat launch here; the project folder would run it locally.
+          if (taskPlan === null && worktree.boat === undefined) return { type: "root" };
         }
         return { ...worktree, baseRef: baseRef ?? plainProjectBaseRef ?? "HEAD" };
       }

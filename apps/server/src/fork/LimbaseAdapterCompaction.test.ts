@@ -153,6 +153,7 @@ describe("Claude adapter compaction on a Limbase thread", () => {
           read: (owner) =>
             Effect.succeed(owner.scope === "instance" ? { limbaseCompaction: instance } : {}),
           write: () => Effect.void,
+          remove: () => Effect.void,
         },
         OPUS,
       );
@@ -190,6 +191,7 @@ describe("Claude adapter compaction on a Limbase thread", () => {
                   : {},
               ),
             write: () => Effect.void,
+            remove: () => Effect.void,
           },
           haiku,
         );
@@ -230,6 +232,7 @@ describe("Claude adapter compaction on a Limbase thread", () => {
   const noSettings: ForkSettings.ForkSettingsStore["Service"] = {
     read: () => Effect.succeed({}),
     write: () => Effect.void,
+    remove: () => Effect.void,
   };
   const usage = (input: number, cacheWrite: number, cacheRead: number, output = 1) => ({
     input_tokens: input,
@@ -403,6 +406,7 @@ describe("Claude adapter compaction on a Limbase thread", () => {
                   : {},
               ),
             write: () => Effect.void,
+            remove: () => Effect.void,
           },
           OPUS,
         );

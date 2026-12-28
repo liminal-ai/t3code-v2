@@ -29,6 +29,11 @@ export class ForkSettingsStore extends Context.Service<
       owner: Owner,
       groups: ForkSettingsGroups,
     ) => Effect.Effect<void, ForkSettingsError>;
+    /** Forgets a group whose values cannot be empty, as if it had never been written. */
+    readonly remove: (
+      owner: Owner,
+      group: keyof ForkSettingsGroups,
+    ) => Effect.Effect<void, ForkSettingsError>;
   }
 >()("t3/fork/ForkSettings/ForkSettingsStore") {}
 
@@ -105,6 +110,17 @@ const make = Effect.gen(function* () {
       )
       .pipe(Effect.mapError(storeError));
 
+  const remove = (owner: Owner, group: keyof ForkSettingsGroups) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const stored: Record<string, unknown> = { ...(yield* storedJson(owner)) };
+          delete stored[group];
+          yield* upsert(owner, stored);
+        }),
+      )
+      .pipe(Effect.mapError(storeError));
+
   const keepFixedCompactionOnInstancesThatPredateSettings = Effect.fn(
     "ForkSettings.keepFixedCompactionOnInstancesThatPredateSettings",
   )(function* () {
@@ -155,6 +171,7 @@ const make = Effect.gen(function* () {
       );
     }),
     write,
+    remove,
   });
 });
 

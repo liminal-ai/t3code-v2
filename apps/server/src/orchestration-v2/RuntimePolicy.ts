@@ -1,4 +1,5 @@
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { BoatError } from "@t3tools/contracts/fork/boat";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
@@ -12,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as BoatService from "../fork/boat/BoatService.ts";
 import * as ProjectTmpDir from "../fork/ProjectTmpDir.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -57,6 +59,8 @@ export const isRuntimePolicyAboveCeilingError = Schema.is(RuntimePolicyAboveCeil
 export const RuntimePolicyV2Error = Schema.Union([
   RuntimePolicyResolveError,
   RuntimePolicyAboveCeilingError,
+  // A Boat thread without a box: its turn must not run on this machine instead.
+  BoatError,
 ]);
 export type RuntimePolicyV2Error = typeof RuntimePolicyV2Error.Type;
 
@@ -146,6 +150,7 @@ export const layerFromProjectStore: Layer.Layer<
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const projectTmpDirs = yield* ProjectTmpDir.ProjectTmpDir;
+    const boat = Option.getOrUndefined(yield* Effect.serviceOption(BoatService.BoatService));
     // The same ceiling the orchestrator enforces, fixed for the server's life.
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const { managedPolicy } = serverSettings;
@@ -178,6 +183,7 @@ export const layerFromProjectStore: Layer.Layer<
         };
         if (input.includeWorkspace === false)
           return ProviderAdapter.ProviderAdapterRuntimePolicy.make(policy);
+        const boatGuidance = yield* boat?.turnGuidance(input.thread.id) ?? Effect.undefined;
         const projectTmpDir = yield* projectTmpDirs.resolve({
           projectRoot: workspaceRoot,
           instanceId: input.modelSelection.instanceId,
@@ -214,6 +220,7 @@ export const layerFromProjectStore: Layer.Layer<
           ...policy,
           ...(projectTmpDir === undefined ? {} : { projectTmpDir }),
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
+          ...(boatGuidance === undefined ? {} : { boat: boatGuidance }),
           ...(Object.keys(environment).length === 0 ? {} : { environment }),
         });
       }),

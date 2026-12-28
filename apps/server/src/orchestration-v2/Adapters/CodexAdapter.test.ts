@@ -352,6 +352,29 @@ describe("CodexAdapter runtime policy", () => {
     }),
   );
 
+  it.effect("sends a Boat thread's rules with every turn, and nothing for another thread", () =>
+    Effect.gen(function* () {
+      const build = (boat?: string) =>
+        CodexAdapter.buildCodexTurnStartParams({
+          nativeThreadId: "native-boat",
+          codexInput: [{ type: "text", text: "test" }],
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: "/work/app",
+            boat,
+          },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          hasT3Mcp: false,
+        });
+      const boat = "<boat_vm>\nIts box: bx_1.\n</boat_vm>";
+      assert.deepEqual((yield* build(boat)).additionalContext, {
+        t3_code_boat: { kind: "application", value: boat },
+      });
+      assert.notProperty(yield* build(), "additionalContext");
+    }),
+  );
+
   it.effect("sends MCP app model context as untrusted Codex context", () =>
     Effect.gen(function* () {
       const policy = { runtimeMode: "full-access", interactionMode: "default", cwd: null } as const;

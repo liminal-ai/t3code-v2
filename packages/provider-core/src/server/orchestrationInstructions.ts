@@ -176,13 +176,12 @@ function isT3RuntimeBlock(text: string): boolean {
   );
   if (rest === null) return false;
   const feedback = FEEDBACK_LINES.find((line) => rest.startsWith(line)) ?? "";
-  return (
-    skipSection(
-      rest.slice(feedback.length).trimStart(),
-      "<workspace_folders>",
-      "</workspace_folders>",
-    ) === ""
+  const boat = skipSection(
+    rest.slice(feedback.length).trimStart(),
+    "<workspace_folders>",
+    "</workspace_folders>",
   );
+  return boat !== null && skipSection(boat, "<boat_vm>", "</boat_vm>") === "";
 }
 
 /** Whether text opens like T3's prompt envelope, before its end has been seen. */

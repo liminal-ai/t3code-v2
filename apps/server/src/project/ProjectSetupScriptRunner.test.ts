@@ -24,6 +24,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ServerConfig from "../config.ts";
+import * as BoatService from "../fork/boat/BoatService.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -374,6 +375,20 @@ const setup = Effect.fn(function* (
 });
 
 describe("ProjectSetupScriptRunner", () => {
+  it.effect("never runs the setup script here for a thread bound to a Boat box", () =>
+    Effect.gen(function* () {
+      const boat = (bound: boolean) =>
+        Effect.provideService(BoatService.BoatService, {
+          binding: () => Effect.succeed(bound ? { enabled: true as const } : undefined),
+        } as unknown as BoatService.BoatService["Service"]);
+      const onBoat = yield* makeHarness({}).pipe(boat(true));
+      expect(yield* onBoat.start).toEqual({ status: "no-script" });
+      expect(onBoat.processes).toHaveLength(0);
+      const ordinary = yield* makeHarness({}).pipe(boat(false));
+      expect(yield* ordinary.start).toMatchObject({ status: "started" });
+    }),
+  );
+
   it.effect("writes immediately when the spawned fallback is PowerShell", () =>
     Effect.gen(function* () {
       const { writes } = yield* setup({

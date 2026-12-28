@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment, UploadChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ThreadEnvMode } from "@t3tools/contracts/environment";
+import type { BoatLaunch } from "@t3tools/contracts/fork/boat";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   ORCHESTRATION_V2_WS_METHODS,
@@ -211,6 +212,7 @@ interface StartThreadBootstrap {
     readonly startFromOrigin?: boolean;
     /** Tracked repositories to give a worktree; absent leaves the choice to the server. */
     readonly repositories?: ReadonlyArray<{ readonly path: string }>;
+    readonly boat?: BoatLaunch;
   };
   readonly runSetupScript?: boolean;
 }
@@ -947,6 +949,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
             ...(prepareWorktree.repositories === undefined
               ? {}
               : { repositories: prepareWorktree.repositories }),
+            ...(prepareWorktree.boat === undefined ? {} : { boat: prepareWorktree.boat }),
           }
         : bootstrap?.worktreePath
           ? {

@@ -5,6 +5,7 @@
 - A review drives the PR's head through `.agents/skills/verify-t3code/` on a dev server, by path:
   - `apps/server/src/fork/`: `features/agent-turn.md`, `features/delegated-requests.md` for `DelegatedRequestTimeout.ts`, `features/agent-merge-guard.md` for `MergeBriefGuard.ts`, and `features/limbase-thread.md` for `Limbase.ts` or `vendor/limbase/`. A change to either also builds the release, because a dev server never runs the single-executable step: `~/lim-v2/bin/t3-v2-deploy <head>` passes its smoke test, or at least `node apps/server/scripts/cli.ts build-exe` passes under the Node in `engines` after `vp run --filter t3 build`. PR #80 merged a host whose bundle imported `zod` and `undici`, and only the release build caught it.
   - `apps/server/src/fork/artifacts/`, `apps/web/src/fork/artifacts/` or `packages/contracts/src/fork/artifacts.ts`: `features/artifacts.md`.
+  - `apps/server/src/fork/boat/`, `apps/web/src/fork/boat/` or `packages/contracts/src/fork/boat.ts`: `features/boat.md`, over the `lim-boat` stand-in, never a real box.
   - `apps/server/src/peer/`, `apps/server/src/cli/environment.ts`, `070_PeerLinks.ts`, `071_PeerLinkFence.ts` or `072_WaitingLinkRequestIndex.ts`: `features/linked-environments.md`.
   - Any other `apps/web/` or `apps/server/` change: the feature file for each flow it touches, and `features/agent-turn.md` at least.
   - Docs only (`docs/`, `*.md`): no drive. Read the changed text against the code it describes.
