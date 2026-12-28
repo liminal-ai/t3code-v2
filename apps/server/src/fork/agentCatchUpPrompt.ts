@@ -530,7 +530,8 @@ export function buildAgentCatchUpPrompt(input: CatchUpPromptInput): string {
         if (!answered) next.push(message);
         answered = true;
       }
-      if (carried.has(message.id)) {
+      // A decision often cites the goal beside its question. The goal is pinned, and asks nothing.
+      if (message !== objective && carried.has(message.id)) {
         asked = true;
         answered = false;
       }

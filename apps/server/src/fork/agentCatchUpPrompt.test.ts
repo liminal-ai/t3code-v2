@@ -676,6 +676,24 @@ describe("a decision under many automated reports", () => {
     assert.notInclude(open, "withdrew the quote");
   });
 
+  it("starts from the question, also when the decision cites the goal beside it", () => {
+    // All the turns of the user but the last came before the question, so none can answer it.
+    const day = (before: ReadonlyArray<Turn>, after: ReadonlyArray<Turn>) => {
+      const records = recordsOf([...before, asks("print", "schedule", PRINT_QUESTION), ...after]);
+      const { text } = earlierOf(records, ["msg:print-reply", "msg:goal"]);
+      assert.include(text, PRINT_QUESTION);
+      assert.equal(text, earlierOf(records, ["msg:print-reply"]).text);
+      return text;
+    };
+    const checks = reports(12, "later");
+    const mail = (reply: string) => day(works, checks.toSpliced(1, 0, vendorMail(reply)));
+    assert.include(mail(WITHDRAWN), WITHDRAWN);
+    assert.notInclude(mail("Resolved. The fonts are now embedded."), "withdrew the quote");
+    const depot =
+      "Lee, should the Oslo depot stay open on Sunday? Opening costs $310 in overtime. Closing delays 40 orders to Tuesday. I need your answer by Saturday noon.";
+    assert.include(day(works.toSpliced(11, 0, asks("depot", "peer", depot)), checks), depot);
+  });
+
   it("still keeps many of the questions nobody carried and of the later withdrawals", () => {
     const places = Array.from({ length: 35 }, (_, index) => index * 4);
     const daysWith = (text: string, day: (place: number) => ReturnType<typeof earlierOf>) =>
