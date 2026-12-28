@@ -9,6 +9,8 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type { ProviderAdapterSessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
 
+import { isApprovalWakeItem } from "../fork/delegatedApprovalWake.ts";
+
 export function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
   return taskIds.length === 1
     ? `Delegated task finished. Read the result with task_status ${JSON.stringify({ taskId: taskIds[0] })}`
@@ -89,12 +91,16 @@ export function isUnreadSteer(item: OrchestrationV2TurnItem) {
   );
 }
 
-/** A question notice shares the source kind, but only it reports `updated`. */
+/**
+ * A question notice shares the source kind, but only it reports `updated`. The fork's approval wake
+ * shares it too, and nothing sends that again.
+ */
 export function isDelegatedResultItem(item: OrchestrationV2TurnItem) {
   return (
     item.type === "notification" &&
     item.source.kind === "delegated_task" &&
-    item.outcome !== "updated"
+    item.outcome !== "updated" &&
+    !isApprovalWakeItem(item)
   );
 }
 

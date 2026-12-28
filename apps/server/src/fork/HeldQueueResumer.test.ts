@@ -81,7 +81,7 @@ interface StartedTurn {
 
 const makeAdapter = (cwd: string) => {
   const started: Array<StartedTurn> = [];
-  const control = { failStarts: 0 };
+  const control = { failStarts: 0, steers: [] as Array<string> };
   const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
     instanceId,
     driver,
@@ -163,7 +163,9 @@ const makeAdapter = (cwd: string) => {
                 },
               });
             }),
-          steerTurn: () => Effect.die("unused"),
+          reportsSteerAcceptance: true,
+          // Takes a steer and never reports the model reading it.
+          steerTurn: ({ message }) => Effect.sync(() => void control.steers.push(message.text)),
           interruptTurn: () => Effect.void,
           respondToRuntimeRequest: () => Effect.die("unused"),
           readThreadSnapshot: () => Effect.die("unused"),
@@ -578,7 +580,7 @@ const withHarness = <A, E>(
   body: (harness: {
     readonly cwd: string;
     readonly started: Array<StartedTurn>;
-    readonly control: { failStarts: number };
+    readonly control: { failStarts: number; readonly steers: ReadonlyArray<string> };
   }) => Effect.Effect<A, E, Harness | Scope.Scope>,
   settings: Partial<ServerSettingsShape> = {},
 ) =>
@@ -654,6 +656,75 @@ it.effect("keeps the queued message held until the continuation ends", () =>
       const after = yield* runsOf(threadId);
       assert.equal(continuationOf(after, active.id)?.status, "completed");
       assert.equal(after.find((run) => run.id === queued[0]!.id)?.status, "running");
+    }),
+  ),
+);
+
+it.effect("resumes a held queue once beside a delegated result the restart left unread", () =>
+  withHarness("unread-result", ({ cwd, started, control }) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:unread-result");
+      const { active, queued } = yield* busyThread({ threadId, cwd });
+      const { storedEvents } = yield* dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make(`${threadId}:delegate`),
+        parentThreadId: threadId,
+        parentRunId: active.id,
+        parentNodeId: active.rootNodeId!,
+        task: "Review the change",
+        completionWake: "always",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const childThreadId = storedEvents.flatMap(({ event }) =>
+        event.type === "subagent.updated" && event.payload.childThreadId !== null
+          ? [event.payload.childThreadId]
+          : [],
+      )[0]!;
+      yield* drain;
+      const steered = yield* watch(
+        (event) =>
+          event.type === "turn-item.updated" &&
+          event.threadId === threadId &&
+          event.payload.type === "notification",
+      );
+      yield* finishTurn(started.find(({ turn }) => turn.threadId === childThreadId)!);
+      yield* Fiber.join(steered);
+      yield* drain;
+      assert.lengthOf(control.steers, 1);
+
+      yield* restartOneSecondLater;
+      yield* Effect.flatMap(
+        Orchestrator.OrchestratorV2,
+        (orchestrator) => orchestrator.recoverDelegatedTasks,
+      );
+      const scanning = yield* scan.pipe(Effect.forkScoped);
+      yield* drain;
+      yield* finishContinuation(threadId, active.id, started);
+      yield* Fiber.join(scanning);
+      yield* drain;
+      const runs = yield* runsOf(threadId);
+      const resumed = runs.find((run) => run.id === queued[0]!.id)!;
+      assert.deepEqual([resumed.status, resumed.queueHeld], ["running", false]);
+      const resultRuns = yield* startsAfterCapture(runs.find((run) => run.status === "queued")!.id);
+      const completed = yield* runStatus(resumed.id, "completed");
+      yield* finishTurn(started.find(({ turn }) => turn.runId === resumed.id)!);
+      yield* Fiber.join(completed);
+      yield* drain;
+      yield* resultRuns;
+
+      // The result waited behind the user's message, held with it, and the one resume freed both.
+      assert.deepEqual(
+        started.flatMap(({ turn }) =>
+          turn.threadId === threadId ? [turn.message.text.split(" ").slice(0, 2).join(" ")] : [],
+        ),
+        ["Keep working", "Continue where", "Queued 1", "Delegated task"],
+      );
+      assert.lengthOf(yield* resumeCommandIds(threadId), 1);
+      yield* assertNoNativeResume(threadId, started);
     }),
   ),
 );
