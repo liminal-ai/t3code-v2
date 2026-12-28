@@ -1,5 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
-import type { MessageId, RunId, RuntimeRequestId } from "@t3tools/contracts/baseSchemas";
+import type { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
@@ -8,6 +8,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
+import { linkDestination } from "../../linkRequest.ts";
 import type { EnvironmentThreadShell } from "../../state/models.ts";
 import { derivePendingThreadRequests } from "../../state/threadRequests.ts";
 import { resolveUserMessagePresentation } from "../../userMessage.ts";
@@ -57,8 +58,6 @@ export type AgentShellQuickViewInput = Pick<
   | "runningSubagentCount"
   | "latestUserAuthoredMessageAt"
   | "lastVisitedAt"
-  | "hasPendingApprovals"
-  | "hasPendingUserInput"
 > & {
   readonly source: Pick<
     EnvironmentThreadShell["source"],
@@ -72,6 +71,16 @@ export type AgentShellQuickViewInput = Pick<
   >;
 };
 
+/** Something that waits for the user, whichever record says so. */
+export interface ReentryOpenRequest {
+  readonly id: string;
+  readonly label: string;
+  /** Null when the record gives no time. */
+  readonly since: string | null;
+  /** What it asks, one entry for each question. Empty when no text is recorded or loaded. */
+  readonly details: ReadonlyArray<string>;
+}
+
 export interface AgentShellQuickView {
   readonly run: {
     readonly label: string;
@@ -80,8 +89,8 @@ export interface AgentShellQuickView {
     /** Null when either time is unknown. */
     readonly endedAfterLastVisit: boolean | null;
   };
-  /** The shell names one open request at most, so there is no count and no request text. */
-  readonly openRequest: { readonly label: string; readonly since: string | null } | null;
+  /** The shell names one request or card at most, without its text, beside work left to the user. */
+  readonly openRequests: ReadonlyArray<ReentryOpenRequest>;
   readonly problem: { readonly label: string; readonly detail: string } | null;
   readonly goal: { readonly objective: string; readonly status: string } | null;
   readonly runningSubagents: number;
@@ -93,21 +102,39 @@ export interface AgentShellQuickView {
 const nullableIso = (value: DateTime.Utc | null | undefined) =>
   value == null ? null : DateTime.formatIso(value);
 
-function shellOpenRequest(shell: AgentShellQuickViewInput): AgentShellQuickView["openRequest"] {
+/** The one request or card the shell names. A card is a secret or a machine link to give. */
+function shellNamedRequest(shell: AgentShellQuickViewInput): ReentryOpenRequest[] {
   const request = shell.source.pendingRuntimeRequest;
-  if (request !== null) {
-    if (!isFormalRequestKind(request.kind)) return null;
-    return { label: REQUEST_LABELS[request.kind], since: DateTime.formatIso(request.createdAt) };
-  }
-  const userTask = shell.pendingBackgroundTasks.find((task) => task.needsUserAction === true);
-  if (shell.hasPendingUserInput && userTask !== undefined) {
-    return {
-      label: "Background work only you can finish",
-      since: userTask.needsUserActionAt ?? null,
-    };
-  }
-  if (shell.hasPendingApprovals) return { label: "Approval", since: null };
-  return shell.hasPendingUserInput ? { label: REQUEST_LABELS.user_input, since: null } : null;
+  if (request === null || !isFormalRequestKind(request.kind)) return [];
+  return [
+    {
+      id: request.id,
+      label:
+        request.userOnly === true ? "Request only you can answer" : REQUEST_LABELS[request.kind],
+      since: DateTime.formatIso(request.createdAt),
+      details: [],
+    },
+  ];
+}
+
+/** The recorded texts, without blanks and repeats. */
+const texts = (...recorded: ReadonlyArray<string | undefined>) => [
+  ...new Set(recorded.flatMap((text) => (text?.trim() ? [text.trim()] : []))),
+];
+
+/** Background work the agent marked as waiting on something only the user can do. */
+function workLeftToUser(
+  tasks: AgentShellQuickViewInput["pendingBackgroundTasks"],
+): ReentryOpenRequest[] {
+  const marked = new Map(
+    tasks.flatMap((task) => (task.needsUserAction === true ? [[task.taskId, task] as const] : [])),
+  );
+  return Array.from(marked.values(), (task) => ({
+    id: task.taskId,
+    label: "Background work only you can finish",
+    since: task.needsUserActionAt ?? null,
+    details: texts(task.description ?? task.command),
+  }));
 }
 
 /** An agent's card from the sidebar's own shell, with nothing fetched. Null when it is no agent. */
@@ -132,7 +159,7 @@ export function selectAgentShellQuickView(
           ? null
           : Date.parse(endedAt) > Date.parse(lastVisitedAt),
     },
-    openRequest: shellOpenRequest(shell),
+    openRequests: [...shellNamedRequest(shell), ...workLeftToUser(shell.pendingBackgroundTasks)],
     problem: source.lastError
       ? {
           label:
@@ -147,11 +174,6 @@ export function selectAgentShellQuickView(
     lastVisitedAt,
   };
 }
-
-type Projection = Pick<
-  OrchestrationV2ThreadProjection,
-  "runs" | "messages" | "runtimeRequests" | "turnItems"
->;
 
 export interface ReentryMessage {
   readonly id: MessageId;
@@ -204,18 +226,9 @@ export interface ReentryNoticeUpdates {
   readonly overflowCount: number;
 }
 
-export interface ReentryFormalRequest {
-  readonly requestId: RuntimeRequestId;
-  readonly label: string;
-  readonly createdAt: string;
-  /** What it asks, one entry for each question. Empty when the thread recorded no text. */
-  readonly details: ReadonlyArray<string>;
-}
-
 export interface AgentExpandedReentry {
-  readonly formalRequests: ReadonlyArray<ReentryFormalRequest>;
-  /** Open requests whose details are not loaded, so the list above is not the whole of it. */
-  readonly requestsWithoutDetails: number;
+  /** Everything the shell or the loaded thread says is waiting for the user, oldest first. */
+  readonly openRequests: ReadonlyArray<ReentryOpenRequest>;
   readonly latestConversationTurn: ReentryTurn | null;
   /** Background replies newer than the latest conversation, which is then not the last word. */
   readonly repliesAfterConversation: number;
@@ -246,9 +259,9 @@ function isWakeNotice(message: OrchestrationV2ConversationMessage): boolean {
 
 function senderLabel(message: OrchestrationV2ConversationMessage): string {
   if (message.role === "assistant") return "Agent reply";
-  const presentation = resolveUserMessagePresentation(message);
-  if (presentation.attribution === "guest") return `Guest ${presentation.guestName ?? ""}`.trim();
-  if (presentation.attribution === "automation") return "Scheduled task";
+  const { attribution, guestName } = resolveUserMessagePresentation(message);
+  if (attribution === "guest") return `Guest ${guestName ?? ""}`.trim();
+  if (message.scheduledTaskId !== undefined) return "Scheduled task";
   if (message.linkedSender !== undefined) {
     return `Agent thread “${message.linkedSender.title}” on a linked machine`;
   }
@@ -268,11 +281,22 @@ function senderLabel(message: OrchestrationV2ConversationMessage): string {
   }
 }
 
+/**
+ * What the sender wrote. The shared presentation also takes a message whose text starts like an old
+ * scheduled prompt for one, and drops that line. Without a recorded task, the text stays whole.
+ */
+function messageText(message: OrchestrationV2ConversationMessage): string {
+  const { attribution, text } = resolveUserMessagePresentation(message);
+  return attribution === "automation" && message.scheduledTaskId === undefined
+    ? message.text
+    : text;
+}
+
 function presentMessage(message: OrchestrationV2ConversationMessage): ReentryMessage {
   return {
     id: message.id,
     role: message.role === "assistant" ? "assistant" : "user",
-    text: resolveUserMessagePresentation(message).text.trim(),
+    text: messageText(message).trim(),
     attachmentCount: message.attachments.length,
     createdAt: DateTime.formatIso(message.createdAt),
     senderLabel: senderLabel(message),
@@ -319,7 +343,7 @@ interface NoticeEntry {
  * first. A notice still queued has no item yet, and only its message says that it is there.
  */
 function readNotices(
-  projection: Projection,
+  projection: OrchestrationV2ThreadProjection,
   runIdOf: (message: OrchestrationV2ConversationMessage) => RunId | null,
 ): NoticeEntry[] {
   const items = projection.turnItems.flatMap((item) =>
@@ -351,7 +375,7 @@ function readNotices(
   return [...items, ...messages];
 }
 
-function readTurns(projection: Projection) {
+function readTurns(projection: OrchestrationV2ThreadProjection) {
   const runsById = new Map(projection.runs.map((run) => [run.id, run]));
   const runIdsByTrigger = new Map(projection.runs.map((run) => [run.userMessageId, run.id]));
   const runIdOf = (message: OrchestrationV2ConversationMessage) =>
@@ -435,7 +459,7 @@ function readTurns(projection: Projection) {
     }
 
     const turn = { ...start, id: message.id, trigger: message };
-    const { scheduledTaskId } = resolveUserMessagePresentation(message);
+    const { scheduledTaskId } = message;
     if (scheduledTaskId === undefined) {
       conversation.push(turn);
       open(runId, turn);
@@ -492,34 +516,118 @@ function presentGroup(scheduledTaskId: string, turns: readonly OpenTurn[]): Reen
   };
 }
 
-function selectFormalRequests(projection: Projection) {
-  const { approvals, userInputs } = derivePendingThreadRequests(projection);
-  const formalRequests: ReentryFormalRequest[] = [
-    ...approvals.map((approval) => ({
-      requestId: approval.requestId,
-      label: REQUEST_LABELS[approval.requestKind],
-      createdAt: approval.createdAt,
-      details: [approval.detail, approval.reason].filter((text) => text !== undefined),
-    })),
-    ...userInputs.map((input) => ({
-      requestId: input.requestId,
-      label: REQUEST_LABELS.user_input,
-      createdAt: input.createdAt,
-      details: input.questions.map((question) => question.question),
-    })),
-  ].sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt));
-  const open = projection.runtimeRequests.filter(
-    (request) => request.status === "pending" && isFormalRequestKind(request.kind),
+/** Runs in which a secret card's agent still waits for the answer. */
+const LIVE_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "preparing",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+/**
+ * The secret and link cards that still wait for the user, by the server's own rule (`waitsOnUser`
+ * in `ProjectionStore.ts`), and the one the shell names, which it does for one card at most and
+ * for none beside an approval.
+ */
+function waitingCards(
+  projection: OrchestrationV2ThreadProjection,
+  { latestUserAuthoredMessageAt, source }: AgentShellQuickViewInput,
+): ReentryOpenRequest[] {
+  const cards = projection.turnItems.filter(
+    (item) =>
+      (item.type === "secret_request" || item.type === "link_request") && item.status === "waiting",
   );
-  return { formalRequests, requestsWithoutDetails: open.length - formalRequests.length };
+  if (cards.length === 0) return [];
+  const liveRunIds = new Set(
+    projection.runs.flatMap((run) => (LIVE_RUN_STATUSES.has(run.status) ? [run.id] : [])),
+  );
+  const idleCompactions = new Set(
+    projection.messages.flatMap((message) =>
+      message.idleCompaction === undefined ? [] : [message.id],
+    ),
+  );
+  // A link card's agent did not wait, so the user's next message or a later run moves past it.
+  const movedOnAt = Math.max(
+    latestUserAuthoredMessageAt ? Date.parse(latestUserAuthoredMessageAt) : 0,
+    ...projection.runs.flatMap((run) =>
+      run.status === "completed" && !idleCompactions.has(run.userMessageId)
+        ? [DateTime.toEpochMillis(run.requestedAt)]
+        : [],
+    ),
+  );
+  return cards.flatMap((item) => {
+    const askedAt = item.startedAt ?? item.updatedAt;
+    const card = { id: item.id, since: DateTime.formatIso(askedAt) };
+    const isNamed = String(item.id) === source.pendingRuntimeRequest?.id;
+    if (item.type === "secret_request") {
+      return isNamed || (item.runId !== null && liveRunIds.has(item.runId))
+        ? [{ ...card, label: "Secret request", details: texts(item.label, item.reason) }]
+        : [];
+    }
+    if (item.type !== "link_request") return [];
+    if (!isNamed && movedOnAt > DateTime.toEpochMillis(askedAt)) return [];
+    const target = item.url === undefined ? undefined : linkDestination(item.url);
+    return [{ ...card, label: "Link request", details: texts(target, item.reason) }];
+  });
+}
+
+/** The provider's own list, since the shell leaves background work out while a run is live. */
+function threadBackgroundTasks({ thread, providerThreads }: OrchestrationV2ThreadProjection) {
+  return providerThreads.flatMap((providerThread) =>
+    thread.activeProviderThreadId === null || providerThread.id === thread.activeProviderThreadId
+      ? (providerThread.pendingBackgroundTasks ?? [])
+      : [],
+  );
+}
+
+/** A request with no recorded time goes last. */
+const askedAtMs = ({ since }: ReentryOpenRequest) =>
+  since === null ? Number.POSITIVE_INFINITY : Date.parse(since);
+
+/** Never less than the shell says: what the loaded thread does not hold shows without details. */
+function selectOpenRequests(
+  projection: OrchestrationV2ThreadProjection,
+  shell: AgentShellQuickViewInput,
+): ReentryOpenRequest[] {
+  const { approvals, userInputs } = derivePendingThreadRequests(projection);
+  const details = new Map<string, ReadonlyArray<string>>([
+    ...approvals.map(
+      ({ requestId, detail, reason }) => [requestId, texts(detail, reason)] as const,
+    ),
+    ...userInputs.map(
+      ({ requestId, questions }) =>
+        [requestId, texts(...questions.map(({ question }) => question))] as const,
+    ),
+  ]);
+  const loaded = [
+    ...projection.runtimeRequests.flatMap((request) =>
+      request.status === "pending" && isFormalRequestKind(request.kind)
+        ? [
+            {
+              id: request.id,
+              label: REQUEST_LABELS[request.kind],
+              since: DateTime.formatIso(request.createdAt),
+              details: details.get(request.id) ?? [],
+            },
+          ]
+        : [],
+    ),
+    ...waitingCards(projection, shell),
+  ];
+  const loadedIds = new Set<string>(loaded.map(({ id }) => id));
+  return [
+    ...loaded,
+    ...shellNamedRequest(shell).filter(({ id }) => !loadedIds.has(id)),
+    ...workLeftToUser([...threadBackgroundTasks(projection), ...shell.pendingBackgroundTasks]),
+  ].sort((left, right) => askedAtMs(left) - askedAtMs(right) || 0);
 }
 
 /** An agent's recent record, from its loaded projection. Nothing here is inferred or scored. */
 export function selectAgentExpandedReentry(input: {
-  readonly projection: Projection;
-  readonly lastVisitedAt: string | null | undefined;
+  readonly projection: OrchestrationV2ThreadProjection;
+  readonly shell: AgentShellQuickViewInput;
 }): AgentExpandedReentry {
-  const { projection } = input;
+  const { projection, shell } = input;
   const { messages, conversation, noticed, automated, firstOfRun } = readTurns(projection);
 
   const lastTurn = conversation.at(-1);
@@ -542,19 +650,21 @@ export function selectAgentExpandedReentry(input: {
       reply: null,
       run,
     };
-    const scheduledTaskId =
-      turn.trigger && resolveUserMessagePresentation(turn.trigger).scheduledTaskId;
-    return { ...presentTurn(turn), run: presentRun(run), scheduledTaskId: scheduledTaskId ?? null };
+    return {
+      ...presentTurn(turn),
+      run: presentRun(run),
+      scheduledTaskId: turn.trigger?.scheduledTaskId ?? null,
+    };
   });
 
-  const visitedAt = input.lastVisitedAt ?? null;
+  const visitedAt = shell.lastVisitedAt ?? null;
   const visitedAtMs = visitedAt === null ? Number.NaN : Date.parse(visitedAt);
   const atVisit = messages.findLast(
     (message) => DateTime.toEpochMillis(message.createdAt) <= visitedAtMs,
   );
 
   return {
-    ...selectFormalRequests(projection),
+    openRequests: selectOpenRequests(projection, shell),
     latestConversationTurn,
     repliesAfterConversation:
       latestConversationTurn === null

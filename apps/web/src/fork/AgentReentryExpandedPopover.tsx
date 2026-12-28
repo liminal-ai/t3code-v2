@@ -3,6 +3,7 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   type AgentExpandedReentry,
   type AgentShellQuickView,
+  type AgentShellQuickViewInput,
   type ReentryAutomatedGroup,
   type ReentryMessage,
   type ReentryNoticeUpdates,
@@ -246,27 +247,26 @@ function ReentrySections(props: {
     noticeUpdates.afterConversation.length + noticeUpdates.beforeConversation.length > 0;
   return (
     <>
-      {reentry.formalRequests.length > 0 || reentry.requestsWithoutDetails > 0 ? (
+      {reentry.openRequests.length > 0 ? (
         <Section title="Open requests">
-          <ul className="flex flex-col gap-2" data-testid="reentry-formal-requests">
-            {reentry.formalRequests.map((request) => (
-              <li key={request.requestId} className="min-w-0">
+          <ul className="flex flex-col gap-2" data-testid="reentry-open-requests">
+            {reentry.openRequests.map((request) => (
+              <li key={request.id} className="min-w-0">
                 <p className="text-2xs text-warning-foreground">
-                  {request.label}, <ReentryTime at={request.createdAt} />
+                  {request.label}
+                  {request.since ? (
+                    <>
+                      , <ReentryTime at={request.since} />
+                    </>
+                  ) : null}
                 </p>
+                {request.details.length === 0 ? <Note>No details loaded here</Note> : null}
                 {request.details.map((detail) => (
                   <Excerpt key={detail} text={detail} />
                 ))}
               </li>
             ))}
           </ul>
-          {reentry.requestsWithoutDetails > 0 ? (
-            <Note>
-              {reentry.requestsWithoutDetails === 1
-                ? "1 open request has no details loaded here"
-                : `${reentry.requestsWithoutDetails} open requests have no details loaded here`}
-            </Note>
-          ) : null}
           <Button size="xs" variant="outline" className="self-start" onClick={() => openThread()}>
             Open thread to answer
           </Button>
@@ -376,6 +376,7 @@ function ReentrySections(props: {
 /** Loads the whole thread while it is mounted, so only an open panel may render it. */
 function ReentryDetails(props: {
   readonly threadRef: ScopedThreadRef;
+  readonly shell: AgentShellQuickViewInput;
   readonly view: AgentShellQuickView;
   readonly openThread: OpenThread;
 }) {
@@ -409,10 +410,7 @@ function ReentryDetails(props: {
         </div>
       )}
       <ReentrySections
-        reentry={selectAgentExpandedReentry({
-          projection,
-          lastVisitedAt: props.view.lastVisitedAt,
-        })}
+        reentry={selectAgentExpandedReentry({ projection, shell: props.shell })}
         hasMoreHistory={state.history.hasMoreHistory}
         openThread={props.openThread}
       />
@@ -437,7 +435,8 @@ function ReentryPanel({
   const threadKey = scopedThreadKey(threadRef);
   const localLastVisitedAt = useUiStateStore((state) => state.threadLastVisitedAtById[threadKey]);
   const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
-  const view = selectAgentShellQuickView({ ...thread, lastVisitedAt: lastVisitedAt ?? null });
+  const shell = { ...thread, lastVisitedAt: lastVisitedAt ?? null };
+  const view = selectAgentShellQuickView(shell);
   const navigate = useNavigate();
   const { isMobile, setOpenMobile } = useSidebarMobile();
   const openThread: OpenThread = (reply) => {
@@ -475,7 +474,7 @@ function ReentryPanel({
     >
       <header className="shrink-0 px-4 pt-3 pb-2">{title}</header>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <ReentryDetails threadRef={threadRef} view={view} openThread={openThread} />
+        <ReentryDetails threadRef={threadRef} shell={shell} view={view} openThread={openThread} />
       </div>
       <footer className="flex shrink-0 justify-end border-t border-border/60 px-4 py-2.5">
         <Button size="xs" variant="ghost" onClick={() => openThread()}>

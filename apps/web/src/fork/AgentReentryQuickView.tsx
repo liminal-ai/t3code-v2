@@ -36,17 +36,19 @@ export function AgentReentryFacts(props: {
   ].filter((part) => part !== false);
   return (
     <>
-      {alone && view.openRequest ? (
-        <Fact className="font-medium text-warning-foreground">
-          {view.openRequest.label} open
-          {view.openRequest.since ? (
-            <>
-              {" since "}
-              <ReentryTime at={view.openRequest.since} />
-            </>
-          ) : null}
-        </Fact>
-      ) : null}
+      {alone
+        ? view.openRequests.map((request) => (
+            <Fact key={request.id} className="font-medium text-warning-foreground">
+              {request.label} open
+              {request.since ? (
+                <>
+                  {" since "}
+                  <ReentryTime at={request.since} />
+                </>
+              ) : null}
+            </Fact>
+          ))
+        : null}
       <Fact>
         {view.run.label}
         {view.run.endedAt ? (

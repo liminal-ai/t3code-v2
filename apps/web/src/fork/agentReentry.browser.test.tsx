@@ -273,6 +273,91 @@ const deployRequest = (id: string, kind: "command" | "user_input", time: string)
 
 const CANARY_CHECK = "Staging canary check: compare checkout totals and worker health.";
 
+const signIn = {
+  kind: "command",
+  taskId: "sign-in",
+  description: "Sign in to the registry",
+  awaited: true,
+  needsUserAction: true,
+  needsUserActionAt: "2026-03-17T10:05:00.000Z",
+} as const;
+
+/** What only the user can finish: how the thread records it, how the shell names it, what shows. */
+const PENDING_ACTIONS = {
+  "Background work only you can finish": { detail: "Sign in to the registry" },
+  "Secret request": {
+    detail: "Registry token",
+    item: { type: "secret_request", label: "Registry token", reason: "", secretStatus: "pending" },
+  },
+  "Link request": {
+    detail: "To run the load test there",
+    item: { type: "link_request", reason: "To run the load test there", linkStatus: "pending" },
+  },
+} as const;
+type PendingAction = keyof typeof PENDING_ACTIONS;
+
+const pendingThreadTitle = (action: PendingAction, beside: "alone" | "question" | "approval") =>
+  `${action}, ${beside}`;
+
+/** An agent whose run waits on `action`, by itself or beside an unrelated runtime request. */
+function pendingThread(action: PendingAction, beside: "alone" | "question" | "approval") {
+  const id = `${action}-${beside}`.toLowerCase().replaceAll(" ", "-");
+  const threadId = ThreadId.make(id);
+  const recorded = PENDING_ACTIONS[action];
+  const card = "item" in recorded ? recorded.item : null;
+  const cardId = `${id}-card`;
+  const unrelated =
+    beside === "alone"
+      ? null
+      : deployRequest(`${id}-request`, beside === "question" ? "user_input" : "command", "10:01");
+  const fixture = threadFixture({
+    id,
+    title: pendingThreadTitle(action, beside),
+    shell: {
+      ...agentShell("07:10"),
+      ...(card === null ? { pendingBackgroundTasks: [signIn] } : {}),
+      // The server names one request here: the runtime one, or else the card.
+      pendingRuntimeRequest: unrelated
+        ? { id: unrelated.id, kind: unrelated.kind, createdAt: unrelated.createdAt, blocking: true }
+        : card
+          ? {
+              id: RuntimeRequestId.make(cardId),
+              kind: "user_input",
+              createdAt: at("10:00"),
+              blocking: true,
+              userOnly: true,
+            }
+          : null,
+    },
+    turns: [
+      {
+        time: "09:00",
+        repliedAt: "09:58",
+        prompt: "Publish the release.",
+        reply: "I need something from you first.",
+        status: "waiting",
+      },
+    ],
+  });
+  const runId = fixture.projection.runs[0]!.id;
+  const waiting = { status: "waiting", completedAt: null } as const;
+  return {
+    ...fixture,
+    projection: {
+      ...fixture.projection,
+      runtimeRequests: unrelated ? [unrelated] : [],
+      turnItems: [
+        ...fixture.projection.turnItems,
+        ...(card ? [{ ...itemBase(threadId, runId, cardId, "10:00"), ...waiting, ...card }] : []),
+      ],
+    },
+  };
+}
+
+const pendingCases = (Object.keys(PENDING_ACTIONS) as PendingAction[]).flatMap((action) =>
+  (["alone", "question", "approval"] as const).map((beside) => ({ action, beside })),
+);
+
 const threads = [
   threadFixture({
     id: "retry-backoff-pr",
@@ -455,6 +540,20 @@ const threads = [
     turns: [{ time: "07:00", repliedAt: "07:01", prompt: "Load slowly.", reply: "Loaded." }],
   }),
   threadFixture({
+    id: "short-replies",
+    title: "Short Replies",
+    shell: agentShell("07:07"),
+    turns: [
+      {
+        time: "07:00",
+        repliedAt: "07:01",
+        prompt: "Close both tickets.",
+        reply: "**Done.**\n\n**Done.**",
+      },
+    ],
+  }),
+  ...pendingCases.map(({ action, beside }) => pendingThread(action, beside)),
+  threadFixture({
     id: "inbox-flaky-test",
     title: "Fix the flaky cart test",
     shell: { lastVisitedAt: at("11:30") },
@@ -592,9 +691,9 @@ it("shows the card on keyboard focus, closes it on Escape, renames and reorders 
   await userEvent.keyboard("{Escape}");
   row("PR #482 Checkout").element().focus();
   await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
-  await expect.element(page.getByText("PR #482 Checkout moved to 3 of 6")).toBeInTheDocument();
+  await expect.element(page.getByText(/^PR #482 Checkout moved to 3 of /u)).toBeInTheDocument();
   await userEvent.keyboard("{Alt>}{ArrowUp}{/Alt}");
-  await expect.element(page.getByText("PR #482 Checkout moved to 2 of 6")).toBeInTheDocument();
+  await expect.element(page.getByText(/^PR #482 Checkout moved to 2 of /u)).toBeInTheDocument();
   await userEvent.wheel(row("PR #482 Checkout"), { direction: "down" });
   expect(app.path()).toMatch(/^\/draft\//u);
   expect(app.fetches()).toEqual([]);
@@ -603,7 +702,7 @@ it("shows the card on keyboard focus, closes it on Escape, renames and reorders 
 it("loads nothing for a drag or a menu on an agent row", async () => {
   await using app = await openSidebar();
   await userEvent.dragAndDrop(row("Docs Migration Agent"), row("Retry-backoff PR"));
-  await expect.element(page.getByText("Docs Migration Agent moved to 1 of 6")).toBeInTheDocument();
+  await expect.element(page.getByText(/^Docs Migration Agent moved to 1 of /u)).toBeInTheDocument();
   await userEvent.click(row("Prod Deploy Agent"), { button: "right" });
   await expect.element(page.getByRole("menuitem", { name: "Rename…" })).toBeVisible();
   await userEvent.keyboard("{Escape}");
@@ -645,7 +744,7 @@ it("shows a tradeoff asked in prose, with no claim that nothing is waiting", asy
   await expect.element(conversation.getByText(/Option A: merge now/u)).toBeVisible();
   await expect.element(conversation.getByText(/Which one do you want\?/u)).toBeVisible();
   await expect.element(conversation.getByText(/^Another agent thread/u)).toBeVisible();
-  expect(panel.getByTestId("reentry-formal-requests").elements()).toHaveLength(0);
+  expect(panel.getByTestId("reentry-open-requests").elements()).toHaveLength(0);
   expect(panel.element().textContent).not.toMatch(OVERCLAIMS);
 
   await userEvent.click(panel.getByRole("button", { name: "Open original messages" }));
@@ -668,11 +767,39 @@ it("opens an old automated update at its own message", async () => {
 it("lists open requests apart from the conversation", async () => {
   await using app = await openSidebar();
   await expand("Prod Deploy Agent");
-  const requests = panel.getByTestId("reentry-formal-requests");
+  const requests = panel.getByTestId("reentry-open-requests");
   await expect.element(requests.getByText(/^deployctl release 7\.18/u)).toBeVisible();
   await expect.element(requests.getByText("Which region should take 7.18 first?")).toBeVisible();
   await expect.element(panel.getByTestId("reentry-conversation")).toBeInTheDocument();
   expect(app.fetches()).toEqual(["prod-deploy-agent"]);
+});
+
+it.each(pendingCases)(
+  "keeps a pending action in view once the details load: $action, $beside",
+  async ({ action, beside }) => {
+    await using app = await openSidebar();
+    await expand(pendingThreadTitle(action, beside));
+    const requests = panel.getByTestId("reentry-open-requests");
+    await expect.element(requests.getByText(new RegExp(`^${action}`, "u"))).toBeVisible();
+    await expect.element(requests.getByText(PENDING_ACTIONS[action].detail)).toBeVisible();
+    if (beside !== "alone") {
+      const unrelated = beside === "question" ? /^Question/u : /^Command approval/u;
+      await expect.element(requests.getByText(unrelated)).toBeVisible();
+    }
+    expect(requests.getByRole("listitem").elements()).toHaveLength(beside === "alone" ? 1 : 2);
+    expect(app.fetches()).toHaveLength(1);
+  },
+);
+
+it("offers the thread, not the message, when no words of a reply stand alone", async () => {
+  await using app = await openSidebar();
+  await expand("Short Replies");
+  const conversation = panel.getByTestId("reentry-conversation");
+  expect(conversation.getByRole("button", { name: /^Open original/u }).elements()).toHaveLength(0);
+  await userEvent.click(conversation.getByRole("button", { name: "Open thread" }));
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/short-replies$/u));
+  await expect.element(page.getByText("Close both tickets.").first()).toBeVisible();
+  expect(page.getByText("The quoted text has changed").elements()).toHaveLength(0);
 });
 
 it("keeps the status glyph and the button inside a narrow roster row", async () => {

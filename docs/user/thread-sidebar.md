@@ -100,11 +100,11 @@ when its threads need you, or a ring when some are only working; hover it to see
 
 Hover an agent, or move the keyboard focus to it, to see its status: how its last run ended, an
 open request, its goal and when you last visited. To catch up without opening the thread, select
-the clock button on the row, which touch screens always show. It lists open approvals and
-questions, the latest exchange with a person or another agent, failed or interrupted runs, and
-background updates such as finished delegated tasks and scheduled runs. The exchange says how many
-background updates came after it, because they can change what it says. **Open original** opens the
-thread at that message.
+the clock button on the row, which touch screens always show. It lists everything that waits for
+you, such as approvals, questions, secrets to enter and sign-ins to finish, the latest exchange
+with a person or another agent, failed or interrupted runs, and background updates such as
+finished delegated tasks and scheduled runs. The exchange says how many background updates came
+after it, because they can change what it says. **Open original** opens the thread at that message.
 
 Each device remembers the last view, starting with **Inbox**, and a width for each: **Agents**
 starts narrower than **Inbox**. Dragging the sidebar edge or double-clicking it changes only the

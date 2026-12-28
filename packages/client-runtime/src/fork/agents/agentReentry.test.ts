@@ -2,10 +2,12 @@ import {
   EnvironmentId,
   MessageId,
   NodeId,
+  ProviderThreadId,
   RunId,
   RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ConversationMessage,
@@ -15,6 +17,7 @@ import type {
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -95,24 +98,39 @@ describe("selectAgentShellQuickView", () => {
     const view = selectAgentShellQuickView(
       agentShell({ pendingRuntimeRequest: pendingRequest("command") }),
     );
-    expect(view?.openRequest).toEqual({ label: "Command approval", since: iso("10:00") });
+    expect(view?.openRequests).toEqual([
+      { id: "request-command", label: "Command approval", since: iso("10:00"), details: [] },
+    ]);
     expect(
       selectAgentShellQuickView(agentShell({ pendingRuntimeRequest: pendingRequest("user_input") }))
-        ?.openRequest?.label,
-    ).toBe("Question");
+        ?.openRequests,
+    ).toMatchObject([{ label: "Question" }]);
   });
 
   it.each(["auth_refresh", "dynamic_tool_call"] as const)("does not present %s", (kind) => {
     const view = selectAgentShellQuickView(
       agentShell({ pendingRuntimeRequest: pendingRequest(kind) }),
     );
-    expect(view?.openRequest).toBeNull();
+    expect(view?.openRequests).toEqual([]);
   });
 
   it("claims nothing about needs when no request is open", () => {
     const view = selectAgentShellQuickView(agentShell(endedRun));
-    expect(view?.openRequest).toBeNull();
+    expect(view?.openRequests).toEqual([]);
     expect(JSON.stringify(view)).not.toMatch(OVERCLAIMS);
+  });
+
+  it("names a card and marked background work together", () => {
+    const view = selectAgentShellQuickView(
+      agentShell({
+        pendingRuntimeRequest: { ...pendingRequest("user_input"), userOnly: true },
+        pendingBackgroundTasks: [{ kind: "command", taskId: "sign-in", needsUserAction: true }],
+      }),
+    );
+    expect(view?.openRequests.map(({ label }) => label)).toEqual([
+      "Request only you can answer",
+      "Background work only you can finish",
+    ]);
   });
 
   it("carries the last error, goal and running work", () => {
@@ -135,7 +153,7 @@ describe("selectAgentShellQuickView", () => {
       goal: { objective: "Ship it", status: "blocked" },
       runningSubagents: 2,
       backgroundTasks: 1,
-      openRequest: { label: "Background work only you can finish", since: iso("10:05") },
+      openRequests: [{ label: "Background work only you can finish", since: iso("10:05") }],
     });
   });
 });
@@ -212,10 +230,11 @@ function scheduledRun(
 function reentry(
   overrides: Partial<OrchestrationV2ThreadProjection>,
   lastVisitedAt: string | null = null,
+  shell: Partial<OrchestrationV2ThreadShell> = {},
 ) {
   return selectAgentExpandedReentry({
     projection: { ...v2Projection, ...overrides },
-    lastVisitedAt,
+    shell: { ...agentShell(shell), lastVisitedAt },
   });
 }
 
@@ -255,7 +274,7 @@ const itemBase = (id: string) => {
   };
 };
 
-describe("formal requests", () => {
+describe("open requests", () => {
   it("lists open requests with their recorded text, apart from the conversation", () => {
     const question: OrchestrationV2TurnItem = {
       ...itemBase("question-item"),
@@ -282,18 +301,205 @@ describe("formal requests", () => {
       runs: [run("r1", "m1", "09:00")],
       messages: [message("m1", "user", "09:00", "r1"), message("m2", "assistant", "09:01", "r1")],
     });
-    expect(view.formalRequests.map(({ label, details }) => ({ label, details }))).toEqual([
+    expect(view.openRequests.map(({ label, details }) => ({ label, details }))).toEqual([
       { label: "Command approval", details: ["deploy --prod"] },
       { label: "Question", details: ["Which region first?"] },
     ]);
-    expect(view.requestsWithoutDetails).toBe(0);
     expect(view.latestConversationTurn?.reply?.id).toBe("m2");
   });
 
   it("says when an open question's text is not loaded instead of dropping it", () => {
     const view = reentry({ runtimeRequests: [runtimeRequest("question", "user_input")] });
-    expect(view.formalRequests).toEqual([]);
-    expect(view.requestsWithoutDetails).toBe(1);
+    expect(view.openRequests).toMatchObject([{ id: "question", label: "Question", details: [] }]);
+  });
+
+  const signIn = {
+    kind: "command",
+    taskId: "sign-in",
+    description: "Sign in to the registry",
+    awaited: true,
+    needsUserAction: true,
+    needsUserActionAt: iso("10:05"),
+  } as const;
+  const card = (id: string, status: OrchestrationV2TurnItem["status"] = "waiting") => ({
+    ...itemBase(id),
+    id: TurnItemId.make(id),
+    runId: RunId.make("asking"),
+    status,
+    startedAt: at("10:05"),
+  });
+  const secretCard: OrchestrationV2TurnItem = {
+    ...card("secret-card"),
+    type: "secret_request",
+    label: "Registry token",
+    reason: "To publish 7.18",
+    secretStatus: "pending",
+  };
+  const linkCard: OrchestrationV2TurnItem = {
+    ...card("link-card"),
+    type: "link_request",
+    url: "https://vps.example.com/pair",
+    reason: "To run the load test there",
+    linkStatus: "pending",
+  };
+  const cardSummary = (id: string) => ({
+    id: RuntimeRequestId.make(id),
+    kind: "user_input" as const,
+    createdAt: at("10:05"),
+    blocking: true,
+    userOnly: true,
+  });
+  const askingRun = { ...run("asking", "m1", "10:00", "waiting"), completedAt: null };
+
+  // What each pending action leaves in the thread and, alone, in the shell.
+  const pendingActions: ReadonlyArray<{
+    readonly name: string;
+    readonly projection: Partial<OrchestrationV2ThreadProjection>;
+    readonly shell: Partial<OrchestrationV2ThreadShell>;
+    readonly shellBesideRequest?: Partial<OrchestrationV2ThreadShell>;
+    readonly shown: { readonly label: string; readonly details: ReadonlyArray<string> };
+  }> = [
+    {
+      name: "marked background work",
+      projection: {},
+      shell: { pendingBackgroundTasks: [signIn] },
+      shellBesideRequest: { pendingBackgroundTasks: [signIn] },
+      shown: {
+        label: "Background work only you can finish",
+        details: ["Sign in to the registry"],
+      },
+    },
+    {
+      name: "a secret card",
+      projection: { turnItems: [secretCard] },
+      shell: { pendingRuntimeRequest: cardSummary("secret-card") },
+      shown: { label: "Secret request", details: ["Registry token", "To publish 7.18"] },
+    },
+    {
+      name: "a link card",
+      projection: { turnItems: [linkCard] },
+      shell: { pendingRuntimeRequest: cardSummary("link-card") },
+      shown: {
+        label: "Link request",
+        details: ["https://vps.example.com", "To run the load test there"],
+      },
+    },
+  ];
+
+  it.each(pendingActions)("lists $name on its own", ({ projection, shell, shown }) => {
+    const view = reentry({ runs: [askingRun], ...projection }, null, shell);
+    expect(view.openRequests).toMatchObject([{ ...shown, since: iso("10:05") }]);
+  });
+
+  it.each(
+    pendingActions.flatMap((action) =>
+      (["user_input", "command"] as const).map((kind) => ({ ...action, kind })),
+    ),
+  )("lists $name beside an unrelated $kind request", (action) => {
+    // The shell names the runtime request alone.
+    const request = runtimeRequest("unrelated", action.kind);
+    const view = reentry(
+      { runs: [askingRun], ...action.projection, runtimeRequests: [request] },
+      null,
+      { pendingRuntimeRequest: request, ...action.shellBesideRequest },
+    );
+    expect(view.openRequests).toMatchObject([{ id: "unrelated" }, action.shown]);
+  });
+
+  it.each(["running", "waiting"] as const)(
+    "lists background work that only the thread holds while a run is %s",
+    (status) => {
+      const view = reentry(
+        {
+          runs: [
+            run("earlier", "m0", "09:00"),
+            { ...run("live", "m1", "10:00", status), completedAt: null },
+          ],
+          providerThreads: [
+            {
+              id: ProviderThreadId.make("provider-thread"),
+              driver: ProviderDriverKind.make("claudeAgent"),
+              providerInstanceId: v2ThreadShell.providerInstanceId,
+              providerSessionId: null,
+              appThreadId: v2ThreadId,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              status: "active",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: null,
+              handoffIds: [],
+              forkedFrom: null,
+              pendingBackgroundTasks: [signIn],
+              contextUsage: null,
+              nativeMetadata: null,
+              goal: null,
+              createdAt: v2Now,
+              updatedAt: v2Now,
+            },
+          ],
+        },
+        null,
+        { latestRunId: RunId.make("live"), status, pendingBackgroundTasks: [] },
+      );
+      expect(view.openRequests.map(({ id }) => id)).toEqual(["sign-in"]);
+    },
+  );
+
+  it("keeps what the shell names when the loaded messages do not hold it", () => {
+    const view = reentry({}, null, { pendingRuntimeRequest: cardSummary("older-card") });
+    expect(view.openRequests).toEqual([
+      {
+        id: "older-card",
+        label: "Request only you can answer",
+        since: iso("10:05"),
+        details: [],
+      },
+    ]);
+  });
+
+  it.each([
+    ["answered", { ...secretCard, status: "completed" }, askingRun, null],
+    ["whose run ended", secretCard, run("asking", "m1", "10:00"), null],
+    [
+      "for a machine the user has written past",
+      linkCard,
+      run("asking", "m1", "10:00"),
+      iso("10:30"),
+    ],
+    ["for a machine a later run has moved past", linkCard, run("later", "m2", "10:30"), null],
+  ] as const)("drops a card %s", (_name, item, itsRun, wroteAt) => {
+    const view = reentry({ runs: [itsRun], turnItems: [item] }, null, {
+      latestUserAuthoredMessageAt: wroteAt === null ? null : at("10:30"),
+    });
+    expect(view.openRequests).toEqual([]);
+  });
+
+  it("keeps a card the shell still names, with its details", () => {
+    const view = reentry({ runs: [run("later", "m2", "10:30")], turnItems: [linkCard] }, null, {
+      pendingRuntimeRequest: cardSummary("link-card"),
+    });
+    expect(view.openRequests).toMatchObject([{ id: "link-card", label: "Link request" }]);
+  });
+
+  it("puts a request with no recorded time last", () => {
+    const { needsUserActionAt: _, ...untimed } = signIn;
+    const view = reentry(
+      {
+        runtimeRequests: [
+          { ...runtimeRequest("later", "command"), createdAt: at("10:09") },
+          runtimeRequest("earlier", "command"),
+        ],
+      },
+      null,
+      { pendingBackgroundTasks: [untimed] },
+    );
+    expect(view.openRequests.map(({ id }) => id)).toEqual(["earlier", "later", "sign-in"]);
+  });
+
+  it("keeps a link card open after its own run", () => {
+    const view = reentry({ runs: [run("asking", "m1", "10:00")], turnItems: [linkCard] });
+    expect(view.openRequests).toMatchObject([{ id: "link-card" }]);
   });
 
   it("leaves a tradeoff asked in prose readable when no request is open", () => {
@@ -309,7 +515,7 @@ describe("formal requests", () => {
         message("m6", "assistant", "11:02", "peer", { text: "Pausing until you choose." }),
       ],
     });
-    expect(view.formalRequests).toEqual([]);
+    expect(view.openRequests).toEqual([]);
     expect(view.latestConversationTurn).toMatchObject({
       trigger: { text: expect.stringContaining("Option A"), senderLabel: "Another agent thread" },
       reply: { text: "Pausing until you choose." },
@@ -565,6 +771,52 @@ describe("background notices", () => {
     });
     expect(view.noticeUpdates.afterConversation).toHaveLength(10);
     expect(view.noticeUpdates.overflowCount).toBe(2);
+  });
+});
+
+describe("schedules", () => {
+  const PREFIXED = "[Triggered by schedule task: nightly]\n\nCan you explain this format?";
+
+  it.each([
+    ["the CLI", "message-1"],
+    ["the CLI under a scheduled message's id", "scheduled-task-message:nightly:1:manual"],
+  ])("does not read one from the text of a message from %s", (_name, id) => {
+    const view = reentry({
+      runs: [run("r1", id, "09:00", "failed")],
+      messages: [
+        message(id, "user", "09:00", "r1", {
+          text: PREFIXED,
+          createdBy: "agent",
+          creationSource: "mcp",
+        }),
+      ],
+    });
+    expect(view.latestConversationTurn?.trigger).toMatchObject({
+      text: PREFIXED,
+      senderLabel: "Unknown sender through MCP or the CLI",
+    });
+    expect(view.automatedGroups).toEqual([]);
+    expect(view.flaggedRuns).toMatchObject([{ scheduledTaskId: null }]);
+  });
+
+  it("group a message that records its task", () => {
+    const view = reentry({
+      runs: [run("r1", "m1", "09:00")],
+      messages: [
+        message("m1", "user", "09:00", "r1", { ...scheduled("nightly"), text: "Check the build" }),
+        message("m2", "assistant", "09:01", "r1"),
+      ],
+    });
+    expect(view.latestConversationTurn).toBeNull();
+    expect(view.automatedGroups).toMatchObject([
+      {
+        scheduledTaskId: "nightly",
+        newest: {
+          trigger: { text: "Check the build", senderLabel: "Scheduled task" },
+          reply: { id: "m2" },
+        },
+      },
+    ]);
   });
 });
 
