@@ -11,19 +11,27 @@ import type {
   OrchestrationV2Run,
   OrchestrationV2RuntimeRequest,
   OrchestrationV2ShellThreadStatus,
+  OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import { idleCompactionOf } from "@t3tools/contracts/orchestrationV2";
 import type { AgentCatchUpOutput } from "@t3tools/provider-core/server/textGeneration";
 import { findableQuote } from "@t3tools/shared/fork/findableQuote";
 import * as DateTime from "effect/DateTime";
 
+import {
+  isActivityRunForShell,
+  isSilentRunForShell,
+  waitsOnUser,
+} from "../orchestration-v2/ProjectionStore.ts";
+
 type Message = OrchestrationV2ConversationMessage;
 
 export const PROMPT_MAX_CHARS = 48_000;
-const OBJECTIVE_MAX = 2_500;
-const FIRST_REPLY_MAX = 800;
-const ANCHOR_MAX = 3_000;
+/** What these messages are sure to keep. They get more while the prompt has room. */
+const OBJECTIVE_MIN = 2_500;
+const ANCHOR_MIN = 3_000;
 const REQUEST_MAX = 600;
 /** The share of the room the messages before the user's last one get, when both sides are long. */
 const EARLIER_SHARE = 0.35;
@@ -63,6 +71,8 @@ export interface CatchUpThread {
   readonly directReply: Message | null;
   /** When the newest thing since then happened. Null when nothing did. */
   readonly activityAt: DateTime.Utc | null;
+  /** All that was read, rewound turns included, for the rules the sidebar applies to all of it. */
+  readonly records: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">;
 }
 
 const ms = DateTime.toEpochMillis;
@@ -126,6 +136,7 @@ export function readCatchUpThread(input: {
       activity.length === 0
         ? null
         : activity.reduce((newest, at) => (ms(at) > ms(newest) ? at : newest)),
+    records: input,
   };
 }
 
@@ -147,19 +158,72 @@ function senderOf(message: Message): string {
 }
 
 /** Half an emoji becomes a lone surrogate, which provider JSON parsers refuse. */
-const cutAt = (text: string, index: number) => {
+const splitsEmoji = (text: string, index: number) => {
   const code = text.charCodeAt(index);
-  return code >= 0xdc00 && code <= 0xdfff ? index - 1 : index;
+  return code >= 0xdc00 && code <= 0xdfff;
 };
 
-/** Keeps both ends, and more of the last one, where a reply puts its question. */
-export function clipMiddle(text: string, max: number): string {
+/** The question marks that end a sentence, and not the ones in a link. */
+const QUESTION_END = /[?？](?=[\s"'”’)\]*_]|$)/gu;
+const QUESTION_MAX = 300;
+const QUESTION_MIN = 15;
+/** Longer than any mark that a gap leaves. */
+const GAP_MARK_MAX = 50;
+
+/** Where each question in the text begins and ends, in order. */
+const questionsIn = (text: string) =>
+  Array.from(text.matchAll(QUESTION_END), ({ index: mark }) => {
+    let start = mark;
+    while (start > 0 && mark - start < QUESTION_MAX && !/[\n.!?？]/u.test(text[start - 1]!))
+      start--;
+    return { start, end: mark + 1 };
+  });
+
+/**
+ * Shortens a text to `max`. It keeps both ends, more of the last one, where a reply puts its
+ * question, and spends up to half of the room on the questions in between and what surrounds them.
+ */
+export function clip(text: string, max: number): string {
   if (text.length <= max) return text;
-  const mark = `\n[… ${text.length - max} characters left out …]\n`;
-  const room = Math.max(max - mark.length, 0);
-  const head = cutAt(text, Math.floor(room * 0.4));
-  const tail = cutAt(text, text.length - (room - Math.floor(room * 0.4)));
-  return `${text.slice(0, head)}${mark}${text.slice(tail)}`;
+  let asked = 0;
+  const questions = questionsIn(text)
+    .toReversed()
+    .flatMap(({ start, end }) => {
+      // Of a long sentence, its end is what asks.
+      const shown = Math.min(end - start, Math.floor(max / 2) - asked - GAP_MARK_MAX);
+      if (shown < Math.min(end - start, QUESTION_MIN)) return [];
+      asked += shown + GAP_MARK_MAX;
+      return [{ start: end - shown, end }];
+    });
+  const room = Math.max(max - asked - GAP_MARK_MAX, 0);
+  const around = questions.length === 0 ? 0 : Math.floor(room / 3 / questions.length);
+  const before = Math.floor(around / 3);
+  const ends = room - around * questions.length;
+  const head = Math.floor(ends * 0.4);
+  const kept: Array<{ start: number; end: number }> = [];
+  for (const { start, end } of [
+    { start: 0, end: head },
+    { start: text.length - (ends - head), end: text.length },
+    // The options tend to follow the question.
+    ...questions.map(({ start, end }) => ({
+      start: Math.max(start - before, 0),
+      end: Math.min(end + around - before, text.length),
+    })),
+  ].sort((left, right) => left.start - right.start)) {
+    const last = kept.at(-1);
+    if (last !== undefined && start - last.end <= GAP_MARK_MAX) last.end = Math.max(last.end, end);
+    else kept.push({ start, end });
+  }
+  let shownTo = 0;
+  return kept
+    .map((part) => {
+      const start = part.start + Number(splitsEmoji(text, part.start));
+      const end = part.end - Number(splitsEmoji(text, part.end));
+      const gap = start - shownTo;
+      shownTo = end;
+      return `${gap > 0 ? `\n[… ${gap} characters left out …]\n` : ""}${text.slice(start, end)}`;
+    })
+    .join("");
 }
 
 /**
@@ -187,6 +251,30 @@ const spread = (entries: ReadonlyArray<Entry>) => {
   return entries.toSorted((left, right) => place.get(left)! - place.get(right)!);
 };
 
+const headerOf = (entry: Entry) => entry.header.length + 3;
+
+/** Writes the entries out, each with its least, and the longest texts with what room is left. */
+function fillRoom<E extends Entry>(
+  entries: ReadonlyArray<E>,
+  leastOf: (entry: E) => number,
+  budget: number,
+): string[] {
+  const lengthOf = (entry: E, cap: number) =>
+    Math.min(entry.text.length, Math.max(leastOf(entry), Math.floor(cap * entry.weight)));
+  let low = 0;
+  let high = Math.max(0, ...entries.map((entry) => Math.ceil(entry.text.length / entry.weight)));
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    const total = entries.reduce(
+      (sum, entry) => sum + headerOf(entry) + lengthOf(entry, middle),
+      0,
+    );
+    if (total <= budget) low = middle;
+    else high = middle - 1;
+  }
+  return entries.map((entry) => `${entry.header}\n${clip(entry.text, lengthOf(entry, low))}`);
+}
+
 /**
  * Fits the entries into `budget`. Messages that matter keep a readable length first. Routine ones
  * shrink, then drop out, and what room is left goes to the longest texts.
@@ -194,7 +282,6 @@ const spread = (entries: ReadonlyArray<Entry>) => {
 function fitEntries(entries: ReadonlyArray<Entry>, budget: number): string {
   const leastOf = (entry: Entry, least: number) =>
     Math.min(entry.text.length, entry.weight >= 1 ? least * entry.weight : TEXT_MIN);
-  const headerOf = (entry: Entry) => entry.header.length + 3;
   const kept = new Set(entries);
   const costAt = (least: number) =>
     [...kept].reduce((sum, entry) => sum + headerOf(entry) + leastOf(entry, least), 0);
@@ -215,30 +302,50 @@ function fitEntries(entries: ReadonlyArray<Entry>, budget: number): string {
     }
   }
   const rest = entries.filter((entry) => kept.has(entry));
-  const lengthOf = (entry: Entry, cap: number) =>
-    Math.min(entry.text.length, Math.max(leastOf(entry, least), Math.floor(cap * entry.weight)));
-  let low = 0;
-  let high = Math.max(0, ...rest.map((entry) => Math.ceil(entry.text.length / entry.weight)));
-  while (low < high) {
-    const middle = Math.ceil((low + high) / 2);
-    const total = rest.reduce((sum, entry) => sum + headerOf(entry) + lengthOf(entry, middle), 0);
-    if (total <= budget) low = middle;
-    else high = middle - 1;
-  }
   const dropped = entries.length - rest.length;
   return [
     ...(dropped > 0 ? [`(${dropped} routine messages are left out here.)`] : []),
-    ...rest.map((entry) => `${entry.header}\n${clipMiddle(entry.text, lengthOf(entry, low))}`),
+    ...fillRoom(rest, (entry) => leastOf(entry, least), budget),
   ].join("\n\n");
 }
 
 const fullCost = (entries: ReadonlyArray<Entry>) =>
-  entries.reduce((sum, entry) => sum + entry.header.length + entry.text.length + 3, 0);
+  entries.reduce((sum, entry) => sum + headerOf(entry) + entry.text.length, 0);
+
+/** The secret and link cards that still wait for the user, by the rule of the thread's shell. */
+function waitingCards(
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "turnItems">,
+) {
+  const runs = projection.runs.filter((run) => !isSilentRunForShell(run, projection));
+  const newest = (times: ReadonlyArray<DateTime.Utc>) =>
+    times.reduce<DateTime.Utc | null>(
+      (latest, at) => (latest === null || ms(at) > ms(latest) ? at : latest),
+      null,
+    );
+  const liveRunIds = new Set(runs.filter(isActivityRunForShell).map(({ id }) => id));
+  const userWroteAt = newest(
+    projection.messages.flatMap((message) =>
+      message.role === "user" &&
+      message.createdBy === "user" &&
+      message.scheduledTaskId === undefined &&
+      idleCompactionOf(message) === undefined
+        ? [message.updatedAt]
+        : [],
+    ),
+  );
+  const ranAt = newest(
+    runs.flatMap((run) => (run.status === "completed" ? [run.requestedAt] : [])),
+  );
+  return projection.turnItems.filter(
+    (item) => item.status === "waiting" && waitsOnUser(item, liveRunIds, userWroteAt, ranAt),
+  );
+}
 
 /** The text a request on record asks, for the model to tell apart from questions in prose. */
 function requestLines(
   requests: ReadonlyArray<OrchestrationV2RuntimeRequest>,
   items: ReadonlyArray<OrchestrationV2TurnItem>,
+  records: CatchUpThread["records"],
 ): string[] {
   const lines = requests.flatMap((request) => {
     if (request.status !== "pending" || request.kind === "auth_refresh") return [];
@@ -251,10 +358,9 @@ function requestLines(
         : item?.type === "approval_request"
           ? item.prompt
           : "";
-    return [`- ${request.kind}: ${clipMiddle(asked ?? "", REQUEST_MAX) || "(no text recorded)"}`];
+    return [`- ${request.kind}: ${clip(asked ?? "", REQUEST_MAX) || "(no text recorded)"}`];
   });
-  for (const item of items) {
-    if (item.status !== "waiting") continue;
+  for (const item of waitingCards({ ...records, turnItems: items })) {
     if (item.type === "secret_request") lines.push(`- secret to enter: ${item.label}`);
     if (item.type === "link_request") lines.push(`- machine to link: ${item.reason}`);
   }
@@ -284,9 +390,9 @@ fyis
 
 glance
 - goal: one sentence on what they set out to do with this agent.
-- progress: one or two sentences on what materially changed since their last message. It is shown under the words "Since your last message", so do not write them again.
+- progress: one or two sentences on what materially changed since their last message. It is shown under the words "Since your last message" or "Since the thread began", so write neither.
 - now: one sentence on what is running at this moment, from "Right now" alone. When that says nothing is running, say that the agent is idle, and what it waits for if it does.
-- next: one sentence on what comes next: the work the agent planned, or what it waits for. A turn that ended leaves only plans. When its last message says "I am writing the notes next", or even "I am writing the notes", nobody is writing them now, so that is next, never now, and no other entry calls it under way.
+- next: one sentence on what comes next: the work the agent planned, or what it waits for. A turn that ended leaves only plans. When its last message says "I am writing the notes next", or even "I am writing the notes", nobody is writing them now, so that is next, never now, and no other entry calls it under way. Say that a step waits for a decision only when the record says that it is blocked on it: an open decision and the next step are otherwise unrelated.
 - needsYou: one short sentence naming the open decisions, or null when there are none.
 
 Style: plain short sentences, no Markdown, no message ids in the text, no clock times. Say how long ago when it matters. Keep exact names, numbers and versions. Do not invent anything the record does not say.
@@ -315,6 +421,7 @@ export interface CatchUpPromptInput {
   >;
   readonly thread: CatchUpThread;
   readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
+  /** The thread's requests and cards of any age, and its compactions. */
   readonly requestItems: ReadonlyArray<OrchestrationV2TurnItem>;
   /** Messages an earlier catch-up cited for a decision that was open then. */
   readonly carriedMessageIds: ReadonlyArray<MessageId>;
@@ -374,35 +481,21 @@ export function buildAgentCatchUpPrompt(input: CatchUpPromptInput): string {
   };
 
   const first = messages.find(isHumanMessage) ?? messages.find(({ role }) => role === "user");
-  const firstIndex = first === undefined ? -1 : messages.indexOf(first);
-  const firstReply = messages[firstIndex + 1];
   const objective =
-    first === undefined || first === lastHuman || isSince(firstIndex)
-      ? []
-      : [
-          `${tag(first)}\n${clipMiddle(body(first), OBJECTIVE_MAX)}`,
-          ...(firstReply?.role === "assistant" && !isSince(firstIndex + 1)
-            ? [`${tag(firstReply)}\n${clipMiddle(body(firstReply), FIRST_REPLY_MAX)}`]
-            : []),
-        ];
-  const shownFirst = new Set(
-    objective.length === 0 ? [] : [first, firstReply].slice(0, objective.length),
-  );
+    first === undefined || first === lastHuman || isSince(messages.indexOf(first)) ? null : first;
 
   const entries = messages.map(entryOf);
   const earlier = entries.filter(
-    (_, index) => index < anchorIndex && !shownFirst.has(messages[index]),
+    (_, index) => index < anchorIndex && messages[index] !== objective,
   );
   const since = entries.filter((_, index) => isSince(index) && messages[index] !== directReply);
-  const leftOff =
-    lastHuman === null
-      ? ["(They never wrote in this thread, so everything below is new to them.)"]
-      : [
-          `${tag(lastHuman, ", THEIR LAST MESSAGE")}\n${clipMiddle(body(lastHuman), ANCHOR_MAX)}`,
-          directReply === null
-            ? "(The agent has not answered it in that turn.)"
-            : `${tag(directReply, ", the answer to it")}\n${clipMiddle(body(directReply), ANCHOR_MAX)}`,
-        ];
+  const pinned = (message: Message | null, least: number, note?: string) =>
+    message === null ? [] : [{ header: tag(message, note), text: body(message), weight: 1, least }];
+  const started = pinned(objective, OBJECTIVE_MIN);
+  const leftOff = [
+    ...pinned(lastHuman, ANCHOR_MIN, ", THEIR LAST MESSAGE"),
+    ...pinned(directReply, ANCHOR_MIN, ", the answer to it"),
+  ];
 
   const status = shell.activityRunStatus ?? shell.status;
   const tasks = shell.pendingBackgroundTasks ?? [];
@@ -416,38 +509,69 @@ export function buildAgentCatchUpPrompt(input: CatchUpPromptInput): string {
     ...(running > 0 ? [`- Subagents running: ${running}`] : []),
     ...tasks.map(
       (task) =>
-        `- Background ${task.kind.replaceAll("_", " ")}: ${clipMiddle(task.description ?? task.command ?? task.taskId, 200)}${task.needsUserAction === true ? " (only the person can finish it; T3 Code already shows this)" : ""}`,
+        `- Background ${task.kind.replaceAll("_", " ")}: ${clip(task.description ?? task.command ?? task.taskId, 200)}${task.needsUserAction === true ? " (only the person can finish it; T3 Code already shows this)" : ""}`,
     ),
-    ...(shell.lastError ? [`- Last recorded error: ${clipMiddle(shell.lastError, 400)}`] : []),
+    ...(shell.lastError ? [`- Last recorded error: ${clip(shell.lastError, 400)}`] : []),
   ];
-  const requests = requestLines(input.runtimeRequests, input.requestItems);
+  const requests = requestLines(input.runtimeRequests, input.requestItems, thread.records);
 
-  const compose = (earlierText: string, sinceText: string) =>
-    [
+  const compose = (pinnedTexts: ReadonlyArray<string>, earlierText: string, sinceText: string) => {
+    const startedText = pinnedTexts.slice(0, started.length);
+    const leftOffText = pinnedTexts.slice(started.length);
+    return [
       RULES,
       "<record>",
-      `## The thread\n- Title: ${shell.title}${shell.goal ? `\n- Goal set for the agent (${shell.goal.status}): ${clipMiddle(shell.goal.objective, 1_000)}` : ""}`,
-      ...(objective.length > 0 ? [`## How it started\n\n${objective.join("\n\n")}`] : []),
+      `## The thread\n- Title: ${shell.title}${shell.goal ? `\n- Goal set for the agent (${shell.goal.status}): ${clip(shell.goal.objective, 1_000)}` : ""}`,
+      ...(started.length > 0 ? [`## How it started\n\n${startedText.join("\n\n")}`] : []),
       ...(earlierText ? [`## Before their last message\n\n${earlierText}`] : []),
-      `## Where they left off\n\n${leftOff.join("\n\n")}`,
+      `## Where they left off\n\n${[
+        ...leftOffText,
+        ...(lastHuman === null
+          ? [
+              "(This thread has no recorded message from the person, which says nothing about what they have read. Cover what happened from the start.)",
+            ]
+          : directReply === null
+            ? ["(The agent has not answered it in that turn.)"]
+            : []),
+      ].join("\n\n")}`,
       `## Since their last message\n\n${sinceText || "(Nothing more was said.)"}`,
       `## Right now\n${rightNow.join("\n")}`,
       `## Requests T3 Code already shows\n${requests.length > 0 ? requests.join("\n") : "(none)"}`,
       "</record>",
     ].join("\n\n");
+  };
 
-  const room = Math.max(PROMPT_MAX_CHARS - compose("", "").length - 200, 0);
+  const total = Math.max(PROMPT_MAX_CHARS - compose([], "", "").length - 200, 0);
+  const fixed = [...started, ...leftOff];
+  const leastOf = (entry: (typeof fixed)[number]) => Math.min(entry.text.length, entry.least);
+  // These grow past their least only into room that the rest of the thread leaves.
+  const fixedRoom = Math.min(
+    fullCost(fixed),
+    Math.max(
+      fixed.reduce((sum, entry) => sum + headerOf(entry) + leastOf(entry), 0),
+      total - fullCost(earlier) - fullCost(since),
+    ),
+  );
+  const room = Math.max(total - fixedRoom, 0);
   const earlierRoom = Math.min(
     fullCost(earlier),
     Math.max(Math.floor(room * EARLIER_SHARE), room - fullCost(since)),
   );
   return compose(
+    fillRoom(fixed, leastOf, fixedRoom),
     earlier.length === 0 ? "" : fitEntries(earlier, earlierRoom),
     since.length === 0 ? "" : fitEntries(since, room - earlierRoom),
   );
 }
 
 const clean = (text: string) => text.trim();
+/** Without the words its label already shows, which models repeat although the prompt says not to. */
+const withoutLabel = (progress: string) => {
+  const text = progress.replace(/^\s*since (?:your last message|the thread began)[,:]?\s+/iu, "");
+  return text === progress
+    ? clean(progress)
+    : clean(`${text.charAt(0).toUpperCase()}${text.slice(1)}`);
+};
 const cleanOrNull = (text: string | null) => (text?.trim() ? text.trim() : null);
 
 /**
@@ -500,7 +624,7 @@ export function toCatchUpBrief(
     brief: {
       glance: {
         goal: clean(goal),
-        progress: clean(progress),
+        progress: withoutLabel(progress),
         now: clean(now),
         next: clean(next),
         needsYou:

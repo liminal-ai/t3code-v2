@@ -9,6 +9,7 @@ import type {
   OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
 } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
@@ -24,11 +25,13 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+
 import * as ServerConfig from "../config.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { appThread, at, threadId, turnOf, type TurnSpec } from "./agentCatchUp.testkit.ts";
@@ -80,6 +83,33 @@ const layerTextGeneration = Layer.effect(
   ),
 );
 
+/** The provider the thread runs on, and what it lists. Its first check can still be under way. */
+class Provider extends Context.Service<Provider, { models: string[]; checking: boolean }>()(
+  "t3/fork/AgentCatchUpService.test/Provider",
+) {}
+const layerProvider = Layer.sync(Provider, () =>
+  Provider.of({ models: ["claude-opus-5-6", "claude-haiku-5-5"], checking: false }),
+);
+const layerInstances = Layer.effect(
+  ProviderInstanceRegistry.ProviderInstanceRegistry,
+  Effect.gen(function* () {
+    const empty = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+    const provider = yield* Provider;
+    const { providerInstanceId: instanceId } = appThread;
+    const snapshot = {
+      isAwaitingFirstCheck: Effect.sync(() => provider.checking),
+      getSnapshot: Effect.sync(() => ({
+        models: provider.models.map((slug) => ({ slug, isCustom: false })),
+      })),
+    };
+    const instance = { instanceId, snapshot } as unknown as ProviderInstance;
+    return ProviderInstanceRegistry.ProviderInstanceRegistry.of({
+      ...empty,
+      getInstance: (id) => Effect.succeed(id === instanceId ? instance : undefined),
+    });
+  }),
+).pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty), Layer.provideMerge(layerProvider));
+
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerCore = Layer.mergeAll(
   layerDatabase,
@@ -90,6 +120,7 @@ const layerCore = Layer.mergeAll(
     { databaseLayer: layerDatabase, runEffectWorker: false },
   ),
   layerTextGeneration.pipe(Layer.provideMerge(layerModel)),
+  layerInstances,
   ServerSettings.layerTest(),
   ServerConfig.layerTest(process.cwd(), { prefix: "t3-catchup-test-" }),
 ).pipe(
@@ -227,6 +258,28 @@ it.layer(Layer.empty)("AgentCatchUpService", (it) => {
       // Time alone is no news.
       yield* sweepAt("13:00");
       assert.equal(yield* askedCount, 1);
+    }),
+  );
+
+  test(
+    "waits for the provider's first check, then goes to a model it lists or to the thread's own",
+    Effect.gen(function* () {
+      const provider = yield* Provider;
+      const { asked } = yield* model;
+      provider.checking = true;
+      yield* createThread();
+      yield* happen([...turnEvents(request), ...turnEvents(work)]);
+      yield* sweepAt("08:25");
+      assert.isEmpty(asked);
+      provider.checking = false;
+      yield* sweepAt("08:26");
+      assert.equal(asked[0]!.modelSelection.model, "claude-haiku-5-5");
+
+      // The model the thread ran on is gone from the list, so nothing shows who hosted it.
+      provider.models = ["claude-haiku-5-5"];
+      yield* (yield* service).refresh(threadId);
+      yield* idle;
+      assert.equal(asked[1]!.modelSelection.model, "claude-opus-5-6");
     }),
   );
 

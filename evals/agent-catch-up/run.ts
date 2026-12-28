@@ -55,7 +55,14 @@ await Effect.runPromise(
     const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-catchup-eval-" });
     const service = yield* provider === "claude"
       ? makeClaudeTextGeneration(yield* decodeClaudeSettings(settingsInput))
-      : makeCodexTextGeneration(yield* decodeCodexSettings(settingsInput));
+      : makeCodexTextGeneration(
+          yield* decodeCodexSettings(settingsInput),
+          undefined,
+          Effect.succeed({
+            version: null,
+            models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+          }),
+        );
     yield* fs.makeDirectory(out, { recursive: true });
     for (const leftOff of ["early", "later"] as const) {
       const records = ordersThread(leftOff);

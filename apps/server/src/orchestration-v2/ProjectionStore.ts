@@ -2532,7 +2532,7 @@ function secretRequestAsPendingInput(
  * until the user writes in the thread again or a later run completes, either of
  * which moves past it. The shell SQL checks the later run in its link queries.
  */
-const waitsOnUser = (
+export const waitsOnUser = (
   item: OrchestrationV2TurnItem,
   liveRunIds: ReadonlySet<RunId>,
   latestUserAuthoredMessageAt: DateTime.Utc | null,
@@ -2813,7 +2813,7 @@ function activeProviderGoalForShell(
   return providerThreads.find((thread) => thread.id === activeProviderThreadId)?.goal ?? null;
 }
 
-function isSilentRunForShell(
+export function isSilentRunForShell(
   run: OrchestrationV2ThreadProjection["runs"][number],
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems">,
 ): boolean {
@@ -2905,7 +2905,7 @@ function isInterruptibleRunForShell(run: OrchestrationV2ThreadProjection["runs"]
 
 type ShellActivityRunStatus = "preparing" | "running" | "starting" | "waiting";
 
-function isActivityRunForShell(
+export function isActivityRunForShell(
   run: OrchestrationV2ThreadProjection["runs"][number],
 ): run is OrchestrationV2ThreadProjection["runs"][number] & {
   readonly status: ShellActivityRunStatus;

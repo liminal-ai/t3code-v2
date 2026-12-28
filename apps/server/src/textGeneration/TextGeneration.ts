@@ -14,7 +14,7 @@ import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSett
 import * as ServerSettings from "../serverSettings.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 
-import { customModelsOf, mayStandInFor } from "../fork/agentCatchUpModel.ts";
+import { mayStandInFor, modelCatalogOf } from "../fork/agentCatchUpModel.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -121,22 +121,24 @@ export const make = Effect.gen(function* () {
             ?.supportsTextGeneration === false ||
           (selected.status === "error" &&
             (!selected.installed || selected.auth.status === "unauthenticated"))));
-    if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation,
-              detail: "Could not read fallback model settings.",
-              cause,
-            }),
-        ),
-      );
+    const getSettings = serverSettings.getSettings.pipe(
+      Effect.mapError(
+        (cause) =>
+          new TextGenerationError({
+            operation,
+            detail: "Could not read fallback model settings.",
+            cause,
+          }),
+      ),
+    );
+    // Providers replace a model they do not list with their default, so it must be listed here.
+    const catalog = staysPut
+      ? modelCatalogOf(yield* getSettings, selection.instanceId, selected?.models ?? [])
+      : null;
+    const isOffered = catalog?.offers(selection.model) ?? true;
+    if (unusable || !isOffered || exhaustedUsageWindow(selected, now, selection.model)) {
+      const settings = yield* getSettings;
       const rejected = selection;
-      const isAdded = customModelsOf(settings, rejected.instanceId);
-      const isCustom = (slug: string) =>
-        isAdded(slug) ||
-        selected?.models.some((model) => model.slug === slug && model.isCustom) === true;
       const fallbackWhere = (sameInstance: boolean) =>
         fallbackTextGenerationModelSelection(
           settings.providerInstances,
@@ -146,7 +148,7 @@ export const make = Effect.gen(function* () {
               (sameInstance
                 ? instanceId === rejected.instanceId && model !== rejected.model
                 : instanceId !== rejected.instanceId) &&
-              (!staysPut || mayStandInFor(model, rejected.model, isCustom)) &&
+              (catalog === null || mayStandInFor(model, rejected.model, catalog)) &&
               provider?.enabled === true &&
               resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
               provider.installed &&
@@ -167,8 +169,9 @@ export const make = Effect.gen(function* () {
         if (other === null) {
           return yield* new TextGenerationError({
             operation,
-            detail:
-              "This agent's own model cannot write a catch-up right now, and T3 Code sends the conversation nowhere else.",
+            detail: isOffered
+              ? "This agent's own model cannot write a catch-up right now, and T3 Code sends the conversation nowhere else."
+              : `This agent's provider does not list its model ${rejected.model} now, and T3 Code sends the conversation to no other.`,
           });
         }
         selection = other;

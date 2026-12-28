@@ -1,5 +1,9 @@
 import { assert, describe, it } from "@effect/vitest";
-import { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
+import { MessageId, RunId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 import type { AgentCatchUpOutput } from "@t3tools/provider-core/server/textGeneration";
 
 import {
@@ -17,7 +21,7 @@ import {
 } from "./agentCatchUp.testkit.ts";
 import {
   buildAgentCatchUpPrompt,
-  clipMiddle,
+  clip,
   isCatchUpAgent,
   isHumanMessage,
   PROMPT_MAX_CHARS,
@@ -253,9 +257,250 @@ describe("the prompt", () => {
     assert.include(prompt, "I recommend B.");
   });
 
-  it("never cuts an emoji in half", () => {
-    for (let max = 60; max < 90; max++) {
-      assert.isTrue(clipMiddle("🚀".repeat(200), max).isWellFormed());
+  const checks = (count: number, line: (index: number) => string) =>
+    Array.from({ length: count }, (_, index) => line(index + 1)).join(" ");
+  const MIGRATION_QUESTION = "Do you want an online backfill or a maintenance window?";
+  /** A first reply of 1,571 characters with its question in the middle, and what came after it. */
+  const migrationThread = () => {
+    const turns = [
+      turnOf(
+        {
+          id: "first",
+          time: "08:00",
+          from: "person",
+          text: "Plan a safe migration and check the replicas.",
+          replyAt: "08:10",
+          reply: `${checks(10, (n) => `Batch ${n} has matching totals, no locks and no discrepancies.`)}\n${MIGRATION_QUESTION}\n${checks(12, (n) => `Replica ${n} has caught up; read traffic is stable and error rates are normal.`)}`,
+        },
+        1,
+      ),
+      turnOf(
+        {
+          id: "next",
+          time: "09:00",
+          from: "person",
+          text: "Separately use staging to validate.",
+          replyAt: "09:10",
+          reply: "Staging checks are green.",
+        },
+        2,
+      ),
+    ];
+    return {
+      runs: turns.map(({ run }) => run),
+      messages: turns.flatMap(({ messages }) => messages),
+    };
+  };
+
+  it.each([[[]], [[MessageId.make("msg:first-reply")]]])(
+    "shortens nothing while there is room, carried or not: %j",
+    (carriedMessageIds) => {
+      const records = migrationThread();
+      const firstReply = records.messages[1]!.text;
+      assert.lengthOf(firstReply, 1_571);
+      const prompt = promptOf(records, { carriedMessageIds });
+      assert.include(prompt, firstReply);
+      assert.notInclude(prompt, "characters left out");
+      // Nor the messages it starts from, however long they are.
+      const long = checks(200, (n) => `Step ${n} is done and its totals match.`);
+      const anchored = promptOf({
+        ...records,
+        messages: records.messages.map((message, index) =>
+          index === 1 ? message : { ...message, text: `${long}\n${message.id}` },
+        ),
+      });
+      assert.notInclude(anchored, "characters left out");
+      assert.isAtMost(anchored.length, PROMPT_MAX_CHARS);
+    },
+  );
+
+  it.each([[[]], [[MessageId.make("msg:first-reply")]]])(
+    "keeps that question when the thread is far too long, carried or not: %j",
+    (carriedMessageIds) => {
+      const records = migrationThread();
+      const filler = Array.from({ length: 120 }, (_, index) => {
+        const time = `10:${String(index % 60).padStart(2, "0")}`;
+        return turnOf(
+          {
+            id: `peer-${index}`,
+            time,
+            from: "peer",
+            text: `Should shard ${index} move? ${"More about the shard. ".repeat(60)}`,
+            replyAt: time,
+            reply: `Shard ${index} moved. ${"The totals match. ".repeat(60)}`,
+          },
+          10 + index,
+        );
+      });
+      const prompt = promptOf(
+        {
+          runs: [...records.runs, ...filler.map(({ run }) => run)],
+          messages: [...records.messages, ...filler.flatMap(({ messages }) => messages)],
+        },
+        { carriedMessageIds },
+      );
+      assert.isAtMost(prompt.length, PROMPT_MAX_CHARS);
+      assert.include(prompt, MIGRATION_QUESTION);
+    },
+  );
+
+  it("keeps a question inside a long answer to the last message, whole while there is room", () => {
+    const records = migrationThread();
+    const answer = `${checks(40, (n) => `Shard ${n} is on staging and its totals match.`)}\n${MIGRATION_QUESTION}\n${checks(50, (n) => `Replica ${n} serves staging reads without errors.`)}`;
+    assert.isAbove(answer.length, 3_000);
+    const messages = records.messages.map((message) =>
+      message.id === "msg:next-reply" ? { ...message, text: answer } : message,
+    );
+    const whole = promptOf({ ...records, messages });
+    assert.include(sectionsOf(whole).get(LEFT_OFF)!, answer);
+
+    const later = Array.from({ length: 60 }, (_, index) =>
+      turnOf(
+        {
+          id: `peer-${index}`,
+          time: "10:00",
+          from: "peer",
+          text: `Is shard ${index} done?`,
+          replyAt: "10:01",
+          reply: `Shard ${index} is done. ${"Its totals match. ".repeat(80)}`,
+        },
+        10 + index,
+      ),
+    );
+    const tight = promptOf({
+      runs: [...records.runs, ...later.map(({ run }) => run)],
+      messages: [...messages, ...later.flatMap((turn) => turn.messages)],
+    });
+    assert.isAtMost(tight.length, PROMPT_MAX_CHARS);
+    const leftOff = sectionsOf(tight).get(LEFT_OFF)!;
+    assert.include(leftOff, "characters left out");
+    assert.include(leftOff, MIGRATION_QUESTION);
+  });
+
+  it("lists only the cards that still wait, and leaves a question in prose to the transcript", () => {
+    const turn = (spec: Pick<TurnSpec, "id" | "time" | "from" | "replyAt" | "reply" | "status">) =>
+      turnOf({ text: "Check staging separately", ...spec }, 1);
+    const turns = [
+      turn({
+        id: "first",
+        time: "08:00",
+        from: "person",
+        replyAt: "08:10",
+        reply: "Should checkout use the blue cluster or green cluster?",
+      }),
+      turn({
+        id: "next",
+        time: "09:00",
+        from: "person",
+        replyAt: "09:10",
+        reply: "Staging checked",
+      }),
+      turn({
+        id: "open",
+        time: "10:00",
+        from: "peer",
+        replyAt: "10:05",
+        reply: "Waiting for access",
+        status: "waiting",
+      }),
+    ];
+    const cards = (run: OrchestrationV2Run, time: string, name: string) => {
+      const base = {
+        threadId: appThread.id,
+        runId: run.id,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 0,
+        status: "waiting",
+        title: null,
+        startedAt: at(time),
+        completedAt: null,
+        updatedAt: at(time),
+      } as const;
+      return [
+        {
+          ...base,
+          id: TurnItemId.make(`${name}-secret`),
+          type: "secret_request",
+          label: `${name}-secret`,
+          reason: "",
+          secretStatus: "pending",
+        },
+        {
+          ...base,
+          id: TurnItemId.make(`${name}-link`),
+          type: "link_request",
+          reason: `${name}-link`,
+          linkStatus: "pending",
+        },
+      ] satisfies OrchestrationV2TurnItem[];
+    };
+    const requestItems = [
+      ...cards(turns[0]!.run, "08:03", "old"),
+      ...cards(turns[2]!.run, "10:04", "live"),
+    ];
+    const runs = turns.map(({ run }) => run);
+    const messages = turns.flatMap((each) => each.messages);
+    const listed = (records: Records) =>
+      sectionsOf(promptOf(records, { requestItems }))
+        .get("Requests T3 Code already shows")!
+        .replace(/\s*<\/record>\s*$/u, "");
+    assert.equal(
+      listed({ runs, messages }),
+      "- secret to enter: live-secret\n- machine to link: live-link",
+    );
+    assert.include(
+      promptOf({ runs, messages }, { requestItems }),
+      "Should checkout use the blue cluster or green cluster?",
+    );
+
+    // A run that T3 Code started to compact an idle session moves past no card.
+    const compaction = turnOf(
+      {
+        id: "compact",
+        time: "11:00",
+        from: "unknown",
+        text: "/compact",
+        replyAt: "11:01",
+        reply: "",
+      },
+      4,
+    );
+    const [trigger] = compaction.messages;
+    const idle = { ...trigger!, idleCompaction: "beforeCacheExpires" as const };
+    assert.equal(
+      listed({ runs: [...runs, compaction.run], messages: [...messages, idle] }),
+      listed({ runs, messages }),
+    );
+    // The same run on somebody's request does.
+    assert.equal(
+      listed({ runs: [...runs, compaction.run], messages: [...messages, trigger!] }),
+      "- secret to enter: live-secret",
+    );
+  });
+
+  it("claims nothing about a reader who never wrote in the thread", () => {
+    const { runs, messages } = ordersThread("early");
+    const prompt = promptOf({
+      runs,
+      messages: messages.filter((message) => !isHumanMessage(message)),
+    });
+    const sections = sectionsOf(prompt);
+    assert.match(sections.get(LEFT_OFF)!, /no recorded message from the person/u);
+    assert.include(sections.get(SINCE)!, "[m:msg:sunset-reply]");
+    assert.notMatch(prompt, /new to them|never wrote/u);
+  });
+
+  it("never cuts an emoji in half, or shows more than it may", () => {
+    const text = `${"🚀".repeat(90)} Which one? ${"🚀".repeat(90)}`;
+    for (let max = 60; max < 220; max++) {
+      const clipped = clip(text, max);
+      assert.isTrue(clipped.isWellFormed());
+      assert.isAtMost(clipped.length, max);
+      if (max >= 130) assert.include(clipped, "Which one?");
     }
   });
 });
@@ -293,6 +538,16 @@ describe("the model's answer", () => {
         [MessageId.make("msg:billing"), "user", false],
       ],
     );
+  });
+
+  it.each([
+    ["Since your last message, v2 went live.", "V2 went live."],
+    ["Since the thread began: PR #929 merged.", "PR #929 merged."],
+    ["Nothing changed since your last message.", "Nothing changed since your last message."],
+  ])("does not repeat the label above the progress: %s", (progress, shown) => {
+    const { glance } = output();
+    const { brief } = toCatchUpBrief(output({ glance: { ...glance, progress } }), messages);
+    assert.equal(brief.glance.progress, shown);
   });
 
   it("says the user is needed exactly when a decision is open", () => {

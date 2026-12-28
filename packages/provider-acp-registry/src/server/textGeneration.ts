@@ -61,26 +61,27 @@ export const makeAcpRegistryTextGeneration = Effect.fn("AcpRegistryTextGeneratio
       );
       const model = request.modelSelection.model;
       const modelOption = findModelConfigOption(yield* runtime.getConfigOptions);
-      if (model.length > 0 && model !== "default" && modelOption?.currentValue !== model) {
-        const modelState = started.sessionSetupResult.models;
+      const modelState = started.sessionSetupResult.models;
+      const current =
+        modelOption === undefined ? modelState?.currentModelId : modelOption.currentValue;
+      if (model.length > 0 && model !== "default" && current !== model) {
         const isCustomModel = readCustomModelEntries(input.settings.customModels).some(
           (entry) => entry.slug === model,
         );
-        if (modelOption !== undefined) {
-          if (
-            isCustomModel ||
-            flattenSelectChoices(modelOption.options).some((choice) => choice.value === model)
-          ) {
-            yield* runtime.setConfigOption(modelOption.id, model, {
-              allowUnlistedValue: isCustomModel,
-            });
-          }
-        } else if (
-          modelState != null &&
-          modelState.currentModelId !== model &&
-          (isCustomModel || modelState.availableModels.some((choice) => choice.modelId === model))
-        ) {
-          yield* runtime.setSessionModel(model);
+        const listed =
+          modelOption === undefined
+            ? modelState?.availableModels.map((choice) => choice.modelId)
+            : flattenSelectChoices(modelOption.options).map((choice) => choice.value);
+        if (listed !== undefined && (isCustomModel || listed.includes(model))) {
+          yield* modelOption === undefined
+            ? runtime.setSessionModel(model)
+            : runtime.setConfigOption(modelOption.id, model, { allowUnlistedValue: isCustomModel });
+        } else if (request.operation === "generateAgentCatchUp") {
+          // The session would run on the agent's default, which may not be who has the conversation.
+          return yield* new TextGenerationError({
+            operation: request.operation,
+            detail: `The ACP agent does not list ${model} now, and T3 Code sends the conversation to no other model.`,
+          });
         }
       }
       // Agent startup can take as long as the answer on a loaded machine; only the answer is timed.

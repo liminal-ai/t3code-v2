@@ -116,8 +116,8 @@ write in the thread, its catch-up goes away.
 
 A model writes the catch-up, so check the source before a decision that matters. It uses some of
 your provider's usage. The conversation goes only to the provider the thread already runs on, and
-a thread on a model you added yourself, such as a local one, stays on that model. When that
-provider cannot answer, the details say so and still show the messages. To change the wait, start
+a thread on a model you added yourself, such as a local one, stays on that model, also after you
+remove it. When that model cannot answer, the details say so and still show the messages. To change the wait, start
 the server with `T3_AGENT_CATCHUP_IDLE_MINUTES` set to a number of minutes, or to `off` to write
 catch-ups only when you ask.
 

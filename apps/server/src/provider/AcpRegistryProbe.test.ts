@@ -437,6 +437,43 @@ describe("ACP Registry probe", () => {
     }).pipe(Effect.scoped, Effect.provide(layerCatalog)),
   );
 
+  it.live.each([
+    { model: "composer-2", written: true },
+    { model: "removed-model", written: false },
+  ])("writes a catch-up with $model only while the agent lists it", ({ model, written }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "acp-catch-up-" });
+      const requestLogPath = NodePath.join(directory, "requests.ndjson");
+      const textGeneration = yield* makeAcpRegistryTextGeneration({
+        instanceId,
+        settings: localMockSettings,
+        environment: {
+          ...process.env,
+          T3_ACP_SESSION_LIFECYCLE: "1",
+          T3_ACP_V2_MANAGEMENT: "1",
+          T3_ACP_REQUEST_LOG_PATH: requestLogPath,
+          T3_ACP_PROMPT_RESPONSE_TEXT: JSON.stringify({
+            glance: { goal: "g", progress: "p", now: "n", next: "x", needsYou: null },
+            decisions: [],
+            fyis: [],
+          }),
+        },
+      });
+      const result = yield* textGeneration
+        .generateAgentCatchUp({
+          cwd: process.cwd(),
+          prompt: "A private conversation",
+          modelSelection: { instanceId, model },
+        })
+        .pipe(Effect.result);
+      expect(result._tag).toBe(written ? "Success" : "Failure");
+      // The agent's default never sees the conversation.
+      const requests = yield* fs.readFileString(requestLogPath);
+      expect(requests.includes("A private conversation")).toBe(written);
+    }).pipe(Effect.scoped, Effect.provide(layerCatalog)),
+  );
+
   it.live("times only the agent's answer, not its startup, against a response timeout", () =>
     Effect.gen(function* () {
       const generateBranchName = (env: Record<string, string>) =>

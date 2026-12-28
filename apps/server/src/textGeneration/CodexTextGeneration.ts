@@ -35,7 +35,6 @@ import {
   readCustomModelEntries,
 } from "@t3tools/shared/model";
 import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
-import { mayStandInFor } from "../fork/agentCatchUpModel.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 const CODEX_TIMEOUT_MS = 180_000;
@@ -297,6 +296,19 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       const snapshot = yield* getSnapshot;
       const models = snapshot.models;
       const requestedModel = modelSelection.model;
+      // An unlisted model can be one of the user's own that was removed. Its private conversation
+      // must not reach the default below.
+      if (
+        operation === "generateAgentCatchUp" &&
+        ![...models, ...readCustomModelEntries(codexConfig.customModels)].some(
+          ({ slug }) => slug === requestedModel,
+        )
+      ) {
+        return yield* new TextGenerationError({
+          operation,
+          detail: `Codex does not list ${requestedModel} now, and T3 Code sends the conversation to no other model.`,
+        });
+      }
       const listed = models.filter((candidate) => !candidate.isCustom);
       // An unlisted slug is one this account can't run, e.g. gpt-6-luna on a ChatGPT login.
       const requestedFamily = codexModelFamily(requestedModel);
@@ -313,22 +325,6 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         listed.find((candidate) => !candidate.isLegacy)?.slug ??
         listed[0]?.slug ??
         requestedModel;
-      // A model of the user's own may have left the list. Codex's default is no place for its chat.
-      if (
-        operation === "generateAgentCatchUp" &&
-        !mayStandInFor(
-          model,
-          requestedModel,
-          (slug) =>
-            models.some((candidate) => candidate.slug === slug && candidate.isCustom) ||
-            readCustomModelEntries(codexConfig.customModels).some((entry) => entry.slug === slug),
-        )
-      ) {
-        return yield* new TextGenerationError({
-          operation,
-          detail: `Codex no longer lists ${requestedModel}, and T3 Code sends the conversation to no other model.`,
-        });
-      }
       // The selection's options were chosen for the requested model and may not fit a fallback.
       const fellBack = matchedModel === undefined && model !== requestedModel;
       const launchArgs = resolveCodexLaunchArgs(effectiveConfig.launchArgs, effectiveEnvironment);

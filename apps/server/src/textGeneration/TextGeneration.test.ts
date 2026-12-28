@@ -11,6 +11,7 @@ import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapsh
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -362,6 +363,24 @@ it.effect.each(
     const { calls, exit } = yield* catchUpOnCodex(model, CATCH_UP_STATES[state]);
     expect(calls).toEqual(state === "ready" ? [`codex/${model}`] : []);
     expect(Exit.isSuccess(exit)).toBe(state === "ready");
+  }),
+);
+
+// The user added `gpt-oss-20b` to Codex, ran the thread on it, and then removed it.
+it.effect.each(Object.keys(CATCH_UP_STATES) as Array<keyof typeof CATCH_UP_STATES>)(
+  "a catch-up for a model Codex no longer lists goes nowhere, with Codex %s",
+  (state) =>
+    Effect.gen(function* () {
+      const { calls, exit } = yield* catchUpOnCodex("gpt-oss-20b", CATCH_UP_STATES[state]);
+      expect(calls).toEqual([]);
+      expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain("to no other");
+    }),
+);
+
+it.effect("a catch-up goes to a model that only the settings of a managed Codex name", () =>
+  Effect.gen(function* () {
+    const { calls } = yield* catchUpOnCodex(GLIMMER, { models: [] });
+    expect(calls).toEqual([`codex/${GLIMMER}`]);
   }),
 );
 

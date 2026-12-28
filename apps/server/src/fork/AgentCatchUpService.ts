@@ -37,6 +37,7 @@ import type * as Scope from "effect/Scope";
 import * as ServerConfig from "../config.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -116,6 +117,7 @@ const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const textGeneration = yield* TextGeneration.TextGeneration;
+  const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const { stateDir } = yield* ServerConfig.ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -234,7 +236,13 @@ const make = Effect.gen(function* () {
     const shell = yield* projections.getThreadShell(threadId);
     if (shell === null) return yield* clear(threadId, { coveredAt: null, forget: true });
     const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"], {
-      turnItemTypes: ["user_input_request", "approval_request", "secret_request", "link_request"],
+      turnItemTypes: [
+        "user_input_request",
+        "approval_request",
+        "secret_request",
+        "link_request",
+        "compaction",
+      ],
     });
     const settings = resolveProjectSettings(
       yield* serverSettings.getSettings,
@@ -254,7 +262,9 @@ const make = Effect.gen(function* () {
     ];
 
     const outcome = yield* Effect.gen(function* () {
-      const modelSelection = catchUpModelSelection(settings, read.app, read.thread.runs);
+      const instance = yield* instances.getInstance(read.app.providerInstanceId);
+      const models = instance === undefined ? [] : (yield* instance.snapshot.getSnapshot).models;
+      const modelSelection = catchUpModelSelection(settings, read.app, models, read.thread.runs);
       if (modelSelection === null) {
         return yield* new TextGenerationError({
           operation: "generateAgentCatchUp",
@@ -423,7 +433,7 @@ const make = Effect.gen(function* () {
     const entry = entries.get(threadId);
     if (entry?.catchUp?.status === "generating") return;
     const park = (until: number | null) => void parked.set(threadId, { updatedAt, until });
-    const { thread } = yield* readThread(threadId);
+    const { app, thread } = yield* readThread(threadId);
     // An agent that never rests would otherwise cost a new catch-up every minute.
     const dueAt = Math.max(
       ms(thread.lastHumanAt) + idle,
@@ -433,6 +443,9 @@ const make = Effect.gen(function* () {
     if (thread.activityAt === null || ms(thread.activityAt) <= covered) return park(null);
     if (now < dueAt) return park(dueAt);
     parked.delete(threadId);
+    // Until its first check, a provider lists no models, and the attempt would be wasted.
+    const instance = yield* instances.getInstance(app.providerInstanceId);
+    if (yield* instance?.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false)) return;
     yield* begin(threadId, thread);
   });
 
