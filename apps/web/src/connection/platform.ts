@@ -899,15 +899,19 @@ const layerPlatformConnectionSource = Layer.effect(
   }),
 );
 
-// Imported on use, and typed here: the artifact state builds on the connection runtime, which
+interface EnvironmentCleanup {
+  readonly clearEnvironment: (environmentId: EnvironmentId) => void;
+}
+
+// Imported on use, and typed here: the fork's state builds on the connection runtime, which
 // builds on this layer.
-async function clearForkArtifacts(environmentId: EnvironmentId): Promise<void> {
-  const state: {
-    readonly forkArtifactsEnvironment: {
-      readonly clearEnvironment: (environmentId: EnvironmentId) => void;
-    };
-  } = await import("../state/forkArtifacts");
-  state.forkArtifactsEnvironment.clearEnvironment(environmentId);
+async function clearForkState(environmentId: EnvironmentId): Promise<void> {
+  const [artifacts, catchUps]: [
+    { readonly forkArtifactsEnvironment: EnvironmentCleanup },
+    { readonly forkAgentCatchUp: EnvironmentCleanup },
+  ] = await Promise.all([import("../state/forkArtifacts"), import("../state/forkAgentCatchUp")]);
+  artifacts.forkArtifactsEnvironment.clearEnvironment(environmentId);
+  catchUps.forkAgentCatchUp.clearEnvironment(environmentId);
 }
 
 const layerEnvironmentOwnedDataCleanup = Layer.succeed(
@@ -921,7 +925,7 @@ const layerEnvironmentOwnedDataCleanup = Layer.succeed(
         Effect.andThen(
           Effect.ignore(browserThreadTriageOutboxStore.clearEnvironment(environmentId)),
         ),
-        Effect.andThen(Effect.promise(() => clearForkArtifacts(environmentId))),
+        Effect.andThen(Effect.promise(() => clearForkState(environmentId))),
       );
     }),
   }),

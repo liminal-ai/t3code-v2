@@ -119,7 +119,50 @@ export interface TranscriptionPostProcessingResult {
   transcription: string;
 }
 
+/** What a model answers for an agent's catch-up. Its message ids are unchecked. */
+export interface AgentCatchUpOutput {
+  readonly glance: {
+    readonly goal: string;
+    readonly progress: string;
+    readonly now: string;
+    readonly next: string;
+    readonly needsYou: string | null;
+  };
+  readonly decisions: ReadonlyArray<{
+    readonly subject: string;
+    readonly question: string;
+    readonly whyItMatters: string;
+    readonly options: ReadonlyArray<string>;
+    readonly recommendation: string | null;
+    readonly consequence: string | null;
+    readonly sourceMessageIds: ReadonlyArray<string>;
+  }>;
+  readonly fyis: ReadonlyArray<{
+    readonly summary: string;
+    readonly sourceMessageIds: ReadonlyArray<string>;
+  }>;
+}
+
+export interface AgentCatchUpGenerationInput {
+  cwd: string;
+  prompt: string;
+  modelSelection: ModelSelection;
+  projectId?: ProjectId | null | undefined;
+  /** Limits the model's answer. */
+  responseTimeout?: `${number} ${Duration.Unit}` | undefined;
+}
+
+export interface AgentCatchUpGenerationResult {
+  readonly output: AgentCatchUpOutput;
+  /** The selection that answered, after any fallback. */
+  readonly modelSelection: ModelSelection;
+}
+
 export interface ProviderTextGeneration {
+  readonly generateAgentCatchUp: (
+    input: AgentCatchUpGenerationInput,
+  ) => Effect.Effect<AgentCatchUpGenerationResult, TextGenerationError>;
+
   readonly generateTranscriptionPostProcessing: (
     input: TranscriptionPostProcessingInput,
   ) => Effect.Effect<TranscriptionPostProcessingResult, TextGenerationError>;

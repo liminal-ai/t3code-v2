@@ -17,6 +17,7 @@ import {
   clientRpcRequiredScopes,
   type ClientGuardedRpcTag,
 } from "@t3tools/contracts/clientRpcPermissions";
+import type { FORK_AGENT_CATCH_UP_WS_METHODS } from "@t3tools/contracts/fork/agentCatchUp";
 import type { FORK_ARTIFACTS_WS_METHODS } from "@t3tools/contracts/fork/artifacts";
 import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
@@ -95,6 +96,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.subscribeProjectClones
   | typeof WS_METHODS.terminalAttach
   | typeof WS_METHODS.terminalObserve
+  | typeof FORK_AGENT_CATCH_UP_WS_METHODS.subscribe
   | typeof FORK_ARTIFACTS_WS_METHODS.subscribe;
 
 export type EnvironmentStreamCommandRpcTag =

@@ -396,6 +396,8 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         "generateTranscriptionPostProcessing",
         nativeGeneration.generateTranscriptionPostProcessing(value),
       ),
+    generateAgentCatchUp: (value) =>
+      protect("generateAgentCatchUp", nativeGeneration.generateAgentCatchUp(value)),
   };
   return {
     instanceId,

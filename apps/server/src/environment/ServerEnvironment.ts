@@ -269,6 +269,7 @@ export const make = Effect.gen(function* () {
       threadForceStop: true,
       hostPressure: true,
       forkArtifactsSubscribeReady: true,
+      forkAgentCatchUp: true,
       environmentThemes: true,
       usageLimitSources: true,
       providerWorkspaceSnapshotsOnDemand: true,

@@ -2,6 +2,11 @@ import "~/index.css";
 
 import { AGENT_THREAD_TAG } from "@t3tools/client-runtime/fork/thread-agents";
 import {
+  type AgentCatchUp,
+  type AgentCatchUpEvent,
+  FORK_AGENT_CATCH_UP_WS_METHODS,
+} from "@t3tools/contracts/fork/agentCatchUp";
+import {
   MessageId,
   NodeId,
   ProviderSessionId,
@@ -24,6 +29,7 @@ import {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -252,6 +258,75 @@ function threadFixture(input: {
   };
   return { shell, projection };
 }
+
+const RETRY_CATCH_UP = {
+  glance: {
+    goal: "Get the retry-backoff change through review.",
+    progress: "The review agent objects to merging it as it stands. All 412 tests pass.",
+    now: "Idle. The merge is paused.",
+    next: "Waits for your choice before it touches the branch.",
+    needsYou: "Choose how waiting retries survive a deploy.",
+  },
+  decisions: [
+    {
+      subject: "Retries lost on deploy",
+      question: "Merge the retry-backoff change now, or store the next attempt time first?",
+      whyItMatters: "Every deploy drops the retries that are waiting, and the merge is paused.",
+      options: [
+        "Merge now, and keep losing waiting retries",
+        "Store the attempt time first, with a migration",
+      ],
+      recommendation: "Store the attempt time first.",
+      consequence: "The branch stays as it is until you choose.",
+      sourceMessageIds: [
+        MessageId.make("retry-backoff-pr-reply-2"),
+        MessageId.make("retry-backoff-pr-prompt-2"),
+      ],
+    },
+  ],
+  fyis: [
+    {
+      summary: "CI passed on the branch: 412 tests, 0 failures.",
+      sourceMessageIds: [MessageId.make("retry-backoff-pr-reply-3")],
+    },
+  ],
+};
+
+/** A brief about the retry-backoff pull request, for whichever thread a test puts it on. */
+const catchUpFor = (id: string, overrides: Partial<AgentCatchUp> = {}): AgentCatchUp => ({
+  threadId: ThreadId.make(id),
+  status: "ready",
+  brief: RETRY_CATCH_UP,
+  sources: [
+    {
+      messageId: MessageId.make("retry-backoff-pr-reply-2"),
+      role: "assistant",
+      sentAt: "2026-03-17T10:24:00.000Z",
+      quote: "I have paused the merge",
+    },
+    {
+      messageId: MessageId.make("retry-backoff-pr-prompt-2"),
+      role: "user",
+      sentAt: "2026-03-17T10:20:00.000Z",
+      quote: null,
+    },
+    {
+      messageId: MessageId.make("retry-backoff-pr-reply-3"),
+      role: "assistant",
+      sentAt: "2026-03-17T11:11:00.000Z",
+      quote: "412 tests passed, 0 failed",
+    },
+  ],
+  generatedAt: "2026-03-17T11:40:00.000Z",
+  throughMessageId: MessageId.make("retry-backoff-pr-reply-3"),
+  throughAt: "2026-03-17T11:11:00.000Z",
+  throughRunOrdinal: 3,
+  lastHumanMessageId: MessageId.make("retry-backoff-pr-prompt-1"),
+  lastHumanAt: "2026-03-17T08:05:00.000Z",
+  model: "gpt-6-luna",
+  error: null,
+  ...overrides,
+});
 
 const agentShell = (pinnedAt: string) => ({ pinnedAt: at(pinnedAt), tags: [AGENT_THREAD_TAG] });
 
@@ -619,6 +694,35 @@ answerRpc(
     ).pipe(Stream.ensuring(Effect.sync(() => released.push(threadId))));
   },
 );
+/** What the server holds, as each new subscription is told. */
+let heldCatchUps: ReadonlyArray<AgentCatchUp> = [];
+const catchUpFeeds = new Set<Queue.Queue<AgentCatchUpEvent>>();
+/** Threads whose catch-up the user asked for. */
+const refreshed: string[] = [];
+const tellCatchUp = (event: AgentCatchUpEvent) => {
+  for (const feed of catchUpFeeds) Queue.offerUnsafe(feed, event);
+};
+answerRpc(FORK_AGENT_CATCH_UP_WS_METHODS.subscribe, () =>
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const feed = yield* Queue.unbounded<AgentCatchUpEvent>();
+      yield* Queue.offer(feed, { type: "snapshot", catchUps: heldCatchUps });
+      yield* Effect.acquireRelease(
+        Effect.sync(() => catchUpFeeds.add(feed)),
+        () => Effect.sync(() => catchUpFeeds.delete(feed)),
+      );
+      return Stream.fromQueue(feed);
+    }),
+  ),
+);
+answerRpc(FORK_AGENT_CATCH_UP_WS_METHODS.refresh, ({ threadId }: { readonly threadId: ThreadId }) =>
+  Effect.sync(() => {
+    refreshed.push(threadId);
+    const writing = { ...catchUpFor(threadId), status: "generating", brief: null } as const;
+    tellCatchUp({ type: "updated", catchUp: writing });
+    return writing;
+  }),
+);
 serveFakeEnvironmentSocket();
 installFakeEnvironment([], { acceptCommands: true });
 
@@ -640,8 +744,21 @@ const inspect = (title: string) =>
 const card = page.getByText(/^Status only\./u);
 const panel = page.getByTestId("agent-reentry-panel");
 
+interface SidebarOptions {
+  readonly mode?: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly catchUps?: ReadonlyArray<AgentCatchUp>;
+}
+
 /** The app at `width`, and the threads it has loaded since, with how often. */
-async function openSidebar({ mode = "agents", width = 1280, height = 820 } = {}) {
+async function openSidebar({
+  mode = "agents",
+  width = 1280,
+  height = 820,
+  catchUps = [],
+}: SidebarOptions = {}) {
+  heldCatchUps = catchUps;
   localStorage.setItem(SIDEBAR_MODE_STORAGE_KEY, JSON.stringify(mode));
   await page.viewport(width, height);
   const before = loads.length;
@@ -871,6 +988,147 @@ it("keeps a later reversal in view and the wake notices out of the conversation"
   await expect.element(page.getByText("Nothing else changed")).toBeInViewport({ ratio: 1 });
 });
 
+it("shows a ready catch-up on hover beside live requests, without loading any thread", async () => {
+  await using app = await openSidebar({
+    catchUps: [catchUpFor("retry-backoff-pr"), catchUpFor(DEPLOY)],
+  });
+  const glance = page.getByTestId("catch-up-glance");
+  await userEvent.hover(row("Retry-backoff PR"));
+  await expect.element(glance.getByText(/Choose how waiting retries survive/u)).toBeVisible();
+  await expect.element(glance.getByText(/^Since your last message, .*objects to/u)).toBeVisible();
+  await expect.element(page.getByText(/^Catch-up through /u)).toBeVisible();
+  expect(card.elements()).toHaveLength(0);
+
+  await userEvent.hover(row("Prod Deploy Agent"));
+  await expect.element(page.getByText(/^Command approval open since/u)).toBeVisible();
+  await expect.element(glance).toBeVisible();
+  // The rest of the roster has none, and keeps the card it had.
+  await userEvent.hover(row("Docs Migration Agent"));
+  await expect.element(card).toBeVisible();
+  expect(app.fetches()).toEqual([]);
+});
+
+it("keeps requests, decisions, news and original messages apart", async () => {
+  await using app = await openSidebar({ catchUps: [catchUpFor(DEPLOY)] });
+  await userEvent.hover(row("Prod Deploy Agent"));
+  await userEvent.click(inspect("Prod Deploy Agent"));
+  const requests = panel.getByTestId("reentry-open-requests");
+  await expect.element(requests.getByText(/^deployctl release 7\.18/u)).toBeVisible();
+  const headings = panel.getByRole("heading", { level: 3 });
+  const titles = () => headings.elements().map((heading) => heading.textContent);
+  expect(titles()).toEqual([
+    "Open requests",
+    expect.stringMatching(/^Catch-up · through /u),
+    "Needs your decision",
+    "FYI",
+  ]);
+  const decisions = panel.getByTestId("catch-up-decisions");
+  expect(decisions.getByText(/deployctl/u).elements()).toHaveLength(0);
+  for (const text of [
+    "Retries lost on deploy",
+    "Merge the retry-backoff change now, or store the next attempt time first?",
+    "Merge now, and keep losing waiting retries",
+    "Store the attempt time first.",
+    "The branch stays as it is until you choose.",
+  ]) {
+    await expect.element(decisions.getByText(text)).toBeInTheDocument();
+  }
+  await expect.element(panel.getByText(/^Since your last message, /u)).toBeInTheDocument();
+  expect(panel.element().textContent).not.toMatch(/you (?:read|saw)/iu);
+
+  await userEvent.click(panel.getByRole("button", { name: "Context & original messages" }));
+  await expect.element(panel.getByTestId("reentry-conversation")).toBeVisible();
+  expect(titles().slice(4)).toEqual(["Latest conversation", expect.any(String)]);
+  expect(app.fetches()).toEqual([DEPLOY]);
+});
+
+it("does not count a decision that a catch-up found as a request", async () => {
+  await using _app = await openSidebar();
+  const names = () =>
+    [row("Retry-backoff PR"), page.getByRole("button", { name: /^Agents/u })].map((button) =>
+      button.element().getAttribute("aria-label"),
+    );
+  await expect.element(row("Retry-backoff PR")).toBeVisible();
+  const before = names();
+  tellCatchUp({ type: "updated", catchUp: catchUpFor("retry-backoff-pr") });
+  await userEvent.hover(row("Retry-backoff PR"));
+  await expect.element(page.getByTestId("catch-up-glance")).toBeVisible();
+  expect(names()).toEqual(before);
+});
+
+it("opens a decision at the message that asked, and at the composer to answer it", async () => {
+  await using app = await openSidebar({ catchUps: [catchUpFor("retry-backoff-pr")] });
+  const inspectRetry = async () => {
+    await userEvent.hover(row("Retry-backoff PR"));
+    await userEvent.click(inspect("Retry-backoff PR"));
+  };
+  await inspectRetry();
+  const decisions = panel.getByTestId("catch-up-decisions");
+  // The other source is no reply, so no link can land on it.
+  expect(decisions.getByRole("button", { name: /^View source/u }).elements()).toHaveLength(1);
+  await userEvent.click(decisions.getByRole("button", { name: /^View source/u }));
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/retry-backoff-pr$/u));
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector<HTMLElement>("[data-citation-highlighted]")?.textContent,
+    ).toContain("I have paused the merge"),
+  );
+
+  await userEvent.click(row("Short Replies"));
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/short-replies$/u));
+  await inspectRetry();
+  await userEvent.click(decisions.getByRole("button", { name: "Reply in thread" }));
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/retry-backoff-pr$/u));
+  await expect.element(panel).not.toBeInTheDocument();
+  const composerFocused = () =>
+    vi.waitFor(() =>
+      expect(document.activeElement?.closest('[data-workspace-area="composer"]')).not.toBeNull(),
+    );
+  await composerFocused();
+  // The thread is on screen now, so opening it again changes no route.
+  await inspectRetry();
+  await userEvent.click(decisions.getByRole("button", { name: "Reply in thread" }));
+  await expect.element(panel).not.toBeInTheDocument();
+  await composerFocused();
+});
+
+it("writes a catch-up on request while the messages stay readable", async () => {
+  await using _app = await openSidebar();
+  const id = "docs-migration-agent";
+  await expand("Docs Migration Agent");
+  const section = panel.getByTestId("agent-catch-up");
+  await expect.element(section.getByText(/^None is written yet/u)).toBeVisible();
+  const before = refreshed.length;
+  await userEvent.click(section.getByRole("button", { name: "Generate" }));
+  await expect.element(section.getByText("Writing", { exact: true })).toBeVisible();
+  expect(refreshed.slice(before)).toEqual([id]);
+  tellCatchUp({ type: "updated", catchUp: catchUpFor(id) });
+  await expect.element(panel.getByTestId("catch-up-decisions")).toBeVisible();
+  await expect.element(section.getByRole("button", { name: "Refresh" })).toBeVisible();
+  await expect.element(panel.getByTestId("reentry-conversation")).toBeInTheDocument();
+
+  // The user wrote in the thread, here or on another device.
+  tellCatchUp({ type: "removed", threadId: ThreadId.make(id) });
+  await expect.element(section.getByText(/^None is written yet/u)).toBeVisible();
+  await expect.element(panel.getByText("Latest conversation")).toBeVisible();
+});
+
+it("says why there is no catch-up, and keeps an older one it could not update", async () => {
+  const failed = { status: "unavailable", error: "Usage limit reached." } as const;
+  await using _app = await openSidebar({
+    catchUps: [catchUpFor("short-replies", { ...failed, brief: null })],
+  });
+  await expand("Short Replies");
+  const problem = panel.getByRole("alert");
+  await expect.element(problem).toHaveTextContent("No catch-up was written: Usage limit reached.");
+  await expect.element(panel.getByTestId("reentry-conversation")).toBeVisible();
+  tellCatchUp({ type: "updated", catchUp: catchUpFor("short-replies", failed) });
+  await expect
+    .element(problem)
+    .toHaveTextContent("This one could not be updated: Usage limit reached.");
+  await expect.element(panel.getByTestId("catch-up-decisions")).toBeInTheDocument();
+});
+
 it("lets go of the thread and of the row when the panel closes", async () => {
   await using app = await openSidebar();
   const before = released.length;
@@ -882,7 +1140,7 @@ it("lets go of the thread and of the row when the panel closes", async () => {
   await userEvent.keyboard("{Escape}");
   await vi.waitFor(() => expect(released.slice(before)).toEqual(["docs-migration-agent"]));
   await vi.waitFor(() =>
-    expect(useAgentReentryPanel.getState()).toEqual({ open: false, target: null }),
+    expect(useAgentReentryPanel.getState()).toMatchObject({ open: false, target: null }),
   );
   await expect.element(inspect("Docs Migration Agent")).toHaveFocus();
 
@@ -890,7 +1148,7 @@ it("lets go of the thread and of the row when the panel closes", async () => {
   await page.getByRole("button", { name: "Inbox" }).click({ force: true });
   await expect.element(panel).not.toBeInTheDocument();
   await vi.waitFor(() =>
-    expect(useAgentReentryPanel.getState()).toEqual({ open: false, target: null }),
+    expect(useAgentReentryPanel.getState()).toMatchObject({ open: false, target: null }),
   );
   await vi.waitFor(() => expect(released.slice(before)).toHaveLength(2));
   expect(app.fetches()).toEqual(["docs-migration-agent", "docs-migration-agent"]);
@@ -978,7 +1236,17 @@ function fingerStyles(): Disposable {
 
 it("gives a finger room on the roster and in the sheet", async () => {
   using _styles = fingerStyles();
-  await using _app = await openSidebar({ width: 390 });
+  await using _app = await openSidebar({
+    width: 390,
+    catchUps: [
+      catchUpFor("pr-482-checkout", {
+        brief: {
+          ...RETRY_CATCH_UP,
+          fyis: [{ summary: `Moved ${"a/very/long/path/".repeat(12)}`, sourceMessageIds: [] }],
+        },
+      }),
+    ],
+  });
   await userEvent.click(page.getByRole("button", { name: /sidebar/iu }).first());
   const button = inspect("PR #482 Checkout");
   await expect.element(button).toBeVisible();
@@ -986,10 +1254,13 @@ it("gives a finger room on the roster and in the sheet", async () => {
   expect(size.width).toBeGreaterThanOrEqual(40);
   expect(size.height).toBeGreaterThanOrEqual(36);
   await userEvent.click(button);
-  await expect.element(panel.getByText("Latest conversation")).toBeVisible();
+  await userEvent.click(panel.getByRole("button", { name: "Context & original messages" }));
+  await expect.element(panel.getByText("Latest conversation")).toBeInTheDocument();
   const sheet = panel.element();
   expect(sheet.getBoundingClientRect().width).toBe(390);
-  expect(sheet.scrollWidth).toBe(sheet.clientWidth);
+  for (const box of [sheet, ...sheet.querySelectorAll<HTMLElement>(".overflow-y-auto")]) {
+    expect(box.scrollWidth).toBe(box.clientWidth);
+  }
   for (const control of sheet.querySelectorAll("button")) {
     expect(control.getBoundingClientRect().height).toBeGreaterThanOrEqual(28);
   }

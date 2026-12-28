@@ -106,6 +106,21 @@ with a person or another agent, failed or interrupted runs, and background updat
 finished delegated tasks and scheduled runs. The exchange says how many background updates came
 after it, because they can change what it says. **Open original** opens the thread at that message.
 
+While you are away, T3 Code writes a catch-up for each agent: its goal, what changed since your
+last message, what happens next, the questions that still wait for you with their options, and
+other news. It writes one when your last message in the thread is 25 minutes old and the agent has
+done something since. The card and the details then start with it, and the messages move under
+**Context & original messages**. **View source** opens the message behind a point, and **Reply in
+thread** opens the thread so you can answer. **Generate** or **Refresh** writes one now. When you
+write in the thread, its catch-up goes away.
+
+A model writes the catch-up, so check the source before a decision that matters. It uses some of
+your provider's usage. The conversation goes only to the provider the thread already runs on, and
+a thread on a model you added yourself, such as a local one, stays on that model. When that
+provider cannot answer, the details say so and still show the messages. To change the wait, start
+the server with `T3_AGENT_CATCHUP_IDLE_MINUTES` set to a number of minutes, or to `off` to write
+catch-ups only when you ask.
+
 Each device remembers the last view, starting with **Inbox**, and a width for each: **Agents**
 starts narrower than **Inbox**. Dragging the sidebar edge or double-clicking it changes only the
 view you are on. **Agents** ignores the project filter, so the filter button is hidden there,

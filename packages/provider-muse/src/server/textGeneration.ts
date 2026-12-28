@@ -27,6 +27,8 @@ import {
   generatedThreadTitle,
   investigationUnsupported,
   timeoutResponse,
+  AGENT_CATCH_UP_JSON_REPLY_INSTRUCTION,
+  AgentCatchUpOutput,
   TranscriptionPostProcessingOutput,
 } from "@t3tools/provider-core/server/textGenerationOperations";
 import {
@@ -395,6 +397,22 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
         modelSelection: input.modelSelection,
       });
     });
+  const generateAgentCatchUp: ProviderTextGeneration["generateAgentCatchUp"] = Effect.fn(
+    "MuseTextGeneration.generateAgentCatchUp",
+  )(function* (input) {
+    const output = yield* runMuseJson({
+      operation: "generateAgentCatchUp",
+      prompt: `${input.prompt}\n\n${AGENT_CATCH_UP_JSON_REPLY_INSTRUCTION}`,
+      outputSchema: AgentCatchUpOutput,
+      modelSelection: input.modelSelection,
+    }).pipe(
+      timeoutResponse({
+        operation: "generateAgentCatchUp",
+        responseTimeout: input.responseTimeout,
+      }),
+    );
+    return { output, modelSelection: input.modelSelection };
+  });
   const generateReviewGuide: ProviderTextGeneration["generateReviewGuide"] = () =>
     Effect.fail(investigationUnsupported("generateReviewGuide", "Muse Code"));
   return {
@@ -404,5 +422,6 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
     generateThreadTitle,
     generateReviewGuide,
     generateTranscriptionPostProcessing,
+    generateAgentCatchUp,
   } satisfies ProviderTextGeneration;
 });

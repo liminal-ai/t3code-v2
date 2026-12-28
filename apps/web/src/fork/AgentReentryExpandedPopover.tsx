@@ -7,12 +7,14 @@ import {
   type ReentryAutomatedGroup,
   type ReentryMessage,
   type ReentryNoticeUpdates,
+  type ReentryOpenRequest,
   type ReentryTurn,
   selectAgentExpandedReentry,
   selectAgentShellQuickView,
 } from "@t3tools/client-runtime/fork/agent-reentry";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { findableQuote } from "@t3tools/shared/fork/findableQuote";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import { ChevronRightIcon } from "lucide-react";
@@ -25,30 +27,28 @@ import { Sheet, SheetPopup, SheetTitle } from "../components/ui/sheet";
 import { useSidebarMobile } from "../components/ui/sidebar";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { openAssistantCitation } from "../lib/assistantCitationNavigation";
+import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
 import { cn } from "../lib/utils";
 import { useThreadShell } from "../state/entities";
 import { useEnvironmentThread } from "../state/threads";
 import { textDirection } from "../textDirection";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { useUiStateStore } from "../uiStateStore";
+import { AgentCatchUpSections, useAgentCatchUp } from "./AgentCatchUp";
 import { AgentReentryFacts } from "./AgentReentryQuickView";
 import {
   clearClosedAgentReentryPanel,
   closeAgentReentryPanel,
   useAgentReentryPanel,
 } from "./agentReentryPanel";
-import { findableQuote } from "./findableQuote";
+import { LinkButton, Note, type OpenThread, Section } from "./ReentryParts";
 import { ReentryTime } from "./ReentryTime";
 
-/** Opens the agent's thread, scrolled to `reply` when given. */
-type OpenThread = (reply?: ReentryMessage | null) => void;
-
-/** What a link to `reply` can find in the thread. Without it, the link opens the thread alone. */
-const originalQuote = (reply: ReentryMessage | null) =>
-  reply?.role === "assistant" ? findableQuote(reply.text) : null;
-
-const LINK_CLASS_NAME =
-  "cursor-pointer rounded-sm text-2xs text-muted-foreground underline-offset-2 outline-none hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring not-pointer-fine:py-2 not-pointer-fine:text-xs";
+/** Where a link to `message` lands. A quote is found only in a reply. */
+const spotOf = (message: ReentryMessage) => ({
+  messageId: message.id,
+  quote: message.role === "assistant" ? findableQuote(message.text) : null,
+});
 
 /** Text past these is folded. About what fits the panel's width before the clamp cuts it. */
 const FOLDS_PAST = { short: { length: 220, lines: 4 }, long: { length: 360, lines: 6 } };
@@ -77,14 +77,9 @@ function Excerpt({
         {long && !expanded ? folded : text}
       </p>
       {long ? (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          className={LINK_CLASS_NAME}
-          onClick={() => setExpanded(!expanded)}
-        >
+        <LinkButton expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? "Show less" : "Show full text"}
-        </button>
+        </LinkButton>
       ) : null}
     </>
   );
@@ -97,6 +92,7 @@ function Message(props: {
   readonly size?: "short" | "long";
 }) {
   const { message, openThread } = props;
+  const spot = spotOf(message);
   return (
     <div className="min-w-0">
       <div className="flex min-w-0 items-baseline justify-between gap-3 text-2xs text-muted-foreground">
@@ -104,13 +100,9 @@ function Message(props: {
           {message.senderLabel}, <ReentryTime at={message.createdAt} />
         </span>
         {openThread ? (
-          <button
-            type="button"
-            className={cn(LINK_CLASS_NAME, "shrink-0")}
-            onClick={() => openThread(message)}
-          >
-            {originalQuote(message) === null ? "Open thread" : "Open original"}
-          </button>
+          <LinkButton className="shrink-0" onClick={() => openThread(spot)}>
+            {spot.quote === null ? "Open thread" : "Open original"}
+          </LinkButton>
         ) : null}
       </div>
       {message.text ? (
@@ -123,19 +115,6 @@ function Message(props: {
       ) : null}
     </div>
   );
-}
-
-function Section(props: { readonly title: ReactNode; readonly children: ReactNode }) {
-  return (
-    <section className="flex flex-col gap-2 border-t border-border/60 px-4 py-3">
-      <h3 className="text-xs font-medium text-foreground">{props.title}</h3>
-      {props.children}
-    </section>
-  );
-}
-
-function Note({ children }: { readonly children: ReactNode }) {
-  return <p className="text-2xs text-muted-foreground">{children}</p>;
 }
 
 const firstLine = (text: string) => text.split("\n", 1)[0] ?? "";
@@ -162,15 +141,14 @@ function Fold(props: { readonly label: string; readonly children: ReactNode }) {
   const [expanded, setExpanded] = useState(false);
   return (
     <>
-      <button
-        type="button"
-        aria-expanded={expanded}
-        className={cn(LINK_CLASS_NAME, "inline-flex items-center gap-1 self-start")}
+      <LinkButton
+        expanded={expanded}
+        className="inline-flex items-center gap-1 self-start"
         onClick={() => setExpanded(!expanded)}
       >
         <ChevronRightIcon aria-hidden className={cn("size-3", expanded && "rotate-90")} />
         {props.label}
-      </button>
+      </LinkButton>
       {expanded ? (
         <div className="flex flex-col gap-2 border-s border-border/60 ps-3">{props.children}</div>
       ) : null}
@@ -235,6 +213,39 @@ function AutomatedGroup(props: {
   );
 }
 
+/** What T3 Code itself records as waiting. It comes first, whatever a catch-up says. */
+function OpenRequests(props: {
+  readonly requests: ReadonlyArray<ReentryOpenRequest>;
+  readonly openThread: OpenThread;
+}) {
+  if (props.requests.length === 0) return null;
+  return (
+    <Section title="Open requests">
+      <ul className="flex flex-col gap-2" data-testid="reentry-open-requests">
+        {props.requests.map((request) => (
+          <li key={request.id} className="min-w-0">
+            <p className="text-2xs text-warning-foreground">
+              {request.label}
+              {request.since ? (
+                <>
+                  , <ReentryTime at={request.since} />
+                </>
+              ) : null}
+            </p>
+            {request.details.length === 0 ? <Note>No details loaded here</Note> : null}
+            {request.details.map((detail) => (
+              <Excerpt key={detail} text={detail} />
+            ))}
+          </li>
+        ))}
+      </ul>
+      <Button size="xs" variant="outline" className="self-start" onClick={() => props.openThread()}>
+        Open thread to answer
+      </Button>
+    </Section>
+  );
+}
+
 function ReentrySections(props: {
   readonly reentry: AgentExpandedReentry;
   readonly hasMoreHistory: boolean;
@@ -242,36 +253,12 @@ function ReentrySections(props: {
 }) {
   const { reentry, openThread } = props;
   const turn = reentry.latestConversationTurn;
+  const replySpot = turn?.reply ? spotOf(turn.reply) : null;
   const { noticeUpdates } = reentry;
   const hasNoticeUpdates =
     noticeUpdates.afterConversation.length + noticeUpdates.beforeConversation.length > 0;
   return (
     <>
-      {reentry.openRequests.length > 0 ? (
-        <Section title="Open requests">
-          <ul className="flex flex-col gap-2" data-testid="reentry-open-requests">
-            {reentry.openRequests.map((request) => (
-              <li key={request.id} className="min-w-0">
-                <p className="text-2xs text-warning-foreground">
-                  {request.label}
-                  {request.since ? (
-                    <>
-                      , <ReentryTime at={request.since} />
-                    </>
-                  ) : null}
-                </p>
-                {request.details.length === 0 ? <Note>No details loaded here</Note> : null}
-                {request.details.map((detail) => (
-                  <Excerpt key={detail} text={detail} />
-                ))}
-              </li>
-            ))}
-          </ul>
-          <Button size="xs" variant="outline" className="self-start" onClick={() => openThread()}>
-            Open thread to answer
-          </Button>
-        </Section>
-      ) : null}
       <Section title="Latest conversation">
         {turn === null ? (
           <Note>No conversation in the loaded messages</Note>
@@ -299,9 +286,9 @@ function ReentrySections(props: {
               size="xs"
               variant="outline"
               className="self-start"
-              onClick={() => openThread(turn.reply)}
+              onClick={() => (replySpot ? openThread(replySpot) : openThread())}
             >
-              {originalQuote(turn.reply) === null ? "Open thread" : "Open original messages"}
+              {replySpot?.quote ? "Open original messages" : "Open thread"}
             </Button>
           </div>
         )}
@@ -373,6 +360,28 @@ function ReentrySections(props: {
   );
 }
 
+/** The thread's own messages: folded under a brief that covers them, and in full without one. */
+function Context(props: { readonly brief: boolean; readonly children: ReactNode }) {
+  // A brief that arrives while the messages are read must not fold them away.
+  const [expanded, setExpanded] = useState(!props.brief);
+  if (!props.brief) return props.children;
+  return (
+    <>
+      <div className="border-t border-border/60 px-4 py-3">
+        <LinkButton
+          expanded={expanded}
+          className="inline-flex items-center gap-1"
+          onClick={() => setExpanded(!expanded)}
+        >
+          <ChevronRightIcon aria-hidden className={cn("size-3", expanded && "rotate-90")} />
+          Context & original messages
+        </LinkButton>
+      </div>
+      {expanded ? props.children : null}
+    </>
+  );
+}
+
 /** Loads the whole thread while it is mounted, so only an open panel may render it. */
 function ReentryDetails(props: {
   readonly threadRef: ScopedThreadRef;
@@ -380,40 +389,41 @@ function ReentryDetails(props: {
   readonly view: AgentShellQuickView;
   readonly openThread: OpenThread;
 }) {
-  const state = useEnvironmentThread(props.threadRef.environmentId, props.threadRef.threadId);
+  const { openThread, threadRef } = props;
+  const state = useEnvironmentThread(threadRef.environmentId, threadRef.threadId);
+  const catchUp = useAgentCatchUp(threadRef);
   const projection = Option.getOrNull(state.data);
-  const facts = (
-    <div className="flex flex-col gap-1 px-4 pb-3 text-xs">
-      <AgentReentryFacts view={props.view} beside={projection === null ? "nothing" : "messages"} />
-    </div>
-  );
-  if (projection === null) {
-    return (
-      <>
-        {facts}
-        <div role="status" className="border-t border-border/60 px-4 py-3">
-          <Note>
-            {Option.isSome(state.error) || state.status === "deleted"
-              ? "Could not load recent messages. Open the thread to try again."
-              : "Loading recent messages"}
-          </Note>
-        </div>
-      </>
-    );
-  }
+  const reentry =
+    projection === null ? null : selectAgentExpandedReentry({ projection, shell: props.shell });
+  const problem =
+    projection === null
+      ? Option.isSome(state.error) || state.status === "deleted"
+        ? "Could not load recent messages. Open the thread to try again."
+        : "Loading recent messages"
+      : state.status === "live"
+        ? null
+        : "Showing saved messages. Newer ones may be missing.";
   return (
     <>
-      {facts}
-      {state.status === "live" ? null : (
-        <div role="status" className="border-t border-border/60 px-4 py-3">
-          <Note>Showing saved messages. Newer ones may be missing.</Note>
-        </div>
-      )}
-      <ReentrySections
-        reentry={selectAgentExpandedReentry({ projection, shell: props.shell })}
-        hasMoreHistory={state.history.hasMoreHistory}
-        openThread={props.openThread}
-      />
+      <div className="flex flex-col gap-1 px-4 pb-3 text-xs">
+        <AgentReentryFacts view={props.view} beside={reentry === null ? "nothing" : "messages"} />
+      </div>
+      {reentry ? <OpenRequests requests={reentry.openRequests} openThread={openThread} /> : null}
+      <AgentCatchUpSections threadRef={threadRef} openThread={openThread} />
+      <Context brief={catchUp?.brief != null}>
+        {problem === null ? null : (
+          <div role="status" className="border-t border-border/60 px-4 py-3">
+            <Note>{problem}</Note>
+          </div>
+        )}
+        {reentry ? (
+          <ReentrySections
+            reentry={reentry}
+            hasMoreHistory={state.history.hasMoreHistory}
+            openThread={openThread}
+          />
+        ) : null}
+      </Context>
     </>
   );
 }
@@ -439,21 +449,23 @@ function ReentryPanel({
   const view = selectAgentShellQuickView(shell);
   const navigate = useNavigate();
   const { isMobile, setOpenMobile } = useSidebarMobile();
-  const openThread: OpenThread = (reply) => {
-    closeAgentReentryPanel();
+  const openThread: OpenThread = (at) => {
+    closeAgentReentryPanel({ toThread: true });
     if (isMobile) setOpenMobile(false);
-    // A quote link scrolls to its reply and loads older history to reach it. It needs a reply.
-    const quote = originalQuote(reply ?? null);
-    if (!reply || quote === null) {
+    const quote = at?.quote ?? null;
+    if (at === undefined || quote === null) {
       void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(threadRef) });
+      // Entering another thread focuses its composer. This does the same for the one on screen.
+      restoreFocusOnThreadReenter(threadRef, document);
       return;
     }
+    // Scrolls to the reply, loading older history to reach it.
     openAssistantCitation(
       navigate,
       {
         version: 1,
         ...threadRef,
-        messageId: reply.id,
+        messageId: at.messageId,
         text: quote,
         start: 0,
         end: quote.length,
@@ -498,6 +510,7 @@ export function AgentReentryExpandedPopover() {
   if (target === null || thread === null) return null;
   const { threadRef, button } = target;
   const key = scopedThreadKey(threadRef);
+  const finalFocus = () => !useAgentReentryPanel.getState().toThread && button;
   const title = (
     <span className="block truncate leading-snug" dir={textDirection(thread.title)}>
       {thread.title}
@@ -515,7 +528,7 @@ export function AgentReentryExpandedPopover() {
           side="bottom"
           className="max-h-[85dvh] min-h-[50dvh]"
           initialFocus={panelRef}
-          finalFocus={() => button}
+          finalFocus={finalFocus}
         >
           <ReentryPanel
             panelRef={panelRef}
@@ -550,7 +563,7 @@ export function AgentReentryExpandedPopover() {
         width="lg"
         anchor={button.closest<HTMLElement>("[data-sidebar-row]")}
         initialFocus={panelRef}
-        finalFocus={() => button}
+        finalFocus={finalFocus}
       >
         <ReentryPanel
           panelRef={panelRef}

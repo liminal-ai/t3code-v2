@@ -35,6 +35,7 @@ import {
   readCustomModelEntries,
 } from "@t3tools/shared/model";
 import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
+import { mayStandInFor } from "../fork/agentCatchUpModel.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 const CODEX_TIMEOUT_MS = 180_000;
@@ -76,6 +77,7 @@ const CODEX_THREAD_SOURCE = {
   generateBranchName: "branch_name",
   generateReviewGuide: "review_guide",
   generateTranscriptionPostProcessing: "transcription_post_processing",
+  generateAgentCatchUp: "agent_catch_up",
 } as const satisfies Record<TextGenerationOperations.Operation, string>;
 // Without it `codex exec` tags these threads "user", like a user's own chat. Codex 0.150 added it.
 const codexThreadSourceArgs = (
@@ -311,6 +313,22 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         listed.find((candidate) => !candidate.isLegacy)?.slug ??
         listed[0]?.slug ??
         requestedModel;
+      // A model of the user's own may have left the list. Codex's default is no place for its chat.
+      if (
+        operation === "generateAgentCatchUp" &&
+        !mayStandInFor(
+          model,
+          requestedModel,
+          (slug) =>
+            models.some((candidate) => candidate.slug === slug && candidate.isCustom) ||
+            readCustomModelEntries(codexConfig.customModels).some((entry) => entry.slug === slug),
+        )
+      ) {
+        return yield* new TextGenerationError({
+          operation,
+          detail: `Codex no longer lists ${requestedModel}, and T3 Code sends the conversation to no other model.`,
+        });
+      }
       // The selection's options were chosen for the requested model and may not fit a fallback.
       const fellBack = matchedModel === undefined && model !== requestedModel;
       const launchArgs = resolveCodexLaunchArgs(effectiveConfig.launchArgs, effectiveEnvironment);

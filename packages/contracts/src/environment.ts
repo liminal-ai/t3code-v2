@@ -282,6 +282,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   cloudMintKeyManifests: Schema.optionalKey(Schema.Boolean),
   /** Emits a `ready` event on `forkArtifacts.subscribe` once the stream is listening. */
   forkArtifactsSubscribeReady: Schema.optionalKey(Schema.Boolean),
+  /** Answers `forkAgentCatchUp.*`; other servers do not know the methods. */
+  forkAgentCatchUp: Schema.optionalKey(Schema.Boolean),
   /** Max count-windowed stream chunks a single WebSocket Ack releases when `?ackWindow=<n>` is set. */
   wsAckWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
 });

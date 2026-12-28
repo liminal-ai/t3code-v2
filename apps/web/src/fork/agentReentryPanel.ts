@@ -4,6 +4,8 @@ import { create } from "zustand";
 
 interface AgentReentryPanelState {
   readonly open: boolean;
+  /** Closed by opening the thread, which takes the focus that the button gets otherwise. */
+  readonly toThread: boolean;
   /** Kept while the panel closes, so it does not empty out as it fades, and dropped after that. */
   readonly target: { readonly threadRef: ScopedThreadRef; readonly button: HTMLElement } | null;
 }
@@ -14,11 +16,12 @@ interface AgentReentryPanelState {
  */
 export const useAgentReentryPanel = create<AgentReentryPanelState>()(() => ({
   open: false,
+  toThread: false,
   target: null,
 }));
 
-export function closeAgentReentryPanel() {
-  useAgentReentryPanel.setState({ open: false });
+export function closeAgentReentryPanel(options?: { readonly toThread: true }) {
+  useAgentReentryPanel.setState({ open: false, toThread: options?.toThread === true });
 }
 
 /** Lets go of the button once the panel has faded, unless another agent's button opened it since. */
@@ -40,7 +43,7 @@ export function anchorAgentReentryPanel(button: HTMLElement | null) {
 export function toggleAgentReentryPanel(threadRef: ScopedThreadRef, button: HTMLElement) {
   const { open, target } = useAgentReentryPanel.getState();
   if (open && target?.button === button) return closeAgentReentryPanel();
-  useAgentReentryPanel.setState({ open: true, target: { threadRef, button } });
+  useAgentReentryPanel.setState({ open: true, toThread: false, target: { threadRef, button } });
 }
 
 export function useAgentReentryPanelOpen(threadKey: string): boolean {

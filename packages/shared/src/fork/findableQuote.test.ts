@@ -1,6 +1,6 @@
 import { expect, it } from "vite-plus/test";
 
-import { findableQuote } from "./findableQuote";
+import { findableQuote } from "./findableQuote.ts";
 
 it.each([
   [

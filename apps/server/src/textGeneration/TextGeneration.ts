@@ -14,6 +14,7 @@ import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSett
 import * as ServerSettings from "../serverSettings.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 
+import { customModelsOf, mayStandInFor } from "../fork/agentCatchUpModel.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -23,6 +24,8 @@ import * as TextGenerators from "./TextGenerators.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 
 export type {
+  AgentCatchUpGenerationInput,
+  AgentCatchUpGenerationResult,
   BranchNameGenerationInput,
   BranchNameGenerationResult,
   CommitMessageGenerationInput,
@@ -47,7 +50,8 @@ type TextGenerationOp =
   | "generateBranchName"
   | "generateThreadTitle"
   | "generateReviewGuide"
-  | "generateTranscriptionPostProcessing";
+  | "generateTranscriptionPostProcessing"
+  | "generateAgentCatchUp";
 
 const resolveInstance = (
   registry: ProviderInstanceRegistry.ProviderInstanceRegistry["Service"],
@@ -83,6 +87,8 @@ export const make = Effect.gen(function* () {
       modelSelection: ModelSelection,
     ) => Effect.Effect<A, TextGenerationError>,
   ) {
+    // A catch-up sends a whole private conversation, so it stays with whoever already has it.
+    const staysPut = operation === "generateAgentCatchUp";
     const textGenerator = yield* textGenerators.runner(selection.instanceId);
     const rejectedId = selection.instanceId;
     if (textGenerator !== undefined && operation !== "generateReviewGuide") {
@@ -127,13 +133,20 @@ export const make = Effect.gen(function* () {
         ),
       );
       const rejected = selection;
+      const isAdded = customModelsOf(settings, rejected.instanceId);
+      const isCustom = (slug: string) =>
+        isAdded(slug) ||
+        selected?.models.some((model) => model.slug === slug && model.isCustom) === true;
       const fallbackWhere = (sameInstance: boolean) =>
         fallbackTextGenerationModelSelection(
           settings.providerInstances,
           (instanceId, _driver, model) => {
             const provider = snapshots.find((candidate) => candidate.instanceId === instanceId);
             return (
-              (sameInstance ? model !== rejected.model : instanceId !== rejected.instanceId) &&
+              (sameInstance
+                ? instanceId === rejected.instanceId && model !== rejected.model
+                : instanceId !== rejected.instanceId) &&
+              (!staysPut || mayStandInFor(model, rejected.model, isCustom)) &&
               provider?.enabled === true &&
               resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
               provider.installed &&
@@ -149,8 +162,20 @@ export const make = Effect.gen(function* () {
           },
           { defaultModelSelection: settings.defaultModelSelection },
         );
-      // Another instance first; the rejected instance's other models only when none qualifies.
-      selection = fallbackWhere(false) ?? fallbackWhere(true) ?? selection;
+      if (staysPut) {
+        const other = fallbackWhere(true);
+        if (other === null) {
+          return yield* new TextGenerationError({
+            operation,
+            detail:
+              "This agent's own model cannot write a catch-up right now, and T3 Code sends the conversation nowhere else.",
+          });
+        }
+        selection = other;
+      } else {
+        // Another instance first; the rejected instance's other models only when none qualifies.
+        selection = fallbackWhere(false) ?? fallbackWhere(true) ?? selection;
+      }
     }
     if (cannotInvestigate && selection.instanceId === rejectedId) {
       return yield* new TextGenerationError({
@@ -228,6 +253,14 @@ export const make = Effect.gen(function* () {
         null,
         (service, modelSelection) =>
           service.generateTranscriptionPostProcessing({ ...input, modelSelection }),
+      );
+    }),
+    generateAgentCatchUp: Effect.fn("TextGeneration.generateAgentCatchUp")(function (input) {
+      return generate(
+        "generateAgentCatchUp",
+        input.modelSelection,
+        input.projectId,
+        (service, modelSelection) => service.generateAgentCatchUp({ ...input, modelSelection }),
       );
     }),
     generateThreadTitle: Effect.fn("TextGeneration.generateThreadTitle")(function (input) {

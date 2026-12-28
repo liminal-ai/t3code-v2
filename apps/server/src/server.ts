@@ -9,6 +9,7 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
+import * as AgentCatchUpService from "./fork/AgentCatchUpService.ts";
 import * as ArtifactConfigStore from "./fork/artifacts/ArtifactConfigStore.ts";
 import * as ArtifactDelivery from "./fork/artifacts/ArtifactDelivery.ts";
 import * as ArtifactGit from "./fork/artifacts/ArtifactGit.ts";
@@ -853,6 +854,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ).pipe(Layer.provide(DelegatedTaskQuestionReactor.layer), Layer.provide(ProjectionStoreV2.layer)),
   HeldQueueResumer.layerStart,
   DelegatedRequestTimeout.layerStart,
+  AgentCatchUpService.layerStarted,
   Layer.effectDiscard(
     Effect.gen(function* () {
       yield* (yield* OrchestrationMilestones.OrchestrationMilestones).start();
