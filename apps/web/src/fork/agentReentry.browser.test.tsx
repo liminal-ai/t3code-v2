@@ -1,5 +1,6 @@
 import "~/index.css";
 
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { AGENT_THREAD_TAG } from "@t3tools/client-runtime/fork/thread-agents";
 import {
   type AgentCatchUp,
@@ -32,14 +33,21 @@ import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import { expect, it, vi } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
+import { type Locator, page, userEvent } from "vite-plus/test/browser";
 
 // The thread route loads ChatView lazily; its first transform would eat the test's timeout.
 import "~/components/ChatView";
-import { answerRpc, installFakeEnvironment, PROJECT_ID } from "../../test/fakeEnvironment";
+import {
+  answerRpc,
+  dispatchedCommands,
+  ENVIRONMENT_ID,
+  installFakeEnvironment,
+  PROJECT_ID,
+} from "../../test/fakeEnvironment";
 import { openApp } from "../../test/openApp";
 import { act, stubGlobal } from "../../test/render";
 import { serveFakeEnvironmentSocket } from "../../test/wireSocket";
+import { useComposerDraftStore } from "../composerDraftStore";
 import { useAgentReentryPanel } from "./agentReentryPanel";
 import { AGENT_ORDER_STORAGE_KEY, SIDEBAR_MODE_STORAGE_KEY } from "./sidebarMode";
 
@@ -996,7 +1004,7 @@ it("shows a ready catch-up on hover beside live requests, without loading any th
   await userEvent.hover(row("Retry-backoff PR"));
   await expect.element(glance.getByText(/Choose how waiting retries survive/u)).toBeVisible();
   await expect.element(glance.getByText(/^Since your last message, .*objects to/u)).toBeVisible();
-  await expect.element(page.getByText(/^Catch-up through /u)).toBeVisible();
+  await expect.element(page.getByText(/^Catch-up by gpt-6-luna, through /u)).toBeVisible();
   expect(card.elements()).toHaveLength(0);
 
   await userEvent.hover(row("Prod Deploy Agent"));
@@ -1056,7 +1064,7 @@ it("does not count a decision that a catch-up found as a request", async () => {
   expect(names()).toEqual(before);
 });
 
-it("opens a decision at the message that asked, and at the composer to answer it", async () => {
+it("opens a decision at the message that asked, and the thread at its composer", async () => {
   await using app = await openSidebar({ catchUps: [catchUpFor("retry-backoff-pr")] });
   const inspectRetry = async () => {
     await userEvent.hover(row("Retry-backoff PR"));
@@ -1077,19 +1085,268 @@ it("opens a decision at the message that asked, and at the composer to answer it
   await userEvent.click(row("Short Replies"));
   await vi.waitFor(() => expect(app.path()).toMatch(/\/short-replies$/u));
   await inspectRetry();
-  await userEvent.click(decisions.getByRole("button", { name: "Reply in thread" }));
+  await userEvent.click(panel.getByRole("button", { name: "Open thread" }).last());
   await vi.waitFor(() => expect(app.path()).toMatch(/\/retry-backoff-pr$/u));
   await expect.element(panel).not.toBeInTheDocument();
-  const composerFocused = () =>
-    vi.waitFor(() =>
-      expect(document.activeElement?.closest('[data-workspace-area="composer"]')).not.toBeNull(),
-    );
   await composerFocused();
   // The thread is on screen now, so opening it again changes no route.
   await inspectRetry();
-  await userEvent.click(decisions.getByRole("button", { name: "Reply in thread" }));
+  await userEvent.click(panel.getByRole("button", { name: "Open thread" }).last());
   await expect.element(panel).not.toBeInTheDocument();
   await composerFocused();
+});
+
+/** The agent's unsent message, as a visit to its thread would show it. */
+const draftOf = (id: string) =>
+  useComposerDraftStore
+    .getState()
+    .getComposerDraft(scopeThreadRef(ENVIRONMENT_ID, ThreadId.make(id)))?.prompt ?? "";
+const setDraft = (id: string, prompt: string) =>
+  useComposerDraftStore
+    .getState()
+    .setPrompt(scopeThreadRef(ENVIRONMENT_ID, ThreadId.make(id)), prompt);
+const sentMessages = () => dispatchedCommands().filter(({ type }) => type === "message.dispatch");
+
+const composerFocused = () =>
+  vi.waitFor(() =>
+    expect(document.activeElement?.closest('[data-workspace-area="composer"]')).not.toBeNull(),
+  );
+
+/** Drags the mouse over `words` where they are on screen, as a person does to copy them. */
+async function dragOver(within: Locator, words: string) {
+  const walker = document.createTreeWalker(within.element(), NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node && !node.textContent!.includes(words)) node = walker.nextNode();
+  if (!node) throw new Error(`"${words}" is not on screen`);
+  const range = document.createRange();
+  range.setStart(node, node.textContent!.indexOf(words));
+  range.setEnd(node, node.textContent!.indexOf(words) + words.length);
+  // The panel grows into place as it opens.
+  let box = "";
+  await vi.waitFor(() => {
+    const before = box;
+    box = JSON.stringify(within.element().getBoundingClientRect());
+    expect(box).toBe(before);
+  });
+  node.parentElement!.scrollIntoView({ block: "center" });
+  const lines = [...range.getClientRects()];
+  const [first, last] = [lines[0]!, lines.at(-1)!];
+  await userEvent.dragAndDrop(
+    page.elementLocator(document.body),
+    page.elementLocator(document.body),
+    {
+      sourcePosition: { x: first.left + 1, y: first.top + first.height / 2 },
+      targetPosition: { x: last.right - 1, y: last.top + last.height / 2 },
+      steps: 6,
+    },
+  );
+  expect(document.getSelection()!.toString()).toBe(words);
+}
+
+const NEWER = "Nothing. The review agent withdrew its objection.";
+/** A later catch-up of the same agent, which no longer waits for anyone. */
+const newerCatchUp = (id: string) =>
+  catchUpFor(id, {
+    brief: {
+      ...RETRY_CATCH_UP,
+      glance: { ...RETRY_CATCH_UP.glance, needsYou: NEWER },
+      decisions: [],
+    },
+    generatedAt: "2026-03-17T12:05:00.000Z",
+    throughAt: "2026-03-17T12:01:00.000Z",
+  });
+
+const cite = page.getByRole("button", { name: "Cite selection in composer" });
+const comment = page.getByRole("textbox", { name: "Comment on selected text" });
+const openDraft = page.getByRole("button", { name: "Open draft" });
+
+it("keeps the card's words when it opens, whatever arrives, until the newer ones are asked for", async () => {
+  const id = "retry-backoff-pr";
+  await using app = await openSidebar({ catchUps: [catchUpFor(id)] });
+  await userEvent.hover(row("Retry-backoff PR"));
+  const glance = page.getByTestId("catch-up-glance");
+  await expect.element(glance).toBeVisible();
+  const { needsYou, progress } = RETRY_CATCH_UP.glance;
+
+  tellCatchUp({ type: "updated", catchUp: newerCatchUp(id) });
+  await expect.element(page.getByText(/A newer one is ready$/u)).toBeVisible();
+  await expect.element(glance.getByText(needsYou)).toBeVisible();
+  expect(app.fetches()).toEqual([]);
+
+  await userEvent.click(page.getByRole("button", { name: "Keep open to cite" }));
+  await expect.element(glance).not.toBeInTheDocument();
+  const section = panel.getByTestId("agent-catch-up");
+  for (const words of ["Waiting for you", needsYou, progress]) {
+    await expect.element(section.getByText(words, { exact: true })).toBeVisible();
+  }
+  const showNewer = section.getByRole("button", { name: /^Show newer, /u });
+  await expect.element(showNewer).toBeVisible();
+  expect(section.getByText(NEWER).elements()).toHaveLength(0);
+  expect(app.fetches()).toEqual([id]);
+
+  await userEvent.click(showNewer);
+  await expect.element(section.getByText(NEWER)).toBeVisible();
+  expect(section.getByText(needsYou).elements()).toHaveLength(0);
+  await expect.element(showNewer).not.toBeInTheDocument();
+});
+
+it("says how much of the thread a catch-up has not read", async () => {
+  const id = "retry-backoff-pr";
+  await using _app = await openSidebar({ catchUps: [catchUpFor(id, { throughRunOrdinal: 2 })] });
+  await userEvent.hover(row("Retry-backoff PR"));
+  await userEvent.click(inspect("Retry-backoff PR"));
+  await expect.element(panel.getByText(/· 1 newer run since /u)).toBeVisible();
+});
+
+it("cites words selected with the mouse into that agent's draft, and sends nothing", async () => {
+  const id = "retry-backoff-pr";
+  await using app = await openSidebar({ catchUps: [catchUpFor(id)] });
+  using _drafts = {
+    [Symbol.dispose]: () => useComposerDraftStore.setState({ draftsByThreadKey: {} }),
+  };
+  // Another agent's thread is on screen, with a message of its own under way.
+  await userEvent.click(row("Short Replies"));
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/short-replies$/u));
+  await act(() => {
+    setDraft("short-replies", "For the ticket agent");
+    setDraft(id, "Half a thought");
+  });
+  const sent = sentMessages().length;
+  await userEvent.hover(row("Retry-backoff PR"));
+  await userEvent.click(page.getByRole("button", { name: "Keep open to cite" }));
+  // The card fades over the panel that takes its place.
+  await expect.element(page.getByTestId("catch-up-glance")).not.toBeInTheDocument();
+
+  await dragOver(panel, "how waiting retries survive");
+  await expect.element(cite).toBeVisible();
+  // A catch-up that arrives now changes neither the words nor what is recorded about them.
+  tellCatchUp({ type: "updated", catchUp: newerCatchUp(id) });
+  await expect.element(panel.getByRole("button", { name: /^Show newer, /u })).toBeVisible();
+  expect(document.getSelection()!.toString()).toBe("how waiting retries survive");
+  await userEvent.click(cite);
+  await expect.element(comment).toHaveFocus();
+  tellCatchUp({ type: "removed", threadId: ThreadId.make(id) });
+  await userEvent.keyboard("Didn't we settle this?{Enter}");
+
+  await expect
+    .element(panel.getByText("Added to Retry-backoff PR’s draft, not sent"))
+    .toBeVisible();
+  const added = draftOf(id);
+  expect(added).toMatch(
+    /^Half a thought\n\n> \*\*Generated catch-up by gpt-6-luna\*\* · Waiting for you · written \w+ 17, [^\n]*, through [^\n]*\n> \n> how waiting retries survive\n\nDidn't we settle this\?$/u,
+  );
+  expect(draftOf("short-replies")).toBe("For the ticket agent");
+  expect(app.path()).toMatch(/\/short-replies$/u);
+
+  // The panel stays, so another passage can follow the first.
+  await userEvent.click(panel.getByRole("button", { name: "Cite and reply" }));
+  await userEvent.keyboard("Store it first.{Enter}");
+  await expect.element(openDraft).toHaveFocus();
+  expect(draftOf(id)).toMatch(
+    new RegExp(
+      `${RETRY_CATCH_UP.decisions[0]!.question.replaceAll("?", "\\?")}[^]*\n\nStore it first\\.$`,
+      "u",
+    ),
+  );
+  expect(draftOf(id).startsWith(added)).toBe(true);
+
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/retry-backoff-pr$/u));
+  await composerFocused();
+  const composer = page.elementLocator(
+    document.activeElement!.closest('[data-workspace-area="composer"]')!,
+  );
+  await expect.element(composer.getByText("Half a thought")).toBeVisible();
+  await expect.element(composer.getByText("Didn't we settle this?")).toBeVisible();
+  expect(composer.element().querySelectorAll("blockquote")).toHaveLength(2);
+  expect(sentMessages()).toHaveLength(sent);
+  // Showing the draft in the composer must not rewrite it.
+  expect(draftOf(id)).toMatch(/\n> \n> how waiting retries survive\n\nDidn't we settle this\?\n/u);
+});
+
+it("cites with the keyboard alone, from the row to the draft", async () => {
+  const id = "retry-backoff-pr";
+  await using app = await openSidebar({ catchUps: [catchUpFor(id)] });
+  using _drafts = {
+    [Symbol.dispose]: () => useComposerDraftStore.setState({ draftsByThreadKey: {} }),
+  };
+  const agentRow = row("Retry-backoff PR").element();
+  if (!(agentRow instanceof HTMLElement)) throw new Error("The agent has no row");
+  await userEvent.keyboard("{Tab}");
+  agentRow.focus();
+  await userEvent.keyboard("{Tab}");
+  await expect.element(inspect("Retry-backoff PR")).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(panel).toBeVisible();
+  const whole = panel.getByRole("button", { name: "Cite Waiting for you" });
+  for (let presses = 0; presses < 6 && document.activeElement !== whole.element(); presses += 1) {
+    await userEvent.keyboard("{Tab}");
+  }
+  await expect.element(whole).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(comment).toHaveFocus();
+  await userEvent.keyboard("Not mine to answer.{Enter}");
+  await expect.element(openDraft).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(app.path()).toMatch(/\/retry-backoff-pr$/u));
+  await composerFocused();
+  expect(draftOf(id)).toContain(`\n> ${RETRY_CATCH_UP.glance.needsYou}\n\nNot mine to answer.`);
+});
+
+it("saves a comment under way when the user goes on to cite something else", async () => {
+  const id = "retry-backoff-pr";
+  await using _app = await openSidebar({ catchUps: [catchUpFor(id)] });
+  using _drafts = {
+    [Symbol.dispose]: () => useComposerDraftStore.setState({ draftsByThreadKey: {} }),
+  };
+  await userEvent.hover(row("Retry-backoff PR"));
+  await userEvent.click(inspect("Retry-backoff PR"));
+  await userEvent.click(panel.getByRole("button", { name: "Cite Goal" }));
+  await userEvent.keyboard("Is it still this?");
+  await userEvent.click(panel.getByRole("button", { name: "Cite Next" }));
+  await expect.element(comment).toHaveFocus();
+  await expect.element(comment).toHaveValue("");
+  const { goal } = RETRY_CATCH_UP.glance;
+  expect(draftOf(id).endsWith(`\n> ${goal}\n\nIs it still this?`)).toBe(true);
+  // An empty comment is dropped, not saved, when the panel goes.
+  await userEvent.click(page.elementLocator(document.body), { position: { x: 1270, y: 400 } });
+  await expect.element(panel).not.toBeInTheDocument();
+  expect(draftOf(id).endsWith("\n\nIs it still this?")).toBe(true);
+});
+
+it("leaves the draft alone when the citation is cancelled, and asks before it drops a comment", async () => {
+  const id = "retry-backoff-pr";
+  await using _app = await openSidebar({ catchUps: [catchUpFor(id)] });
+  using _drafts = {
+    [Symbol.dispose]: () => useComposerDraftStore.setState({ draftsByThreadKey: {} }),
+  };
+  await act(() => setDraft(id, "Half a thought"));
+  await userEvent.hover(row("Retry-backoff PR"));
+  await userEvent.click(inspect("Retry-backoff PR"));
+
+  // Escape lets go of the selection first, and closes nothing.
+  await dragOver(panel, "The merge is paused.");
+  await expect.element(cite).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(cite).not.toBeInTheDocument();
+  await expect.element(panel).toBeVisible();
+
+  await userEvent.click(panel.getByRole("button", { name: "Cite and reply" }));
+  await userEvent.keyboard("Never mind{Escape}");
+  await expect.element(panel.getByText("Discard your comment?")).toBeVisible();
+  await userEvent.click(panel.getByRole("button", { name: "Discard" }));
+  await expect.element(comment).not.toBeInTheDocument();
+  await expect.element(panel).toBeVisible();
+  expect(draftOf(id)).toBe("Half a thought");
+
+  // Cite's own box saves on a press outside it, and so does this one, in view.
+  await userEvent.click(panel.getByRole("button", { name: "Cite and reply" }));
+  await userEvent.keyboard("Store it first.");
+  await userEvent.click(page.elementLocator(document.body), { position: { x: 1270, y: 400 } });
+  await expect
+    .element(panel.getByText("Added to Retry-backoff PR’s draft, not sent"))
+    .toBeVisible();
+  expect(draftOf(id)).toMatch(/^Half a thought\n\n> [^]*\n\nStore it first\.$/u);
 });
 
 it("writes a catch-up on request while the messages stay readable", async () => {
@@ -1107,8 +1364,12 @@ it("writes a catch-up on request while the messages stay readable", async () => 
   await expect.element(section.getByRole("button", { name: "Refresh" })).toBeVisible();
   await expect.element(panel.getByTestId("reentry-conversation")).toBeInTheDocument();
 
-  // The user wrote in the thread, here or on another device.
+  // The user wrote in the thread, here or on another device. The words on screen stay.
   tellCatchUp({ type: "removed", threadId: ThreadId.make(id) });
+  await expect.element(section.getByText(/· outdated, through /u)).toBeVisible();
+  await expect.element(section.getByText(RETRY_CATCH_UP.glance.goal)).toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  await expand("Docs Migration Agent");
   await expect.element(section.getByText(/^None is written yet/u)).toBeVisible();
   await expect.element(panel.getByText("Latest conversation")).toBeVisible();
 });

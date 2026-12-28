@@ -5,7 +5,7 @@ import { refusalOf } from "@t3tools/client-runtime/fork/fork-settings";
 import type { MessageId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { AgentCatchUp, AgentCatchUpDecision } from "@t3tools/contracts/fork/agentCatchUp";
-import { RefreshCwIcon } from "lucide-react";
+import { QuoteIcon, RefreshCwIcon } from "lucide-react";
 import { type ReactNode, useState } from "react";
 
 import { Button } from "../components/ui/button";
@@ -14,12 +14,36 @@ import { cn } from "../lib/utils";
 import { forkAgentCatchUp } from "../state/forkAgentCatchUp";
 import { useAtomCommand } from "../state/use-atom-command";
 import { textDirection } from "../textDirection";
+import { decisionText } from "./agentCatchUpQuote";
 import { LinkButton, Note, type OpenThread, Section } from "./ReentryParts";
 import { ReentryTime } from "./ReentryTime";
 
 /** The agent's catch-up as the server last sent it. Reading it asks for nothing. */
-export const useAgentCatchUp = ({ environmentId, threadId }: ScopedThreadRef) =>
+const useAgentCatchUp = ({ environmentId, threadId }: ScopedThreadRef) =>
   useAtomValue(forkAgentCatchUp.catchUp(environmentId, threadId));
+
+/**
+ * The catch-up on screen, which starts as `initial`, else as the first one the server has. It
+ * stays as it is until the user asks for a newer one, so no words move under a selection.
+ */
+export function useHeldCatchUp(threadRef: ScopedThreadRef, initial: AgentCatchUp | null = null) {
+  const live = useAgentCatchUp(threadRef);
+  const [held, setHeld] = useState(initial);
+  if (held === null && live?.brief) setHeld(live);
+  const stale =
+    held === null || live?.generatedAt === held.generatedAt
+      ? null
+      : live?.brief
+        ? ("newer" as const)
+        : ("dropped" as const);
+  return { held, live, stale, showLatest: () => setHeld(live) };
+}
+export type HeldCatchUp = ReturnType<typeof useHeldCatchUp>;
+
+/** Starts a comment on `text`, the words of the part of the catch-up named `part`. */
+export type CiteCatchUp = (part: string, text: string) => void;
+
+const WAITING_FOR_YOU = "Waiting for you";
 
 function Text(props: { readonly className?: string; readonly children: string }) {
   return (
@@ -41,14 +65,40 @@ function Labeled(props: { readonly label: ReactNode; readonly children: string }
   );
 }
 
+/** A part of the glance, in the words the hover card shows, with a way to cite all of it. */
+function Passage(props: {
+  readonly part: string;
+  readonly label?: ReactNode;
+  readonly cite: CiteCatchUp;
+  readonly children: string;
+}) {
+  const { part, children: text } = props;
+  return (
+    <div className="group/passage relative min-w-0" data-catch-up-part={part}>
+      <Labeled label={props.label ?? part}>{text}</Labeled>
+      <span className="absolute end-0 top-0 opacity-0 group-hover/passage:opacity-100 has-focus-visible:opacity-100 not-pointer-fine:-top-2 not-pointer-fine:opacity-100">
+        <Button
+          size="icon-micro"
+          variant="ghost-muted"
+          aria-label={`Cite ${part}`}
+          className="not-pointer-fine:size-8"
+          onClick={() => props.cite(part, text)}
+        >
+          <QuoteIcon aria-hidden />
+        </Button>
+      </span>
+    </div>
+  );
+}
+
 /** What changed is measured from the user's own last message, which proves no reading. */
+const sincePart = ({ lastHumanMessageId }: AgentCatchUp) =>
+  lastHumanMessageId === null ? "Since the thread began" : "Since your last message";
+
 function SinceLabel({ catchUp }: { readonly catchUp: AgentCatchUp }) {
   return (
     <>
-      {catchUp.lastHumanMessageId === null
-        ? "Since the thread began, "
-        : "Since your last message, "}
-      <ReentryTime at={catchUp.lastHumanAt} />
+      {sincePart(catchUp)}, <ReentryTime at={catchUp.lastHumanAt} />
     </>
   );
 }
@@ -65,7 +115,7 @@ export function AgentCatchUpGlance({ catchUp }: { readonly catchUp: AgentCatchUp
   );
   return (
     <div className="grid gap-1.5" data-testid="catch-up-glance">
-      {glance.needsYou === null ? null : line("Waiting for you", glance.needsYou)}
+      {glance.needsYou === null ? null : line(WAITING_FOR_YOU, glance.needsYou)}
       {line("Goal", glance.goal)}
       {line(<SinceLabel catchUp={catchUp} />, glance.progress)}
       {line("Now", glance.now)}
@@ -93,14 +143,20 @@ function Sources(props: {
   ));
 }
 
+const DECISIONS = "Needs your decision";
+
 function Decision(props: {
   readonly catchUp: AgentCatchUp;
   readonly decision: AgentCatchUpDecision;
+  readonly cite: CiteCatchUp;
   readonly openThread: OpenThread;
 }) {
   const { decision, openThread } = props;
   return (
-    <li className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-border/60 bg-muted/30 p-3">
+    <li
+      data-catch-up-part={DECISIONS}
+      className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-border/60 bg-muted/30 p-3"
+    >
       <Text className="font-medium text-foreground">{decision.subject}</Text>
       <Text className="text-foreground">{decision.question}</Text>
       {decision.whyItMatters ? (
@@ -120,8 +176,13 @@ function Decision(props: {
       ) : null}
       {decision.consequence ? <Labeled label="Consequence">{decision.consequence}</Labeled> : null}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5">
-        <Button size="xs" variant="outline" onClick={() => openThread()}>
-          Reply in thread
+        <Button
+          size="xs"
+          variant="outline"
+          onClick={() => props.cite(DECISIONS, decisionText(decision))}
+        >
+          <QuoteIcon aria-hidden />
+          Cite and reply
         </Button>
         <Sources
           catchUp={props.catchUp}
@@ -139,62 +200,76 @@ function Decision(props: {
  */
 export function AgentCatchUpSections(props: {
   readonly threadRef: ScopedThreadRef;
+  readonly catchUp: HeldCatchUp;
+  /** Runs of the thread that the catch-up on screen did not read. */
+  readonly newerRuns: number;
+  readonly cite: CiteCatchUp;
   readonly openThread: OpenThread;
 }) {
-  const { openThread } = props;
+  const { cite, newerRuns, openThread } = props;
   const { environmentId, threadId } = props.threadRef;
+  const { held, live, showLatest, stale } = props.catchUp;
   const supported = useAtomValue(forkAgentCatchUp.supported(environmentId));
   const allowed = useAtomValue(forkAgentCatchUp.refresh.permissionAtom(environmentId));
   const refresh = useAtomCommand(forkAgentCatchUp.refresh, { reportFailure: false });
-  const catchUp = useAgentCatchUp(props.threadRef);
   const [refusal, setRefusal] = useState<string | null>(null);
-  if (!supported) return null;
+  if (!supported && held === null) return null;
 
-  const brief = catchUp?.brief ?? null;
-  const writing = catchUp?.status === "generating";
+  const brief = held?.brief ?? null;
+  const writing = live?.status === "generating";
   const write = async () => {
     setRefusal(null);
     setRefusal(refusalOf(await refresh({ environmentId, input: { threadId } })));
   };
-  const problem = refusal ?? (catchUp?.status === "unavailable" ? catchUp.error : null);
+  const problem = refusal ?? (live?.status === "unavailable" ? live.error : null);
   return (
-    <div data-testid="agent-catch-up">
+    // Named as the source of a selection, which a citation of a message looks up by message id.
+    <div data-testid="agent-catch-up" data-assistant-citation-source="agent-catch-up">
       <Section
+        // What changes while the words are read changes in this one line, so they never move.
         title={
-          <>
+          <span className="block truncate">
             Catch-up
-            {brief !== null && catchUp?.throughAt ? (
+            {held?.throughAt ? (
               <span className="font-normal text-muted-foreground">
-                {" · through "}
-                <ReentryTime at={catchUp.throughAt} />
+                {stale === "dropped"
+                  ? " · outdated, through "
+                  : stale === "newer" || newerRuns === 0
+                    ? " · through "
+                    : ` · ${newerRuns} newer ${newerRuns === 1 ? "run" : "runs"} since `}
+                <ReentryTime at={held.throughAt} />
               </span>
             ) : null}
-          </>
+          </span>
         }
         aside={
-          writing ? (
-            <span
-              role="status"
-              className="inline-flex h-6 shrink-0 items-center gap-1.5 text-2xs text-muted-foreground"
-            >
-              <Spinner size="xs" role={undefined} aria-hidden />
-              {brief === null ? "Writing" : "Updating"}
-            </span>
-          ) : allowed ? (
-            <Button size="xs" variant="ghost-muted" className="shrink-0" onClick={write}>
-              <RefreshCwIcon aria-hidden />
-              {brief === null ? "Generate" : "Refresh"}
-            </Button>
-          ) : null
+          <div role="status" className="flex h-6 shrink-0 items-center">
+            {stale === "newer" ? (
+              <Button size="xs" variant="outline" onClick={showLatest}>
+                <span>
+                  Show newer
+                  {live?.throughAt ? (
+                    <>
+                      , <ReentryTime at={live.throughAt} />
+                    </>
+                  ) : null}
+                </span>
+              </Button>
+            ) : writing ? (
+              <span className="inline-flex items-center gap-1.5 text-2xs text-muted-foreground">
+                <Spinner size="xs" role={undefined} aria-hidden />
+                {brief === null ? "Writing" : "Updating"}
+              </span>
+            ) : allowed && supported ? (
+              <Button size="xs" variant="ghost-muted" onClick={write}>
+                <RefreshCwIcon aria-hidden />
+                {brief === null ? "Generate" : "Refresh"}
+              </Button>
+            ) : null}
+          </div>
         }
       >
-        {problem === null ? null : (
-          <p role="alert" className="text-2xs wrap-break-word text-warning-foreground">
-            {brief === null ? "No catch-up was written" : "This one could not be updated"}:{" "}
-            {problem}
-          </p>
-        )}
-        {catchUp === null || brief === null ? (
+        {held === null || brief === null ? (
           problem === null ? (
             <Note>
               {writing
@@ -204,37 +279,66 @@ export function AgentCatchUpSections(props: {
           ) : null
         ) : (
           <>
-            <Labeled label="Goal">{brief.glance.goal}</Labeled>
-            <Labeled label={<SinceLabel catchUp={catchUp} />}>{brief.glance.progress}</Labeled>
-            <Labeled label="Now">{brief.glance.now}</Labeled>
-            <Labeled label="Next">{brief.glance.next}</Labeled>
-            <Note>Written by {catchUp.model}, which can get things wrong</Note>
+            {brief.glance.needsYou === null ? null : (
+              <Passage part={WAITING_FOR_YOU} cite={cite}>
+                {brief.glance.needsYou}
+              </Passage>
+            )}
+            <Passage part="Goal" cite={cite}>
+              {brief.glance.goal}
+            </Passage>
+            <Passage part={sincePart(held)} label={<SinceLabel catchUp={held} />} cite={cite}>
+              {brief.glance.progress}
+            </Passage>
+            <Passage part="Now" cite={cite}>
+              {brief.glance.now}
+            </Passage>
+            <Passage part="Next" cite={cite}>
+              {brief.glance.next}
+            </Passage>
+            <Note>
+              Generated by {held.model}
+              {held.generatedAt ? (
+                <>
+                  , <ReentryTime at={held.generatedAt} />
+                </>
+              ) : null}
+              . It can get things wrong.
+            </Note>
           </>
         )}
+        {problem === null ? null : (
+          <p role="alert" className="text-2xs wrap-break-word text-warning-foreground">
+            {brief === null ? "No catch-up was written" : "This one could not be updated"}:{" "}
+            {problem}
+          </p>
+        )}
       </Section>
-      {catchUp !== null && brief !== null && brief.decisions.length > 0 ? (
-        <Section title="Needs your decision">
+      {held !== null && brief !== null && brief.decisions.length > 0 ? (
+        <Section title={DECISIONS}>
           <ul className="flex flex-col gap-2" data-testid="catch-up-decisions">
             {brief.decisions.map((decision) => (
               <Decision
                 key={`${decision.subject}\n${decision.question}`}
-                catchUp={catchUp}
+                catchUp={held}
                 decision={decision}
+                cite={cite}
                 openThread={openThread}
               />
             ))}
           </ul>
         </Section>
       ) : null}
-      {catchUp !== null && brief !== null && brief.fyis.length > 0 ? (
+      {held !== null && brief !== null && brief.fyis.length > 0 ? (
         <Section title="FYI">
           <ul className="flex flex-col gap-2" data-testid="catch-up-fyis">
             {brief.fyis.map((fyi) => (
-              <li key={fyi.summary} className="min-w-0">
+              <li key={fyi.summary} className="min-w-0" data-catch-up-part="FYI">
                 <Text className="text-foreground/75">{fyi.summary}</Text>
                 <div className="flex flex-wrap gap-x-3">
+                  <LinkButton onClick={() => cite("FYI", fyi.summary)}>Cite</LinkButton>
                   <Sources
-                    catchUp={catchUp}
+                    catchUp={held}
                     messageIds={fyi.sourceMessageIds}
                     openThread={openThread}
                   />

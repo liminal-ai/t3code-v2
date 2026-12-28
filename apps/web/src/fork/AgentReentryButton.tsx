@@ -26,6 +26,7 @@ export function AgentReentryButton(props: {
     <button
       ref={anchorAgentReentryPanel}
       type="button"
+      data-agent-reentry=""
       aria-label={`Inspect re-entry for ${props.title}`}
       aria-haspopup="dialog"
       aria-expanded={props.expanded}

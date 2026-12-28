@@ -34,7 +34,7 @@ export function Section(props: {
   return (
     <section className="flex flex-col gap-2 border-t border-border/60 px-4 py-3">
       <div className="flex min-w-0 items-center justify-between gap-3">
-        <h3 className="text-xs font-medium text-foreground">{props.title}</h3>
+        <h3 className="min-w-0 text-xs font-medium text-foreground">{props.title}</h3>
         {props.aside}
       </div>
       {props.children}

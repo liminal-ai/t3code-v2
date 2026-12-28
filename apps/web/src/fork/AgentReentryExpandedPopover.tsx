@@ -14,6 +14,7 @@ import {
 } from "@t3tools/client-runtime/fork/agent-reentry";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { AgentCatchUp } from "@t3tools/contracts/fork/agentCatchUp";
 import { findableQuote } from "@t3tools/shared/fork/findableQuote";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
@@ -26,17 +27,27 @@ import { Popover, PopoverPopup, PopoverTitle } from "../components/ui/popover";
 import { Sheet, SheetPopup, SheetTitle } from "../components/ui/sheet";
 import { useSidebarMobile } from "../components/ui/sidebar";
 import { useMediaQuery } from "../hooks/useMediaQuery";
+import { useClientSettings } from "../hooks/useSettings";
 import { openAssistantCitation } from "../lib/assistantCitationNavigation";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
 import { cn } from "../lib/utils";
 import { useThreadShell } from "../state/entities";
 import { useEnvironmentThread } from "../state/threads";
 import { textDirection } from "../textDirection";
+import { revealThreadPopout } from "../threadPopoutStore";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { useUiStateStore } from "../uiStateStore";
-import { AgentCatchUpSections, useAgentCatchUp } from "./AgentCatchUp";
+import {
+  AgentCatchUpSections,
+  type CiteCatchUp,
+  type HeldCatchUp,
+  useHeldCatchUp,
+} from "./AgentCatchUp";
+import { CatchUpCommentBox, useCatchUpSelection } from "./AgentCatchUpCite";
+import { addQuoteToDraft, type AgentCatchUpQuote, formatCatchUpQuote } from "./agentCatchUpQuote";
 import { AgentReentryFacts } from "./AgentReentryQuickView";
 import {
+  agentReentryPanelStays,
   clearClosedAgentReentryPanel,
   closeAgentReentryPanel,
   useAgentReentryPanel,
@@ -387,12 +398,14 @@ function ReentryDetails(props: {
   readonly threadRef: ScopedThreadRef;
   readonly shell: AgentShellQuickViewInput;
   readonly view: AgentShellQuickView;
+  readonly catchUp: HeldCatchUp;
+  readonly cite: CiteCatchUp;
   readonly openThread: OpenThread;
 }) {
-  const { openThread, threadRef } = props;
+  const { catchUp, openThread, threadRef } = props;
   const state = useEnvironmentThread(threadRef.environmentId, threadRef.threadId);
-  const catchUp = useAgentCatchUp(threadRef);
   const projection = Option.getOrNull(state.data);
+  const throughRun = catchUp.held?.throughRunOrdinal ?? null;
   const reentry =
     projection === null ? null : selectAgentExpandedReentry({ projection, shell: props.shell });
   const problem =
@@ -403,14 +416,31 @@ function ReentryDetails(props: {
       : state.status === "live"
         ? null
         : "Showing saved messages. Newer ones may be missing.";
+  // Lines that go once the messages load would move the words of a catch-up as they are read.
+  const dated = reentry === null && catchUp.held === null;
   return (
     <>
       <div className="flex flex-col gap-1 px-4 pb-3 text-xs">
-        <AgentReentryFacts view={props.view} beside={reentry === null ? "nothing" : "messages"} />
+        <AgentReentryFacts view={props.view} beside={dated ? "nothing" : "messages"} />
       </div>
-      {reentry ? <OpenRequests requests={reentry.openRequests} openThread={openThread} /> : null}
-      <AgentCatchUpSections threadRef={threadRef} openThread={openThread} />
-      <Context brief={catchUp?.brief != null}>
+      {dated ? null : (
+        <OpenRequests
+          requests={reentry?.openRequests ?? props.view.openRequests}
+          openThread={openThread}
+        />
+      )}
+      <AgentCatchUpSections
+        threadRef={threadRef}
+        catchUp={catchUp}
+        newerRuns={
+          projection === null || throughRun === null
+            ? 0
+            : projection.runs.filter(({ ordinal }) => ordinal > throughRun).length
+        }
+        cite={props.cite}
+        openThread={openThread}
+      />
+      <Context brief={catchUp.held !== null}>
         {problem === null ? null : (
           <div role="status" className="border-t border-border/60 px-4 py-3">
             <Note>{problem}</Note>
@@ -431,12 +461,15 @@ function ReentryDetails(props: {
 function ReentryPanel({
   threadRef,
   thread,
+  catchUp: catchUpOnCard,
   title,
   panelRef,
   className,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly thread: EnvironmentThreadShell;
+  /** What the hover card showed, if one was open. */
+  readonly catchUp: AgentCatchUp | null;
   /** The dialog's own title element, so it names the dialog. */
   readonly title: ReactNode;
   readonly panelRef: RefObject<HTMLDivElement | null>;
@@ -449,11 +482,29 @@ function ReentryPanel({
   const view = selectAgentShellQuickView(shell);
   const navigate = useNavigate();
   const { isMobile, setOpenMobile } = useSidebarMobile();
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const catchUp = useHeldCatchUp(threadRef, catchUpOnCard);
+  const [quote, setQuote] = useState<AgentCatchUpQuote | null>(null);
+  const [added, setAdded] = useState<"added" | "refused" | null>(null);
+  const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
+  const cite: CiteCatchUp = (part, text) => {
+    if (catchUp.held === null || agentReentryPanelStays("cite")) return;
+    setAdded(null);
+    setQuote({ catchUp: catchUp.held, part, text });
+  };
+  const selection = useCatchUpSelection(scroller, cite);
+  const endComment = (outcome: typeof added) => {
+    setQuote(null);
+    setAdded(outcome);
+    if (outcome !== "added") panelRef.current?.focus({ preventScroll: true });
+  };
   const openThread: OpenThread = (at) => {
+    if (agentReentryPanelStays("open-thread")) return;
     closeAgentReentryPanel({ toThread: true });
     if (isMobile) setOpenMobile(false);
     const quote = at?.quote ?? null;
     if (at === undefined || quote === null) {
+      if (revealThreadPopout(threadRef)) return;
       void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(threadRef) });
       // Entering another thread focuses its composer. This does the same for the one on screen.
       restoreFocusOnThreadReenter(threadRef, document);
@@ -482,17 +533,57 @@ function ReentryPanel({
       ref={panelRef}
       tabIndex={-1}
       data-testid="agent-reentry-panel"
-      className={cn("flex min-h-0 flex-col outline-none", className)}
+      className={cn("relative flex min-h-0 flex-col outline-none", className)}
+      onKeyDown={selection.onKeyDown}
     >
       <header className="shrink-0 px-4 pt-3 pb-2">{title}</header>
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <ReentryDetails threadRef={threadRef} shell={shell} view={view} openThread={openThread} />
+      <div ref={setScroller} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        <ReentryDetails
+          threadRef={threadRef}
+          shell={shell}
+          view={view}
+          catchUp={catchUp}
+          cite={cite}
+          openThread={openThread}
+        />
       </div>
-      <footer className="flex shrink-0 justify-end border-t border-border/60 px-4 py-2.5">
-        <Button size="xs" variant="ghost" onClick={() => openThread()}>
-          Open thread
-        </Button>
-      </footer>
+      {selection.menu}
+      {quote === null ? (
+        <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-border/60 px-4 py-2.5">
+          <div role="status" className="min-w-0">
+            {added === "added" ? (
+              <p className="flex min-w-0 text-xs text-foreground" dir={textDirection(thread.title)}>
+                <span className="min-w-0 truncate">Added to {thread.title}</span>
+                <span className="shrink-0">’s draft, not sent</span>
+              </p>
+            ) : added === "refused" ? (
+              <p className="text-xs text-error-foreground">The draft could not take the quote</p>
+            ) : catchUp.held === null ? null : (
+              <Note>Select any words of the catch-up to cite them</Note>
+            )}
+          </div>
+          {added === "added" ? (
+            <Button key="draft" size="xs" autoFocus onClick={() => openThread()}>
+              Open draft
+            </Button>
+          ) : (
+            <Button key="thread" size="xs" variant="ghost" onClick={() => openThread()}>
+              Open thread
+            </Button>
+          )}
+        </footer>
+      ) : (
+        <CatchUpCommentBox
+          key={`${quote.part}\n${quote.text}`}
+          threadRef={threadRef}
+          quote={quote}
+          onSave={(comment) => {
+            const text = formatCatchUpQuote(quote, comment, timestampFormat);
+            endComment(addQuoteToDraft(threadRef, text) ? "added" : "refused");
+          }}
+          onCancel={() => endComment(null)}
+        />
+      )}
     </div>
   );
 }
@@ -508,8 +599,7 @@ export function AgentReentryExpandedPopover() {
   // Its first control sits below the messages, which load after it opens.
   const panelRef = useRef<HTMLDivElement>(null);
   if (target === null || thread === null) return null;
-  const { threadRef, button } = target;
-  const key = scopedThreadKey(threadRef);
+  const { threadRef, button, catchUp, opening } = target;
   const finalFocus = () => !useAgentReentryPanel.getState().toThread && button;
   const title = (
     <span className="block truncate leading-snug" dir={textDirection(thread.title)}>
@@ -519,9 +609,13 @@ export function AgentReentryExpandedPopover() {
   if (isPhone) {
     return (
       <Sheet
-        key={key}
+        key={opening}
         open={open}
-        onOpenChange={(next) => !next && closeAgentReentryPanel()}
+        onOpenChange={(next, details) => {
+          if (next) return;
+          if (agentReentryPanelStays(details.reason)) details.cancel();
+          else closeAgentReentryPanel();
+        }}
         onOpenChangeComplete={clearClosedAgentReentryPanel}
       >
         <SheetPopup
@@ -534,6 +628,7 @@ export function AgentReentryExpandedPopover() {
             panelRef={panelRef}
             threadRef={threadRef}
             thread={thread}
+            catchUp={catchUp}
             title={<SheetTitle className="me-10">{title}</SheetTitle>}
             className="flex-1 pb-safe"
           />
@@ -543,7 +638,7 @@ export function AgentReentryExpandedPopover() {
   }
   return (
     <Popover
-      key={key}
+      key={opening}
       open={open}
       onOpenChange={(next, details) => {
         if (next) return;
@@ -552,7 +647,10 @@ export function AgentReentryExpandedPopover() {
           details.cancel();
           return;
         }
-        closeAgentReentryPanel();
+        // The composer takes the focus when the thread behind the panel finishes loading.
+        if (details.reason === "focus-out" || agentReentryPanelStays(details.reason)) {
+          details.cancel();
+        } else closeAgentReentryPanel();
       }}
       onOpenChangeComplete={clearClosedAgentReentryPanel}
     >
@@ -569,6 +667,7 @@ export function AgentReentryExpandedPopover() {
           panelRef={panelRef}
           threadRef={threadRef}
           thread={thread}
+          catchUp={catchUp}
           title={<PopoverTitle>{title}</PopoverTitle>}
           // The popover is placed once, for the height it opens at, before the messages load.
           className="h-[min(32rem,calc(100dvh-1.5rem))]"
