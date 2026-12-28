@@ -948,8 +948,8 @@ it.live(
           });
           yield* Effect.gen(function* () {
             const launches = yield* ThreadLaunch.ThreadLaunchService;
-            // delegate_task has no way to name repositories, so a parent at the project root
-            // must still get a worktree child that holds some of them.
+            // An agent at the root of a plain folder that names no repositories must still get a
+            // worktree child that holds some of them.
             const exit = yield* Effect.exit(
               launches.childWorktreeRepositories({ projectId, parentWorktreePath: null }),
             );

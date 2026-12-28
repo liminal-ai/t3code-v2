@@ -7,6 +7,7 @@ import { COMPACTION_SUGGESTION_MIN_TOKENS } from "@t3tools/shared/claudeCompacti
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 
+import * as LimbaseContext from "../fork/LimbaseContext.ts";
 import { runOutcome } from "./RestartBackgroundNote.ts";
 
 // Claude Code's idleCompaction defaults to 200K and won't go below 100K. Below
@@ -117,6 +118,7 @@ export function idleCompactionWindow(
     latestRun.modelSelection.model !== thread.modelSelection.model
   )
     return null;
+  if (LimbaseContext.isCompaction(providerThread, message.text)) return null;
   const usages = providerTurns
     .filter((turn) => turn.providerThreadId === providerThread.id && turn.tokenUsage !== undefined)
     .map((turn) => turn.tokenUsage!)

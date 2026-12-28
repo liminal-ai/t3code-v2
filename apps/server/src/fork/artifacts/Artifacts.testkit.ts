@@ -10,6 +10,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
@@ -126,8 +127,23 @@ const configLayer = (devUrl: URL | undefined) => {
       ).pipe(Layer.provide(base));
 };
 
+/** The real filesystem, as if it kept no birth times. */
+export const layerWithoutBirthtimes = Layer.effect(
+  FileSystem.FileSystem,
+  Effect.map(FileSystem.FileSystem, (fs) => ({
+    ...fs,
+    lstat: (path: string) =>
+      Effect.map(fs.lstat(path), (info) => ({ ...info, birthtime: Option.none<Date>() })),
+  })),
+).pipe(Layer.provideMerge(NodeServices.layer));
+
 /** The artifact services, delivery grants and real session auth over one in-memory database. */
-export const makeArtifactStackLayer = (options: { readonly devUrl?: URL | undefined } = {}) =>
+export const makeArtifactStackLayer = (
+  options: {
+    readonly devUrl?: URL | undefined;
+    readonly platform?: typeof layerWithoutBirthtimes;
+  } = {},
+) =>
   ArtifactDelivery.layer.pipe(
     Layer.provideMerge(ArtifactService.layer),
     Layer.provideMerge(
@@ -143,7 +159,7 @@ export const makeArtifactStackLayer = (options: { readonly devUrl?: URL | undefi
     Layer.provideMerge(ServerSecretStore.layer),
     Layer.provideMerge(SqlitePersistence.layerMemory),
     Layer.provideMerge(configLayer(options.devUrl)),
-    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provideMerge(Layer.mergeAll(options.platform ?? NodeServices.layer, NodeCrypto.layer)),
   );
 
 // Redirects stay visible, so a test sees the direct link's 302 before it follows it.
