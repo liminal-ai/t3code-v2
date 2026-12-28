@@ -117,6 +117,33 @@ function worktreeCheckHint(
 }
 
 /**
+ * The worktree of a task delegated over a link holds what a local one from the project's root
+ * does, and is refused before a thread exists when it would not hold what its agent named.
+ */
+const withDelegatedRepositories = Effect.fn("mcp.withDelegatedRepositories")(function* (
+  projectId: ProjectId,
+  strategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined,
+) {
+  if (strategy?.type !== "worktree") return strategy;
+  const launches = yield* ThreadLaunch.ThreadLaunchService;
+  const { repositories: named } = strategy;
+  const repositories = yield* launches
+    .childWorktreeRepositories({ projectId, parentWorktreePath: null, repositories: named })
+    .pipe(
+      Effect.mapError(
+        (error) =>
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `${error.message} No thread was created. ${worktreeCheckHint(error, strategy)}`,
+          }),
+      ),
+    );
+  return named !== undefined || repositories === undefined
+    ? strategy
+    : { ...strategy, repositories, discoveredOptional: true };
+});
+
+/**
  * Require project worktrees so launches cannot target arbitrary host directories. Returns the
  * path Git registered, so the thread stays bound to that worktree.
  */
@@ -513,6 +540,8 @@ const launchesThread = McpToolAccess.startsThreads(
       } else {
         workspaceStrategy = input.workspaceStrategy;
       }
+      if (!replaying && linkOrigin !== undefined && input.delegatedFrom !== undefined)
+        workspaceStrategy = yield* withDelegatedRepositories(projectId, workspaceStrategy);
       const projectSettings =
         replaying || project === undefined
           ? undefined
