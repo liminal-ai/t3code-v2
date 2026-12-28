@@ -15,6 +15,8 @@ import * as ArtifactGit from "./fork/artifacts/ArtifactGit.ts";
 import * as ArtifactRoutes from "./fork/artifacts/ArtifactRoutes.ts";
 import * as ArtifactService from "./fork/artifacts/ArtifactService.ts";
 import * as ArtifactSigner from "./fork/artifacts/ArtifactSigner.ts";
+import * as BoatCli from "./fork/boat/BoatCli.ts";
+import * as BoatService from "./fork/boat/BoatService.ts";
 import * as ForkSettings from "./fork/ForkSettings.ts";
 import * as HeldQueueResumer from "./fork/HeldQueueResumer.ts";
 import * as DelegatedRequestTimeout from "./fork/DelegatedRequestTimeout.ts";
@@ -948,7 +950,20 @@ const layerArtifacts = ArtifactDelivery.layer.pipe(
   ),
 );
 
+// Everything that starts, sets up or removes a Boat thread's worktree reads this optionally, so it
+// must be provided here or those checks are skipped.
+const layerBoat = BoatService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      BoatCli.layer.pipe(Layer.provide(ProcessRunner.layer)),
+      ProjectStore.layer.pipe(Layer.provide(SqlitePersistence.layerConfig)),
+      SqlitePersistence.layerConfig,
+    ),
+  ),
+);
+
 const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
+  Layer.provideMerge(layerBoat),
   Layer.provideMerge(ForkSettings.layer.pipe(Layer.provide(SqlitePersistence.layerConfig))),
   Layer.provideMerge(layerArtifacts),
   Layer.provideMerge(layerPtyAdapter),

@@ -3084,6 +3084,8 @@ export function makeClaudeQueryOptions(input: {
   readonly cwd: string | null;
   /** The thread's other folders: listed in the system prompt and granted as directories. */
   readonly workspace?: ProviderAdapter.ProviderAdapterRuntimePolicy["workspace"];
+  /** A Boat thread's VM rules, for the system prompt. */
+  readonly boat?: string | undefined;
   readonly attachmentsDir?: string;
   readonly settings?: ClaudeSettings;
   readonly promptSuggestions?: boolean;
@@ -3267,7 +3269,7 @@ export function makeClaudeQueryOptions(input: {
         buildRuntimeInstructions({
           harness: "Claude Code",
           agentFeedback,
-          runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
+          runtimePolicy: { cwd: input.cwd, workspace: input.workspace, boat: input.boat },
         }) +
           CLAUDE_BACKGROUND_MOVE_INSTRUCTIONS +
           (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
@@ -4721,9 +4723,12 @@ export function claudeEffectiveQueryPolicyKey(
   },
   // Folders are fixed when a query starts, so a changed list needs a new one.
   workspace?: ProviderAdapter.ProviderAdapterRuntimePolicy["workspace"],
+  // So are a Boat thread's VM rules, which change when it gets another box.
+  boat?: string,
 ): string {
   return JSON.stringify({
     workspace,
+    boat,
     environment: mcpOverrides.environmentKey ?? "[]",
     runtimePolicy: claudeRuntimeQueryPolicyKey({
       ...queryPolicy,
@@ -16495,6 +16500,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             queryPolicy,
             { ...mcpOverrides, environmentKey },
             turnInput.runtimePolicy.workspace,
+            turnInput.runtimePolicy.boat,
           );
           const backgroundWorkPolicyKey = claudeEffectiveQueryPolicyKey(queryPolicy, {
             ...mcpOverrides,
@@ -16790,6 +16796,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(turnInput.runtimePolicy.workspace === undefined
               ? {}
               : { workspace: turnInput.runtimePolicy.workspace }),
+            boat: turnInput.runtimePolicy.boat,
             attachmentsDir,
             settings: adapterOptions.settings,
             promptSuggestions,

@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as BoatService from "../fork/boat/BoatService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -292,6 +293,7 @@ export const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const random = yield* SecureRandom.SecureRandom;
   const serviceScope = yield* Effect.scope;
+  const boat = Option.getOrUndefined(yield* Effect.serviceOption(BoatService.BoatService));
 
   const observeTerminalCompletion = Effect.fn("ProjectSetupScriptRunner.observeTerminalCompletion")(
     function* (input: {
@@ -485,6 +487,21 @@ export const make = Effect.gen(function* () {
     );
     if (thread?.linkOrigin !== undefined && linkOriginIsFenced(thread.linkOrigin))
       return { status: "skipped-for-link" } as const;
+    // A Boat thread's template sets its box up; its installs never run on this machine, not even
+    // when a removed worktree is made again.
+    if (input.trigger !== "settle" && boat !== undefined) {
+      const bound = yield* boat.binding(ThreadId.make(input.threadId)).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProjectSetupScriptOperationError({
+              ...errorContext,
+              operation: "readThread",
+              cause,
+            }),
+        ),
+      );
+      if (bound !== undefined) return { status: "no-script" } as const;
+    }
     const suppliedProject = input.project;
     const projectById =
       suppliedProject ??

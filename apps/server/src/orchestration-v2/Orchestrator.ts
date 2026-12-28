@@ -113,6 +113,7 @@ import {
 } from "../sourceControl/threadPullRequests.ts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { threadToolOverridesEqual } from "@t3tools/shared/agentTools";
+import * as BoatService from "../fork/boat/BoatService.ts";
 import * as LimbaseMigration from "../fork/LimbaseMigration.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { countProjectMonogramGraphemes } from "@t3tools/shared/projectMonogram";
@@ -2074,6 +2075,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
+  const boat = Option.getOrUndefined(yield* Effect.serviceOption(BoatService.BoatService));
   // Dispatch records the checkpoint root. ProviderTurnStartService discovers the live folders after commit.
   const resolveCheckpointCwd = (thread: OrchestrationV2AppThread, modelSelection: ModelSelection) =>
     runtimePolicy
@@ -4398,6 +4400,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       commandId: command.commandId,
       commandType: command.type,
       cause: `This thread's worktree could not be created, so it will not run in the project's own checkout. Launch a new thread to try again. ${failure}`,
+    });
+  });
+
+  // Turn start refuses a Boat thread without a box too; refusing the send tells its sender now.
+  // While the launch still prepares, the message queues behind it.
+  const ensureBoatBox = Effect.fn("Orchestrator.ensureBoatBox")(function* (
+    command: Extract<DispatchCommand, { readonly type: "message.dispatch" }>,
+  ) {
+    const refusal = yield* (
+      boat?.turnGuidance(command.threadId).pipe(
+        Effect.as(null),
+        Effect.catch((error) => Effect.succeed(error.message)),
+      ) ?? Effect.succeed(null)
+    );
+    if (refusal === null) return;
+    const { runs } = yield* projectionStore
+      .getThreadRecords(command.threadId, ["runs"])
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+        ),
+      );
+    if (runs.some(isActiveRun)) return;
+    return yield* new OrchestratorCommandRejectedError({
+      commandId: command.commandId,
+      commandType: command.type,
+      cause: refusal,
     });
   });
 
@@ -20567,6 +20596,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.dispatchMode.type === "queue_after_active")
     ) {
       yield* ensureLaunchWorktree(command);
+      yield* ensureBoatBox(command);
     }
     const dispatch = threadDispatch.withLock(
       commandThreadId(command),

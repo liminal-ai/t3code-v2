@@ -50,6 +50,7 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
+import { BoatLaunch } from "./fork/boat.ts";
 import { AssetImageDimensions } from "./assets.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
@@ -938,6 +939,7 @@ const WorktreeLaunchStrategy = Schema.Struct({
   ),
   /** `repositories` were picked for an agent that named none: a discovered one that fails is skipped. */
   discoveredOptional: Schema.optional(Schema.Boolean),
+  boat: Schema.optional(BoatLaunch),
 });
 
 const ExistingWorkspaceLaunchStrategies = [

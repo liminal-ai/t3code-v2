@@ -9,6 +9,7 @@ import {
 } from "../auth.ts";
 import { PositiveInt, ThreadId } from "../baseSchemas.ts";
 import { ProviderInstanceId } from "../providerInstance.ts";
+import { BoatBinding } from "./boat.ts";
 
 export const TokenAmount = Schema.Union([
   Schema.Struct({ tokens: PositiveInt }),
@@ -27,6 +28,8 @@ export type LimbaseCompaction = typeof LimbaseCompaction.Type;
 /** Every group, by key. A group left out of a write keeps its value; an empty group inherits. */
 export const ForkSettingsGroups = Schema.Struct({
   limbaseCompaction: Schema.optionalKey(LimbaseCompaction),
+  /** Only on a thread, written by the server when it launches one on Boat. */
+  boat: Schema.optionalKey(BoatBinding),
 });
 export type ForkSettingsGroups = typeof ForkSettingsGroups.Type;
 

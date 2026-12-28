@@ -16,7 +16,9 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
+import * as BoatStandIn from "../../testkit/BoatStandIn.ts";
 import * as ServerConfig from "../config.ts";
+import * as ForkSettings from "../fork/ForkSettings.ts";
 import * as ProjectTmpDir from "../fork/ProjectTmpDir.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -281,6 +283,38 @@ it.effect("leaves a provider instance's own GitHub token in charge of its agents
       }),
     ),
   ),
+);
+
+it.effect("tells a Boat thread's agent about its box, and refuses its turn before it has one", () =>
+  Effect.gen(function* () {
+    const boat = yield* BoatStandIn.make;
+    yield* Effect.gen(function* () {
+      const policy = yield* RuntimePolicy.RuntimePolicyV2;
+      const store = yield* ForkSettings.ForkSettingsStore;
+      const thread = makeThread({ now: yield* DateTime.now, worktreePath: "/worktrees/boat" });
+      const bind = (box: { readonly boxId?: string }) =>
+        store.write({ scope: "thread", id: thread.id }, { boat: { enabled: true, ...box } });
+
+      assert.notProperty(yield* policy.resolve({ thread, modelSelection }), "boat");
+      yield* bind({});
+      const refused = yield* policy.resolve({ thread, modelSelection }).pipe(Effect.flip);
+      assert.equal(refused._tag, "BoatError");
+      assert.include(refused.message, "will not run on this machine instead");
+      const checkpoint = { thread, modelSelection, includeWorkspace: false };
+      assert.equal((yield* policy.resolve(checkpoint)).cwd, "/worktrees/boat");
+      yield* bind({ boxId: "bx_policy" });
+      const { boat: guidance } = yield* policy.resolve({ thread, modelSelection });
+      assert.match(guidance ?? "", /^<boat_vm>[^]*bx_policy[^]*<\/boat_vm>$/);
+    }).pipe(
+      Effect.provide(
+        layerWithPolicy().pipe(
+          Layer.provideMerge(boat.layer),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(SqlitePersistence.layerMemory),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.layer(layerTest)("RuntimePolicyV2", (it) => {
