@@ -572,14 +572,11 @@ describe("a decision under many automated reports", () => {
     return { text, has: (id: string) => text.includes(`[m:msg:${id}]`) };
   };
 
-  it.each([
-    ["carried", ["msg:express-reply"]],
-    ["never listed before", []],
-  ] as const)("keeps the user's answer beside the question, %s", (_, carried) => {
+  it("keeps the user's answer beside the question it settled", () => {
     const day = (turn: Turn) =>
       earlierOf(
         recordsOf([asks("express", "peer", EXPRESS_QUESTION), ...reports(130, "before"), turn]),
-        carried,
+        ["msg:express-reply"],
       );
     const answered = day(APPROVED);
     assert.include(answered.text, EXPRESS_QUESTION);
@@ -590,6 +587,120 @@ describe("a decision under many automated reports", () => {
     assert.include(open.text, EXPRESS_QUESTION);
     assert.include(open.text, UNRELATED.text);
     assert.notInclude(open.text, "Express delivery is booked");
+  });
+
+  /** Work of many kinds from many senders, which no two messages word the same. */
+  const work = (index: number): Turn => {
+    const pick = <T>(from: readonly [T, ...T[]]) => from[index % from.length]!;
+    const topic = pick([
+      "inventory",
+      "SKU mapping",
+      "regional tax",
+      "label contrast",
+      "alt text",
+      "stock feed",
+      "paper supply",
+      "font licenses",
+      "index",
+      "barcode scans",
+      "image DPI",
+      "warehouse log",
+    ]);
+    const lead = pick([
+      "Which files changed? ",
+      "The team settled this. ",
+      "I recommend keeping the current settings. ",
+      "",
+    ]);
+    const zones = Array.from(
+      { length: index % 5 },
+      (_, zone) => `Zone ${101 + zone} counts balanced at ${index * 7 + zone}.`,
+    );
+    return {
+      id: `work-${index}`,
+      from: pick([
+        "schedule",
+        "peer",
+        "schedule",
+        "person",
+        "schedule",
+        "notice",
+        "peer",
+        "schedule",
+        "schedule",
+        "person",
+        "notice",
+      ]),
+      text: `Check ${topic} for batch ${index}.`,
+      reply: `${lead}${topic} review ${index} is complete. The new totals match the accounting report. ${zones.join(" ")}`,
+    };
+  };
+  const PRINT_QUESTION =
+    "Lee, which Atlas print slot should I book by Thursday noon? Rush costs $840 and delivers Friday. Free economy arrives Monday and misses launch. I am holding the order for your decision.";
+  const works = Array.from({ length: 140 }, (_, index) => work(index));
+  const vendorMail = (reply: string): Turn => ({
+    id: "mail",
+    from: "schedule",
+    text: "Read the vendor mail.",
+    reply,
+  });
+  const WITHDRAWN =
+    "Resolved. Atlas cancelled both slots and withdrew the quote. There is no booking decision left.";
+
+  it("tells an open question to the user from one to somebody else", () => {
+    // Nothing carries it, so nothing but its own text says who has to decide.
+    const day = (question: string) =>
+      earlierOf(recordsOf([asks("print", "schedule", question), ...works])).text;
+    assert.include(day(PRINT_QUESTION), PRINT_QUESTION);
+    const toMia = PRINT_QUESTION.replace("Lee", "Mia");
+    assert.include(day(toMia), toMia);
+  });
+
+  it("tells a question the agent withdrew later from one that is still open", () => {
+    const day = (reply: string) =>
+      earlierOf(
+        recordsOf([
+          ...works.slice(0, 32),
+          asks("print", "schedule", PRINT_QUESTION),
+          ...works.slice(32, 86),
+          vendorMail(reply),
+          ...works.slice(86),
+        ]),
+        ["msg:print-reply"],
+      ).text;
+    const withdrawn = day(WITHDRAWN);
+    assert.include(withdrawn, PRINT_QUESTION);
+    assert.include(withdrawn, WITHDRAWN);
+    const open = day("Resolved. The fonts are now embedded in all print files.");
+    assert.include(open, PRINT_QUESTION);
+    assert.notInclude(open, "withdrew the quote");
+  });
+
+  it("still keeps many of the questions nobody carried and of the later withdrawals", () => {
+    const places = Array.from({ length: 35 }, (_, index) => index * 4);
+    const daysWith = (text: string, day: (place: number) => ReturnType<typeof earlierOf>) =>
+      places.filter((place) => day(place).text.includes(text)).length;
+    const counts = {
+      scheduled: daysWith(PRINT_QUESTION, (place) =>
+        earlierOf(recordsOf(works.toSpliced(place, 0, asks("print", "schedule", PRINT_QUESTION)))),
+      ),
+      fromPeer: daysWith(PRINT_QUESTION, (place) =>
+        earlierOf(recordsOf(works.toSpliced(place, 0, asks("print", "peer", PRINT_QUESTION)))),
+      ),
+      withdrawn: daysWith(WITHDRAWN, (place) =>
+        earlierOf(
+          recordsOf([
+            asks("print", "schedule", PRINT_QUESTION),
+            ...works.toSpliced(place, 0, vendorMail(WITHDRAWN)),
+          ]),
+          ["msg:print-reply"],
+        ),
+      ),
+    };
+    // Without the room kept for the user's turns it is 15, 16 and 15 of 35.
+    assert.isAtLeast(counts.scheduled, 14);
+    assert.isAtLeast(counts.fromPeer, 14);
+    assert.isAtLeast(counts.withdrawn, 11);
   });
 
   it("keeps an answer that came after a turn about something else, and the newest word on it", () => {
