@@ -97,6 +97,7 @@ import {
   useComposerDraftStore,
   DraftId,
 } from "../../composerDraftStore";
+import { BOAT_NEEDS_WORKTREE, readBoatLaunch } from "../../fork/boat/boatLaunch";
 import type { TerminalContextDraft } from "../../lib/terminalContext";
 import {
   collectInlineContextIds,
@@ -1163,6 +1164,17 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const prepareWorktree = baseBranchForWorktree !== null;
+    const boat =
+      isLocalDraftThread && multipleModelSelections === null
+        ? readBoatLaunch(
+            scopeProjectRef(activeProject.environmentId, activeProject.id),
+            draftThread?.boat,
+          )
+        : undefined;
+    if (boat !== undefined && !prepareWorktree) {
+      setThreadError(threadIdForSend, BOAT_NEEDS_WORKTREE);
+      return;
+    }
     // A project may set its worktrees up with its own commands, which run only once a person
     // has approved their text. Asking takes as long as the user does, so the draft is compared
     // across it like any other wait before a send.
@@ -1708,6 +1720,7 @@ export function useComposerSend(input: ComposerSendInput) {
                         : { baseBranch: baseBranchForWorktree }),
                       ...(startFromOrigin ? { startFromOrigin: true } : {}),
                       ...(worktreeRepositories ? { repositories: worktreeRepositories } : {}),
+                      ...(boat ? { boat } : {}),
                     },
                     runSetupScript: true,
                   }

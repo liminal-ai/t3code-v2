@@ -116,6 +116,12 @@ import {
 import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 import { useShallow } from "zustand/react/shallow";
+import {
+  BoatDraftChoice,
+  isBoatDraftChoice,
+  nextBoatDraftChoice,
+  sameBoatDraftChoice,
+} from "./fork/boat/boatDraft";
 import { draftModelSelectionApplies } from "./lib/chatThreadActions";
 import { createDeferredStorage, createMemoryStorage } from "./lib/storage";
 import { getDefaultServerModel } from "./providerModels";
@@ -500,6 +506,7 @@ const PersistedDraftThreadState = Schema.Struct({
     Schema.Struct({ url: Schema.String, branch: Schema.String }),
   ),
   worktreeRepositories: Schema.optionalKey(Schema.Array(Schema.String)),
+  boat: Schema.optionalKey(BoatDraftChoice),
   group: Schema.optionalKey(ThreadGroup),
   promotedTo: Schema.optionalKey(
     Schema.NullOr(
@@ -615,6 +622,8 @@ export interface DraftSessionState {
    * until the user chooses, which leaves the choice to the server's default.
    */
   worktreeRepositories?: ReadonlyArray<string>;
+  /** The new worktree gets a Boat box. Only an explicit choice sets it. */
+  boat?: BoatDraftChoice;
   /**
    * The thread group this draft joins when sent ("New thread in group"). A group draft is its
    * own draft for the project: it is never the one an ordinary New thread opens.
@@ -737,6 +746,7 @@ interface ComposerDraftStoreState {
       loadBalancedEnvironmentId?: EnvironmentId | null;
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
       worktreeRepositories?: ReadonlyArray<string> | null;
+      boat?: BoatDraftChoice | null;
     },
   ) => void;
   clearProjectDraftThreadId: (projectRef: ScopedProjectRef) => void;
@@ -1882,6 +1892,14 @@ function createDraftThreadState(
     projectChanged,
   );
   const group = options?.group === undefined ? existingThread?.group : options.group;
+  const envMode =
+    options?.envMode ?? (nextWorktreePath ? "worktree" : (existingThread?.envMode ?? "local"));
+  const boat = nextBoatDraftChoice({
+    existing: existingThread?.boat,
+    projectChanged,
+    envMode,
+    worktreePath: nextWorktreePath,
+  });
   return {
     threadId,
     environmentId: projectRef.environmentId,
@@ -1903,8 +1921,7 @@ function createDraftThreadState(
       options?.interactionMode ?? existingThread?.interactionMode ?? DEFAULT_INTERACTION_MODE,
     branch: nextBranch,
     worktreePath: nextWorktreePath,
-    envMode:
-      options?.envMode ?? (nextWorktreePath ? "worktree" : (existingThread?.envMode ?? "local")),
+    envMode,
     startFromOrigin: nextStartFromOrigin,
     ...((options?.workspaceExplicit ?? existingThread?.workspaceExplicit)
       ? { workspaceExplicit: true as const }
@@ -1913,6 +1930,7 @@ function createDraftThreadState(
     ...(!projectChanged && existingThread?.worktreeRepositories !== undefined
       ? { worktreeRepositories: existingThread.worktreeRepositories }
       : {}),
+    ...(boat ? { boat } : {}),
     ...(group ? { group } : {}),
     promotedTo: null,
   };
@@ -1977,6 +1995,7 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
     left.workspaceExplicit === right.workspaceExplicit &&
     checkoutPullRequestsEqual(left.checkoutPullRequest, right.checkoutPullRequest) &&
     worktreeRepositoriesEqual(left.worktreeRepositories, right.worktreeRepositories) &&
+    sameBoatDraftChoice(left.boat, right.boat) &&
     sameThreadGroup(left.group, right.group) &&
     scopedThreadRefsEqual(left.promotedTo, right.promotedTo)
   );
@@ -2171,6 +2190,9 @@ function normalizePersistedDraftThreads(
                 (path): path is string => typeof path === "string",
               ),
             }
+          : {}),
+        ...(isBoatDraftChoice(candidateDraftThread.boat)
+          ? { boat: candidateDraftThread.boat }
           : {}),
         ...(isThreadGroup(candidateDraftThread.group) ? { group: candidateDraftThread.group } : {}),
         promotedTo,
@@ -3031,6 +3053,7 @@ function toHydratedDraftThreadState(
     ...(persistedDraftThread.worktreeRepositories
       ? { worktreeRepositories: persistedDraftThread.worktreeRepositories }
       : {}),
+    ...(persistedDraftThread.boat ? { boat: persistedDraftThread.boat } : {}),
     ...(persistedDraftThread.group ? { group: persistedDraftThread.group } : {}),
     promotedTo: persistedDraftThread.promotedTo
       ? scopeThreadRef(
@@ -3306,6 +3329,15 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                   ? undefined
                   : existing.worktreeRepositories
                 : (options.worktreeRepositories ?? undefined);
+            const envMode =
+              options.envMode ?? (nextWorktreePath ? "worktree" : (existing.envMode ?? "local"));
+            const boat = nextBoatDraftChoice({
+              existing: existing.boat,
+              chosen: options.boat,
+              projectChanged,
+              envMode,
+              worktreePath: nextWorktreePath,
+            });
             const nextDraftThread: DraftThreadState = {
               threadId: existing.threadId,
               environmentId: nextProjectRef.environmentId,
@@ -3326,14 +3358,14 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               interactionMode: options.interactionMode ?? existing.interactionMode,
               branch: nextBranch,
               worktreePath: nextWorktreePath,
-              envMode:
-                options.envMode ?? (nextWorktreePath ? "worktree" : (existing.envMode ?? "local")),
+              envMode,
               startFromOrigin: nextStartFromOrigin,
               ...((options.workspaceExplicit ?? existing.workspaceExplicit)
                 ? { workspaceExplicit: true as const }
                 : {}),
               ...(checkoutPullRequest ? { checkoutPullRequest } : {}),
               ...(worktreeRepositories ? { worktreeRepositories } : {}),
+              ...(boat ? { boat } : {}),
               ...(existing.group ? { group: existing.group } : {}),
               promotedTo: existing.promotedTo ?? null,
             };
@@ -3359,6 +3391,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 nextDraftThread.worktreeRepositories,
                 existing.worktreeRepositories,
               ) &&
+              sameBoatDraftChoice(nextDraftThread.boat, existing.boat) &&
               scopedThreadRefsEqual(nextDraftThread.promotedTo, existing.promotedTo);
             if (isUnchanged) {
               return state;

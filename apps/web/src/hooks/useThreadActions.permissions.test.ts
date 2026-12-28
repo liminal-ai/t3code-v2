@@ -98,6 +98,7 @@ vi.mock("../state/use-atom-command", () => ({
       return AsyncResult.success(undefined);
     },
 }));
+vi.mock("../fork/boat/boatBoxQuestion", () => ({ useSettleBoatBox: () => async () => "none" }));
 vi.mock("../state/use-atom-query-runner", () => ({
   useAtomQueryRunner: (family: unknown) => async (environmentId: string) =>
     family === "threadFamily"

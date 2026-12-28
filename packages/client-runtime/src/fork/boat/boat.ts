@@ -44,6 +44,13 @@ export function createForkBoatEnvironmentAtoms<R, E>(
   },
 ) {
   return {
+    /** Cheap, so a composer can ask it before it lists Boat at all. */
+    availability: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:fork-boat:availability",
+      tag: FORK_BOAT_WS_METHODS.getAvailability,
+      staleTimeMs: 5 * STALE_MS,
+      idleTtlMs: 5 * STALE_MS,
+    }),
     preflight: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:fork-boat:preflight",
       tag: FORK_BOAT_WS_METHODS.preflightProject,
@@ -138,6 +145,9 @@ export const boatStartAction = (
 /** The template a draft shows, and starts with, before the user picks another. */
 export const defaultBoatTemplate = (templates: ReadonlyArray<BoatTemplate>) =>
   templates.find((template) => template.default === true) ?? templates[0];
+
+/** What people read for a template. `lim-boat` from before labels has only the id. */
+export const boatTemplateLabel = (template: BoatTemplate) => template.label || template.id;
 
 /** What the box was made from. Without a box, only the thread still knows. */
 export const boatTemplateOf = (view: BoatThreadView) =>

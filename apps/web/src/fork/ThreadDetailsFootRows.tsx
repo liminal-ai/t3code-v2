@@ -3,6 +3,7 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 
 import { cn } from "../lib/utils";
 import { ThreadArtifactsRow } from "./artifacts/ThreadArtifactsRow";
+import { ThreadBoatRow } from "./boat/ThreadBoatRow";
 import { ThreadAgentRow } from "./ThreadAgentRow";
 import { LimbaseCompactionRow } from "./threadSettings/LimbaseCompactionRow";
 
@@ -28,6 +29,11 @@ export function ThreadDetailsFootRows(props: {
       {props.isDraft ? null : (
         <>
           <LimbaseCompactionRow environmentId={props.environmentId} threadId={props.threadId} />
+          <ThreadBoatRow
+            environmentId={props.environmentId}
+            threadId={props.threadId}
+            className={props.standalone ? "not-first:mt-1.5" : "mt-1.5"}
+          />
           <ThreadArtifactsRow
             environmentId={props.environmentId}
             threadId={props.threadId}

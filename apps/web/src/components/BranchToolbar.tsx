@@ -14,7 +14,14 @@ import { ComposerContextLabel } from "./ComposerContextLabel";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { type M, msg, T, useGT, useMessages } from "gt-react";
-import { FolderGit2Icon, FolderGitIcon, FolderIcon, PlusIcon, ScaleIcon } from "lucide-react";
+import {
+  FolderGit2Icon,
+  FolderGitIcon,
+  FolderIcon,
+  PlusIcon,
+  SailboatIcon,
+  ScaleIcon,
+} from "lucide-react";
 import {
   Fragment,
   type Ref,
@@ -38,6 +45,14 @@ import {
   isPinnedSectionBoundary,
   useSetEnvironmentPinned,
 } from "../hooks/useEnvironmentPin";
+import {
+  BOAT_LABEL,
+  type BoatLaunchControl,
+  useBoatLaunchControl,
+  useThreadOnBoat,
+} from "../fork/boat/boatLaunch";
+import { BoatTemplateSelector } from "../fork/boat/BoatTemplateSelector";
+import { BOAT_WORKSPACE_VALUE, BoatMenuRadioItem } from "../fork/boat/BoatWorkspaceOption";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { shortcutLabelForCommand } from "../keybindings";
 import { primaryServerKeybindingsAtom } from "../state/server";
@@ -230,6 +245,8 @@ interface RunContextSelectorProps {
   onUsePreviousWorktree: () => void;
   addTargets: readonly AddProjectTarget[];
   onAddToMachine: (environmentId: EnvironmentId) => void;
+  boat: BoatLaunchControl | null;
+  onBoat: boolean;
 }
 
 const RunContextSelector = memo(function RunContextSelector({
@@ -255,6 +272,8 @@ const RunContextSelector = memo(function RunContextSelector({
   onUsePreviousWorktree,
   addTargets,
   onAddToMachine,
+  boat,
+  onBoat,
 }: RunContextSelectorProps) {
   const gt = useGT();
   const m = useMessages();
@@ -273,19 +292,22 @@ const RunContextSelector = memo(function RunContextSelector({
   // A folder no worktree can come from runs threads in place, whatever mode was requested.
   const forceNewWorktree = offersWorkspaceModes && requestedForceNewWorktree;
   const effectiveEnvMode = offersWorkspaceModes ? requestedEnvMode : "local";
-  const WorkspaceIcon =
-    effectiveEnvMode === "worktree"
+  const WorkspaceIcon = onBoat
+    ? SailboatIcon
+    : effectiveEnvMode === "worktree"
       ? FolderGit2Icon
       : activeWorktreePath && offersWorkspaceModes
         ? FolderGitIcon
         : FolderIcon;
   const workspaceLabel = forceNewWorktree
     ? resolveEnvModeLabel("worktree", m)
-    : envModeLocked
-      ? resolveLockedWorkspaceLabel(activeWorktreePath, effectiveEnvMode, m)
-      : effectiveEnvMode === "worktree"
-        ? resolveEnvModeLabel("worktree", m)
-        : resolveCurrentWorkspaceLabel(activeWorktreePath, m);
+    : onBoat
+      ? BOAT_LABEL
+      : envModeLocked
+        ? resolveLockedWorkspaceLabel(activeWorktreePath, effectiveEnvMode, m)
+        : effectiveEnvMode === "worktree"
+          ? resolveEnvModeLabel("worktree", m)
+          : resolveCurrentWorkspaceLabel(activeWorktreePath, m);
   const isPanel = mode !== "toolbar";
   const showMachineMenu = mode !== "workspace" && (showEnvironmentPicker || addTargets.length > 0);
   const showWorkspaceMenu =
@@ -532,8 +554,12 @@ const RunContextSelector = memo(function RunContextSelector({
               <T>Workspace</T>
             </MenuGroupLabel>
             <MenuRadioGroup
-              value={effectiveEnvMode}
+              value={onBoat ? BOAT_WORKSPACE_VALUE : effectiveEnvMode}
               onValueChange={(value) => {
+                if (value === BOAT_WORKSPACE_VALUE) {
+                  boat?.choose();
+                  return;
+                }
                 if (value === "previous-worktree") {
                   onUsePreviousWorktree();
                   return;
@@ -561,6 +587,7 @@ const RunContextSelector = memo(function RunContextSelector({
                   <span className="min-w-0 truncate">{resolveEnvModeLabel("worktree", m)}</span>
                 </span>
               </MenuRadioItem>
+              {boat ? <BoatMenuRadioItem boat={boat} /> : null}
               {previousWorktreeLabel ? (
                 <MenuRadioItem disabled={envModeLocked} value="previous-worktree" closeOnClick>
                   <PreviousWorktreeItemContent branch={previousWorktreeBranch} />
@@ -778,6 +805,25 @@ export const BranchToolbar = memo(function BranchToolbar({
   const effectiveEnvMode = forceNewWorktree ? "worktree" : envMode;
   const envModeLocked = envLocked || (isServerThread && activeWorktreePath !== null);
 
+  const boat = useBoatLaunchControl({
+    projectRef: activeProjectRef,
+    draftTarget: draftId ?? threadRef,
+    offered:
+      showGitControls &&
+      showBranchControls &&
+      !isServerThread &&
+      !envModeLocked &&
+      !forceNewWorktree &&
+      (activeProject?.trackedFolders?.length ?? 0) === 0,
+    onEnvModeChange,
+  });
+  const threadOnBoat = useThreadOnBoat(threadRef, isServerThread ? worktreePath : null);
+  const onBoat = !forceNewWorktree && (boat?.selected === true || threadOnBoat);
+  const changeEnvMode = (mode: EnvMode) => {
+    boat?.clear();
+    onEnvModeChange(mode);
+  };
+
   const canUsePreviousWorktree = !isServerThread && !envModeLocked && !forceNewWorktree;
   const previousWorktreeSeed = useAtomValue(
     canUsePreviousWorktree
@@ -862,13 +908,16 @@ export const BranchToolbar = memo(function BranchToolbar({
     onEnvironmentChange,
     effectiveEnvMode,
     activeWorktreePath,
-    onEnvModeChange,
+    onEnvModeChange: changeEnvMode,
     previousWorktreeLabel,
     previousWorktreeBranch: previousWorktreeSeed?.branch ?? null,
     onUsePreviousWorktree,
     addTargets,
     onAddToMachine,
+    boat,
+    onBoat,
   } satisfies RunContextSelectorProps;
+  const boatTemplates = onBoat && !envModeLocked ? boat : null;
 
   if (layout === "panel") {
     const showMachine =
@@ -893,6 +942,9 @@ export const BranchToolbar = memo(function BranchToolbar({
           />
         ) : null}
         {showWorkspaceRow ? <RunContextSelector {...runContextProps} mode="workspace" /> : null}
+        {showWorkspaceRow && boatTemplates ? (
+          <BoatTemplateSelector boat={boatTemplates} displayMode="panel" />
+        ) : null}
         {showBranchRow ? (
           <BranchToolbarBranchSelector
             displayMode="panel"
@@ -925,6 +977,7 @@ export const BranchToolbar = memo(function BranchToolbar({
       {showGitControls ? (
         <div className="contents @xl/composer-surface:hidden">
           <RunContextSelector {...runContextProps} />
+          {boatTemplates ? <BoatTemplateSelector boat={boatTemplates} /> : null}
         </div>
       ) : null}
       {showGitControls || showEnvironmentIndicator ? (
@@ -961,12 +1014,15 @@ export const BranchToolbar = memo(function BranchToolbar({
               envLocked={envModeLocked}
               effectiveEnvMode={effectiveEnvMode}
               activeWorktreePath={activeWorktreePath}
-              onEnvModeChange={onEnvModeChange}
+              onEnvModeChange={changeEnvMode}
+              boat={boat}
+              onBoat={onBoat}
               previousWorktreeLabel={previousWorktreeLabel}
               previousWorktreeBranch={previousWorktreeSeed?.branch ?? null}
               onUsePreviousWorktree={onUsePreviousWorktree}
             />
           ) : null}
+          {boatTemplates ? <BoatTemplateSelector boat={boatTemplates} /> : null}
         </div>
       ) : null}
 
