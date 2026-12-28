@@ -493,7 +493,7 @@ describe("Agents view", () => {
     expect(rowOf(screen.container, "plain-thread")).toBeUndefined();
   });
 
-  it("offers Hide, Unpin, rename and delete on an agent row, and no pin, settle or snooze", async () => {
+  it("offers Hide, Move to Inbox, rename and delete on an agent row, and no pin, settle or snooze", async () => {
     using storage = sidebarStorage();
     storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
     mockApp([shell("lead-agent", true)]);
@@ -810,6 +810,31 @@ describe("Hidden agents", () => {
     );
   });
 
+  it("Move to Inbox takes a hidden agent out of Agents, where Unhide would keep it", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("observer")]));
+    storage.set(HIDDEN_AGENTS_EXPANDED_STORAGE_KEY, "true");
+    const { sent } = mockApp(pinnedInOrder(["alpha", "observer"]));
+    await using screen = await render(sidebar);
+    await chooseFromMenu(screen.container, "observer", "agent-unpin");
+    const labels = (showMenu.mock.calls.at(-1)![0] as ReadonlyArray<{ label: string }>)
+      .slice(0, 2)
+      .map((item) => item.label);
+    expect(labels).toEqual(["Unhide agent", "Move to Inbox"]);
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    await vi.waitFor(() =>
+      expect(agentSections(screen.container)).toEqual({
+        listed: ["alpha"],
+        hidden: [],
+        header: null,
+      }),
+    );
+    await switchTo(screen.container, "inbox");
+    expect(rowOf(screen.container, "observer")).toBeDefined();
+    expect(rowOf(screen.container, "alpha")).toBeUndefined();
+  });
+
   it("shows a thread again when it is promoted after it was hidden", async () => {
     using storage = sidebarStorage();
     storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("plain-thread")]));
@@ -1054,7 +1079,7 @@ describe("SidebarModeSwitch", () => {
 });
 
 describe("ThreadAgentRow", () => {
-  it("Unpin untags, then unpins, returns the thread to Inbox, and forgets its place and hiding", async () => {
+  it("Move to Inbox untags, then unpins, and forgets the agent's place and hiding", async () => {
     using storage = sidebarStorage();
     storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
     const agent = shell("lead-agent", true);
@@ -1069,8 +1094,8 @@ describe("ThreadAgentRow", () => {
       </>,
     );
     expect(rowOf(screen.container, "lead-agent")).toBeDefined();
-    await expect.element(screen.getByText("Pinned as agent")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Unpin", exact: true }));
+    await expect.element(screen.getByText("Agent", { exact: true })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Move to Inbox", exact: true }));
     await vi.waitFor(() => expect(sent).toHaveLength(2));
     expect(sent).toEqual([
       { command: "setTag", threadId: agent.id, tagged: false },
@@ -1083,14 +1108,16 @@ describe("ThreadAgentRow", () => {
     expect(rowOf(screen.container, "lead-agent")).toBeDefined();
   });
 
-  it("disables Unpin without operate access", async () => {
+  it("disables Move to Inbox without operate access", async () => {
     const agent = shell("lead-agent", true);
     vi.mocked(useThreadShell).mockReturnValue(agent);
     vi.mocked(useEnvironmentScope).mockReturnValue(false);
     await using screen = await render(
       <ThreadAgentRow environmentId={environmentId} threadId={agent.id} />,
     );
-    await expect.element(screen.getByRole("button", { name: "Unpin", exact: true })).toBeDisabled();
+    await expect
+      .element(screen.getByRole("button", { name: "Move to Inbox", exact: true }))
+      .toBeDisabled();
   });
 
   it("renders nothing for a plain thread", async () => {

@@ -60,7 +60,7 @@ describe("agent menu items", () => {
     expect(ids(state).slice(0, 2)).toEqual(["unpin", "agent-pin"]);
   });
 
-  it("gives an agent Hide and Unpin agent, with no pin, settle, snooze or auto-settle item", () => {
+  it("gives an agent Hide agent and Move to Inbox, with no pin, settle, snooze or auto-settle item", () => {
     expect(ids(state)).toContain("auto-settle");
     const agentIds = ids({ ...state, isAgent: true, isSettled: true, isSnoozed: true });
     expect(agentIds.slice(0, 2)).toEqual(["agent-hide", "agent-unpin"]);
@@ -83,6 +83,18 @@ describe("agent menu items", () => {
     expect(items.find((item) => item.id === "agent-unpin")?.disabled).toBe(true);
     // Hiding changes only this client, so a read-only connection can still do it.
     expect(items.find((item) => item.id === "agent-hide")?.disabled).toBeFalsy();
+  });
+
+  it("calls leaving Agents Move to Inbox on a shown and a hidden agent, and keeps Unpin for a pin", () => {
+    const leave = (input: ThreadActionMenuState) =>
+      buildThreadActionMenuItems(input).filter((item) => item.id === "agent-unpin");
+    const moveToInbox = [{ id: "agent-unpin", label: "Move to Inbox", icon: "inbox" }];
+    expect(leave({ ...state, isAgent: true })).toEqual(moveToInbox);
+    expect(leave({ ...state, isAgent: true, isAgentHidden: true })).toEqual(moveToInbox);
+    expect(buildThreadActionMenuItems(state)[0]).toMatchObject({
+      id: "unpin",
+      label: "Unpin thread",
+    });
   });
 
   it("offers Unhide agent instead of Hide agent on a hidden one", () => {
@@ -122,7 +134,7 @@ describe("agent items in the sidebar row menu", () => {
     ).toEqual(["unpin", "agent-pin"]);
   });
 
-  it("gives an agent Hide and Unpin agent, and no pin, settle, snooze or group item", () => {
+  it("gives an agent Hide agent and Move to Inbox, and no pin, settle, snooze or group item", () => {
     const grouped = { ...sidebarState, grouped: true, canMoveWorkspace: true };
     expect(allIds(buildSidebarThreadMenuItems(grouped))).toEqual(
       expect.arrayContaining(["group", "ungroup"]),
@@ -130,7 +142,7 @@ describe("agent items in the sidebar row menu", () => {
     const items = buildSidebarThreadMenuItems({ ...grouped, isAgent: true });
     expect(items.slice(0, 2)).toEqual([
       { id: "agent-hide", label: "Hide agent" },
-      { id: "agent-unpin", label: "Unpin agent" },
+      { id: "agent-unpin", label: "Move to Inbox" },
     ]);
     const agentIds = allIds(items);
     for (const id of ["pin", "unpin", "agent-pin", "settle", "unsettle", "snooze", "unsnooze"]) {

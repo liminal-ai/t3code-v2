@@ -6,8 +6,8 @@ import type { ThreadActionMenuId } from "../components/threadActionMenu.logic";
 type Item = ContextMenuItem<ThreadActionMenuId>;
 
 /**
- * Adds Promote to agent beside Pin. An agent gets Hide or Unhide agent and Unpin agent instead, and
- * loses what an agent cannot do. A text-only menu, such as the sidebar row's, gets no icons.
+ * Adds Promote to agent beside Pin. An agent gets Hide or Unhide agent, which keep it in Agents, and
+ * Move to Inbox, which ends that, and loses what an agent cannot do. A text-only menu, such as the sidebar row's, gets no icons.
  */
 export function withAgentMenuItems(
   items: ReadonlyArray<Item>,
@@ -30,7 +30,7 @@ export function withAgentMenuItems(
     state.isAgentHidden
       ? agentItem("agent-unhide", "Unhide agent", "eye")
       : agentItem("agent-hide", "Hide agent", "eye-off"),
-    ...(pinAt < 0 ? [] : [agentItem("agent-unpin", "Unpin agent", "pin-off")]),
+    ...(pinAt < 0 ? [] : [agentItem("agent-unpin", "Move to Inbox", "inbox")]),
   ];
   return filterAgentHiddenActions(items.toSpliced(Math.max(pinAt, 0), 0, ...agentItems), true);
 }

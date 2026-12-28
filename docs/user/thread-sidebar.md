@@ -161,11 +161,12 @@ them.
 
 #### Return an agent to Inbox
 
-The thread details pane shows **Pinned as agent** in one row at its foot. To return the thread to
-**Inbox**, choose **Unpin agent** from its menu, or click **Unpin** on that row. Promoting it to an
-agent again shows it at the end of **Agents**, also when it was hidden before.
+Choose **Move to Inbox** from the agent's menu, or on the **Agent** row at the foot of the thread
+details pane. The thread leaves **Agents** and is an ordinary, unpinned thread again. This is not the
+same as **Hide agent**, which keeps it in **Agents**, under **Hidden**. Promoting it to an agent
+again shows it at the end of **Agents**, also when it was hidden before.
 
-**Promote to agent** pins the thread and then tags it. **Unpin agent** removes the tag and then
+**Promote to agent** pins the thread and then tags it. **Move to Inbox** removes the tag and then
 unpins it. If the second step fails, you see an error and the thread stays in **Pinned**. Choose
 **Promote to agent** again to finish marking it, or **Unpin thread** to finish unpinning it.
 

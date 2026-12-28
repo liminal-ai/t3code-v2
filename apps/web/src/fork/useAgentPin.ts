@@ -57,7 +57,7 @@ export function useAgentPin() {
       forgetAgentOrder(keyOf(ref));
       storeAgentHidden(keyOf(ref), false);
     }
-    reportFailure("Failed to unpin agent", result);
+    reportFailure("Failed to move agent to Inbox", result);
   };
   const handleAgentMenuAction = (action: ThreadActionMenuId, ref: ScopedThreadRef): boolean => {
     switch (action) {

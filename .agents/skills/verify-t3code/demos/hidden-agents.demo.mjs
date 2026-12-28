@@ -14,21 +14,26 @@ const AGENTS_IN_ORDER = [
   ["core-api", "Infra lead"],
 ];
 const ASKS = "Release observer";
-const FAILS = "Cost observer";
+const STARTS_HIDDEN = "Cost observer";
+const LEAVES = "Infra lead";
 const OPEN = "Platform lead";
 // Parked here, the cursor is in the chat pane, clear of every sidebar control and hover card.
 const PARK = { x: 760, y: 700 };
 
 const sqlString = (value) => `'${value.replaceAll("'", "''")}'`;
 const row = (title) => `role=button[name=/^${title},/]`;
+const INBOX = '[data-sidebar-mode="inbox"]';
 const AGENTS = '[data-sidebar-mode="agents"]';
 const SIDEBAR = 'role=navigation[name="Threads"]';
 const HIDDEN = "role=button[name=/^Hidden /]";
 // The merge base still says Pin as agent.
 const PROMOTE = "role=menuitem[name=/^(Promote to|Pin as) agent$/]";
 const HIDE = 'role=menuitem[name="Hide agent"]';
+const MOVE_TO_INBOX = 'role=menuitem[name="Move to Inbox"]';
+const UNPIN_BEFORE = 'role=menuitem[name="Unpin agent"]';
 const ANSWER = "role=button[name=/^Strict schemas/]";
 
+// Inbox cards name the machine, so start both dev servers with T3CODE_ENVIRONMENT_LABEL=demo-box.
 export async function seed({ page, t3v, checkout }) {
   const cli = (...args) =>
     execFile(process.execPath, ["apps/server/src/bin.ts", ...args, "--base-dir", ".t3"], {
@@ -105,7 +110,7 @@ export async function seed({ page, t3v, checkout }) {
   }
 
   // Open each agent once, so no row starts with an unread dot. The story starts on a lead. Each
-  // thread keeps its own details panel, which names this machine, so close it on every one.
+  // thread keeps its own details panel, which would cover the chat, so close it on every one.
   await page.locator(AGENTS).click();
   const details = page.getByRole("button", { name: "Toggle thread details panel", exact: true });
   for (const title of [...AGENTS_IN_ORDER.map(([, title]) => title), OPEN]) {
@@ -115,7 +120,7 @@ export async function seed({ page, t3v, checkout }) {
   }
 
   // Only the head can hide. There, one observer starts out hidden.
-  await page.locator(row(FAILS)).click({ button: "right" });
+  await page.locator(row(STARTS_HIDDEN)).click({ button: "right" });
   if ((await page.locator(HIDE).count()) > 0) await page.locator(HIDE).click();
   else await page.keyboard.press("Escape");
   await page.mouse.move(PARK.x, PARK.y);
@@ -124,7 +129,7 @@ export async function seed({ page, t3v, checkout }) {
   await installSceneHooks({ page, cli, ids });
 }
 
-/** Starts an observer's next run on a function key, and parks the cursor after every left click. */
+/** Starts the hidden observer's question on F9, and parks the cursor after every left click. */
 async function installSceneHooks({ page, cli, ids }) {
   const park = () => page.mouse.move(PARK.x, PARK.y, { steps: 20 });
   const click = page.mouse.click.bind(page.mouse);
@@ -132,23 +137,13 @@ async function installSceneHooks({ page, cli, ids }) {
     await click(x, y, options);
     if ((options?.button ?? "left") === "left") await park();
   };
-  const configure = (title, model) =>
-    cli("thread", "configure", ids[title], "--provider", "devReplay", "--model", model);
-  const send = (title) => cli("thread", "send", ids[title], "Check in on your work.", "--fresh");
-  // Replay has no such model, so the run fails. Each model is set ahead of its run, so the run
-  // starts on time with the narration.
-  await configure(FAILS, "retired-model");
-  const hooks = {
-    F8: async () => {
-      await send(ASKS);
-      await page.waitForTimeout(1500);
-      await configure(ASKS, "question");
-    },
-    F9: () => send(ASKS),
-    F10: () => send(FAILS),
-  };
+  // Set the model ahead of the run, so the question comes on time with the narration.
+  await cli("thread", "configure", ids[ASKS], "--provider", "devReplay", "--model", "question");
   const press = page.keyboard.press.bind(page.keyboard);
-  page.keyboard.press = (key, options) => (hooks[key] ? hooks[key]() : press(key, options));
+  page.keyboard.press = (key, options) =>
+    key === "F9"
+      ? cli("thread", "send", ids[ASKS], "Check in on your work.", "--fresh")
+      : press(key, options);
 }
 
 async function initOwnRepository(folder) {
@@ -172,75 +167,72 @@ async function initOwnRepository(folder) {
 export default {
   before: [
     {
-      id: "mixed",
-      say: "Today, observers that rarely need you sit in the same list as the leads you work with every day.",
-      caption: "Observers crowd the daily list",
+      id: "one-way-out",
+      say: "Today, the only way to clear an observer out of this list is Unpin agent. The name does not say where it goes.",
+      caption: "Unpin agent, but to where?",
       ready: row(ASKS),
-      highlight: [row(ASKS), row(FAILS)],
-      tailMs: 900,
+      highlight: [row(ASKS), UNPIN_BEFORE],
+      steps: [{ atMs: 1500, action: "click", target: row(ASKS), button: "right" }],
+      tailMs: 1000,
     },
   ],
   after: [
     {
-      id: "hide",
-      say: "Now you can hide one from its menu. It moves to Hidden, which stays closed at the bottom of the list.",
-      caption: "Hide an observer",
+      id: "choices",
+      say: "Now the menu has two clear choices. Hide agent keeps it in Agents, out of the way, and Move to Inbox takes it out of Agents.",
+      caption: "Hide it, or move it",
       ready: row(ASKS),
-      highlight: [row(ASKS), HIDE, HIDDEN],
-      steps: [
-        { atMs: 700, action: "click", target: row(ASKS), button: "right" },
-        { atMs: 2100, action: "click", target: HIDE },
-      ],
+      highlight: [HIDE, MOVE_TO_INBOX],
+      steps: [{ atMs: 400, action: "click", target: row(ASKS), button: "right" }],
       tailMs: 1000,
     },
     {
-      id: "routine",
-      say: "It keeps working as before. A routine update only adds a small unread count, and nothing jumps back.",
-      caption: "Routine updates stay quiet",
-      ready: HIDDEN,
-      highlight: [HIDDEN],
-      steps: [{ atMs: 300, action: "press", key: "F8" }],
-      tailMs: 1500,
+      id: "hide",
+      say: "Hide this observer. It goes into Hidden, which stays closed at the bottom.",
+      caption: "Hidden, but still an agent",
+      ready: HIDE,
+      highlight: [HIDE, HIDDEN],
+      steps: [{ atMs: 700, action: "click", target: HIDE }],
+      tailMs: 1000,
+    },
+    {
+      id: "move",
+      say: "Move this lead to Inbox instead. It leaves Agents, and there it is in Inbox, an ordinary thread again.",
+      caption: "Out of Agents, into Inbox",
+      ready: row(LEAVES),
+      highlight: [row(LEAVES), MOVE_TO_INBOX],
+      steps: [
+        { atMs: 300, action: "click", target: row(LEAVES), button: "right" },
+        { atMs: 1500, action: "click", target: MOVE_TO_INBOX },
+        { atMs: 3300, action: "click", target: INBOX },
+      ],
+      tailMs: 1300,
     },
     {
       id: "interrupt",
-      say: "This time it has a question. It comes back to its usual place, marked as hidden, and says it needs your input.",
+      say: "Back in Agents, the hidden observer now has a question. It returns to its usual place, marked as hidden, and says Input.",
       caption: "A question brings it back",
-      ready: HIDDEN,
+      ready: AGENTS,
       highlight: [row(ASKS)],
-      steps: [{ atMs: 200, action: "press", key: "F9" }],
-      tailMs: 1500,
+      steps: [
+        { atMs: 100, action: "click", target: AGENTS },
+        { atMs: 700, action: "press", key: "F9" },
+      ],
+      tailMs: 1300,
       key: true,
     },
     {
-      id: "open",
-      say: "Opening it is not an answer, so it stays right there while the question is open.",
-      caption: "Reading does not dismiss it",
-      ready: row(ASKS),
-      highlight: [row(ASKS), ANSWER],
-      steps: [{ atMs: 500, action: "click", target: row(ASKS) }],
-      tailMs: 1000,
-    },
-    {
       id: "answer",
-      say: "Once you answer, it returns to Hidden on its own. Go back to a lead, and only the count is left.",
+      say: "Opening it does not clear the question. Answer it, and it goes back to Hidden on its own.",
       caption: "Answered, and hidden again",
-      ready: ANSWER,
-      highlight: [ANSWER, HIDDEN],
+      ready: row(ASKS),
+      highlight: [row(ASKS), ANSWER, HIDDEN],
       steps: [
-        { atMs: 600, action: "click", target: ANSWER },
-        { atMs: 4300, action: "click", target: row(OPEN) },
+        { atMs: 200, action: "click", target: row(ASKS) },
+        { atMs: 2700, action: "click", target: ANSWER },
+        { atMs: 5200, action: "click", target: row(OPEN) },
       ],
-      tailMs: 1200,
-    },
-    {
-      id: "failure",
-      say: "Another hidden observer just failed. It comes back too, and says Failed, so you never mistake it for a question.",
-      caption: "A failure says it failed",
-      ready: HIDDEN,
-      highlight: [row(FAILS)],
-      steps: [{ atMs: 200, action: "press", key: "F10" }],
-      tailMs: 1500,
+      tailMs: 1300,
     },
   ],
 };
