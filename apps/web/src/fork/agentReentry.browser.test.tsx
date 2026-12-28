@@ -26,7 +26,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import { expect, it, vi } from "vite-plus/test";
-import { cdp, page, userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 // The thread route loads ChatView lazily; its first transform would eat the test's timeout.
 import "~/components/ChatView";
@@ -946,12 +946,38 @@ it("aborts an HTTP load that is still under way when the panel closes", async ()
   expect(app.fetches()).toEqual(["docs-migration-agent"]);
 });
 
-it("gives a finger room on the roster and in the sheet", async () => {
-  const touch = async (enabled: boolean) => {
-    await cdp().send("Emulation.setTouchEmulationEnabled", { enabled, maxTouchPoints: 1 });
+/**
+ * Applies the stylesheet's rules for a finger until disposed. Chromium's own touch emulation
+ * outlives the test: turned off, it leaves the page at `pointer: none` until a reload, and later
+ * test files share the page.
+ */
+function fingerStyles(): Disposable {
+  const restore: Array<() => void> = [];
+  const visit = (rules: CSSRuleList) => {
+    for (const rule of rules) {
+      if (rule instanceof CSSMediaRule) {
+        const { mediaText } = rule.media;
+        const forFinger = mediaText
+          .replaceAll(/\((?:pointer: fine|(?:any-)?hover: hover)\)/gu, "(max-width: 0px)")
+          .replaceAll("(pointer: coarse)", "(min-width: 0px)");
+        if (forFinger !== mediaText) {
+          rule.media.mediaText = forFinger;
+          restore.push(() => void (rule.media.mediaText = mediaText));
+        }
+      }
+      if (rule instanceof CSSGroupingRule || rule instanceof CSSStyleRule) visit(rule.cssRules);
+    }
   };
-  await touch(true);
-  await using _touch = { [Symbol.asyncDispose]: () => touch(false) };
+  for (const sheet of document.styleSheets) visit(sheet.cssRules);
+  return {
+    [Symbol.dispose]: () => {
+      for (const undo of restore) undo();
+    },
+  };
+}
+
+it("gives a finger room on the roster and in the sheet", async () => {
+  using _styles = fingerStyles();
   await using _app = await openSidebar({ width: 390 });
   await userEvent.click(page.getByRole("button", { name: /sidebar/iu }).first());
   const button = inspect("PR #482 Checkout");
