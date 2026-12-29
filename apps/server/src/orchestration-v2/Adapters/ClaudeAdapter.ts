@@ -18908,12 +18908,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 );
                 // This home (CLAUDE_CONFIG_DIR) has no such conversation, e.g. after a move to
                 // another instance; failing hands the thread's history to a fresh session.
-                if (
-                  !Limbase.resumesMigratedHistory(threadInput.providerThread) &&
-                  (transcript === "empty" ||
-                    transcript === "missing" ||
-                    (transcript === "unreadable" && threadInput.importedNativeSession === true))
-                ) {
+                const gone =
+                  transcript === "empty" ||
+                  transcript === "missing" ||
+                  (transcript === "unreadable" && threadInput.importedNativeSession === true);
+                const writtenFromLimbase =
+                  gone &&
+                  (Limbase.resumesMigratedHistory(threadInput.providerThread) ||
+                    (yield* Limbase.holdsHistory(
+                      adapterOptions.settings,
+                      threadInput.providerThread,
+                    )));
+                if (gone && !writtenFromLimbase) {
                   return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                     driver: CLAUDE_PROVIDER,
                     detail: `Claude session ${nativeThreadId} has no conversation to resume.`,
@@ -18921,7 +18927,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 }
                 // A session imported from the terminal has history but no T3
                 // provider turns; opening it with sessionId fails "already in use".
-                if (transcript === "conversation") {
+                if (transcript === "conversation" || writtenFromLimbase) {
                   yield* Ref.update(openedNativeThreads, (current) =>
                     current.has(nativeThreadId) ? current : new Set(current).add(nativeThreadId),
                   );

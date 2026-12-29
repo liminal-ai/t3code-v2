@@ -23,6 +23,8 @@ import {
 import type * as ForkSettings from "./ForkSettings.ts";
 
 const limbasePolicies = new Map<string, Array<LimbaseCompactPolicy>>();
+/** The last record Limbase holds of each thread that has any. */
+const limbaseCursors = new Map<string, string>();
 
 vi.mock("@limbase/host-agent-sdk", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@limbase/host-agent-sdk")>()),
@@ -42,6 +44,10 @@ vi.mock("@limbase/host-agent-sdk", async (importOriginal) => ({
           createdAt: 0,
           compactPolicy: limbasePolicies.get(threadId)?.at(-1),
         }),
+        CaptureCursor: ({ threadId }: { threadId: string }) => {
+          const durableThrough = limbaseCursors.get(threadId);
+          return { viewRevision: 0, ...(durableThrough === undefined ? {} : { durableThrough }) };
+        },
         SetCompactPolicy: (input: { threadId: string; compactPolicy: LimbaseCompactPolicy }) => {
           limbasePolicies.set(input.threadId, [
             ...(limbasePolicies.get(input.threadId) ?? []),
@@ -86,7 +92,9 @@ const openLimbaseThread = Effect.fn("LimbaseAdapterCompaction.open")(function* (
   const adapter = yield* ClaudeAdapter.makeClaudeAdapter({
     instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
     settings: decodeClaudeSettings({ limbaseHome: yield* makeLimbaseHome }),
-    environment: {},
+    environment: {
+      CLAUDE_CONFIG_DIR: yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-home-" }),
+    },
     attachmentsDir: yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-lb-" }),
     fileSystem,
     path: yield* Path.Path,
@@ -139,6 +147,39 @@ const reportedWindow = (model: string, contextWindow: number) => ({
     contextWindow,
     maxOutputTokens: 128_000,
   },
+});
+
+const NO_FORK_SETTINGS: ForkSettings.ForkSettingsStore["Service"] = {
+  read: () => Effect.succeed({}),
+  write: () => Effect.void,
+  remove: () => Effect.void,
+};
+
+describe("Claude adapter on a Limbase thread whose session file is gone", () => {
+  it.effect("resumes the session for the host to write from what Limbase holds", () =>
+    Effect.gen(function* () {
+      const { thread, claude, limbaseThreadId } = yield* openLimbaseThread(NO_FORK_SETTINGS, OPUS);
+      limbaseCursors.set(limbaseThreadId, "claude:answer:turn_end");
+      const { nativeThreadRef } = yield* thread.resume();
+      yield* thread.startTurn("Go on", { providerTurnOrdinal: 1 });
+      assert.isString(nativeThreadRef?.nativeId);
+      assert.equal(claude.latestOptions()?.resume, nativeThreadRef?.nativeId);
+      assert.isUndefined(claude.latestOptions()?.sessionId);
+    }).pipe(Effect.provide(AdapterHarness.testLayer())),
+  );
+
+  it.effect("leaves the history to a handoff when Limbase holds none, or an edit is waiting", () =>
+    Effect.gen(function* () {
+      const { harness, thread, limbaseThreadId } = yield* openLimbaseThread(NO_FORK_SETTINGS, OPUS);
+      const refused = "ProviderAdapterResumeThreadError";
+      assert.equal((yield* Effect.flip(thread.resume()))._tag, refused);
+      limbaseCursors.set(limbaseThreadId, "claude:answer:turn_end");
+      const row = thread.currentProviderThread();
+      const edited = { ...row, nativeConversationHeadRef: row.nativeThreadRef };
+      const waiting = harness.session.resumeThread({ providerThread: edited });
+      assert.equal((yield* Effect.flip(waiting))._tag, refused);
+    }).pipe(Effect.provide(AdapterHarness.testLayer())),
+  );
 });
 
 describe("Claude adapter compaction on a Limbase thread", () => {

@@ -132,7 +132,36 @@ export interface MigrationProjection {
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
   readonly providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>;
+  readonly contextHandoffs: ReadonlyArray<OrchestrationV2ContextHandoff>;
 }
+
+/**
+ * The last run that sent the row's Limbase thread, as a text handoff, earlier turns the thread
+ * already held. A resume from Limbase gives the agent both. A failed run is left out: Limbase took
+ * nothing from one that it refused, and a bind is the way on from that.
+ */
+const lastRepeatingRun = (
+  projection: MigrationProjection,
+  row: Pick<OrchestrationV2ProviderThread, "id">,
+): number | undefined => {
+  const kept = projection.runs.filter(
+    (run) =>
+      run.providerThreadId === row.id && run.status !== "rolled_back" && run.status !== "failed",
+  );
+  return projection.contextHandoffs
+    .flatMap((handoff) => {
+      const target = kept.find((run) => run.id === handoff.targetRunId);
+      const { from, to } = handoff.coveredRunOrdinals;
+      return target !== undefined &&
+        handoff.strategy === "full_thread_summary" &&
+        (handoff.delivery?.status === "inline" || handoff.delivery?.status === "injected") &&
+        kept.some((run) => run.status === "completed" && run.ordinal >= from && run.ordinal <= to)
+        ? [target.ordinal]
+        : [];
+    })
+    .toSorted((left, right) => left - right)
+    .at(-1);
+};
 
 /** Why the thread cannot be exported now, or undefined when it can. */
 export const exportRefusal = (projection: MigrationProjection): string | undefined => {
@@ -198,6 +227,15 @@ export const planBind = (input: {
   if (active.nativeMetadata?.limbaseMigratedFromProviderThreadId !== undefined) {
     return Result.fail(
       `Thread ${thread.id} is already bound to Limbase thread ${active.nativeMetadata.limbaseThreadId}. Unbind it first.`,
+    );
+  }
+  const repeating =
+    active.nativeMetadata?.limbaseThreadId === command.limbaseThreadId
+      ? lastRepeatingRun(projection, active)
+      : undefined;
+  if (repeating !== undefined) {
+    return Result.fail(
+      `Limbase thread ${command.limbaseThreadId} holds turns of thread ${thread.id} twice, because run ${repeating} sent the earlier ones again as text. A bind would give the agent both.`,
     );
   }
   const driver = ProviderDriverKind.make(command.driver ?? CLAUDE_DRIVER);

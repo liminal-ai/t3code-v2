@@ -16443,9 +16443,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     >,
   ) =>
     projectionStore
-      .getThreadRecords(command.threadId, ["runs", "runtimeRequests", "providerThreads"], {
-        turnItemTypes: [],
-      })
+      .getThreadRecords(
+        command.threadId,
+        ["runs", "runtimeRequests", "providerThreads", "contextHandoffs"],
+        { turnItemTypes: [] },
+      )
       .pipe(
         Effect.mapError(
           (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),

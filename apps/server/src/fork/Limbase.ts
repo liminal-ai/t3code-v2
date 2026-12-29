@@ -542,6 +542,32 @@ export const sessionFileHoldsUnsentLines = (providerThread: OrchestrationV2Provi
 export const resumesMigratedHistory = (providerThread: OrchestrationV2ProviderThread) =>
   LimbaseMigration.migratedThroughRunOrdinal(providerThread) !== undefined;
 
+/**
+ * Whether Limbase holds the thread's history, so the host can write a session file that is gone. A
+ * text handoff would put the same turns into Limbase again. A row with an edit still to make keeps it.
+ */
+export const holdsHistory = Effect.fn("Limbase.holdsHistory")(
+  function* (settings: ClaudeSettings | undefined, providerThread: OrchestrationV2ProviderThread) {
+    const home = yield* homeOf(settings);
+    const limbaseThreadId = providerThread.nativeMetadata?.limbaseThreadId;
+    if (
+      home === undefined ||
+      limbaseThreadId === undefined ||
+      providerThread.nativeConversationHeadRef !== null
+    ) {
+      return false;
+    }
+    const connection = yield* connect(home);
+    const cursor = yield* Effect.tryPromise({
+      try: () => threadCalls(connection, limbaseThreadId).cursor(),
+      catch: (cause) =>
+        new LimbaseThreadError({ detail: "the service did not read the thread", cause }),
+    });
+    return cursor.durableThrough !== undefined;
+  },
+  Effect.orElseSucceed(() => false),
+);
+
 const REFUSALS = {
   fork: "Limbase does not fork threads yet",
 } as const;

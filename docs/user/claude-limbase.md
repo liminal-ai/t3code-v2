@@ -161,7 +161,9 @@ change a thread's bounds for good, change them in the details panel or on the in
     `t3 thread export-manifest <thread>` and `t3 thread show <thread>`. Then run
     `t3 thread limbase-bind <thread> --limbase-thread-id <th id> --session-id <new UUID> --if-last-run <lastRunOrdinal> --if-history <historyDigest>`
     with the Limbase thread that `show` prints and the last two values from the manifest. The thread
-    goes on from its answered turns, without the messages that failed. Send those again.
+    goes on from its answered turns, without the messages that failed. Send those again. When more
+    than one Claude instance has a Limbase home, add `--provider <instance>` with the instance the
+    thread runs on, which `show` prints before the model.
 - **An edit that Limbase cannot make.** The run fails with `limbase: stopped at`, the reason, and
   a sentence that says what to do. Every message you send fails the same way until you edit again.
   `rollback refused: anchor` and `overBound` (more than 1,001 turns after the edited message) say
@@ -170,6 +172,8 @@ change a thread's bounds for good, change them in the details panel or on the in
 - **Resume.** After you stop a turn, or a turn stops on a usage limit, **Resume** sends the
   message `Continue where you left off.` to the agent. On a plain Claude thread, **Resume** continues
   the stopped turn natively instead.
+- **A lost session file.** When Claude Code's file of the session is gone, the next message goes on
+  from the thread's turns in Limbase.
 - **Restarts.** After a restart of T3 Code, or after the 30-minute idle release, the thread goes on
   from the view that Limbase last installed, under the same Claude session.
 

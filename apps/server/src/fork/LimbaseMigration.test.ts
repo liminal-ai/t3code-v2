@@ -119,11 +119,13 @@ const projection = (input: {
   readonly providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>;
   readonly thread?: OrchestrationV2AppThread;
   readonly runtimeRequests?: ReadonlyArray<OrchestrationV2RuntimeRequest>;
+  readonly contextHandoffs?: ReadonlyArray<OrchestrationV2ContextHandoff>;
 }) => ({
   thread: input.thread ?? appThread(),
   runs: input.runs,
   runtimeRequests: input.runtimeRequests ?? [],
   providerThreads: input.providerThreads,
+  contextHandoffs: input.contextHandoffs ?? [],
 });
 
 const sessionA = providerThread("pt:session-a", "session-a", {
@@ -317,6 +319,58 @@ describe("LimbaseMigration.planBind", () => {
     const plan = LimbaseMigration.planBind(input);
     return Result.isFailure(plan) ? plan.failure : undefined;
   };
+
+  it("refuses the row's own Limbase thread when it holds earlier turns again as text", () => {
+    const row = providerThread("pt:limbase", "session-l", {
+      providerInstanceId: LIMBASE,
+      nativeMetadata: { limbaseThreadId: "th_target" },
+    });
+    const bind = (
+      input: {
+        readonly target?: Partial<OrchestrationV2Run>;
+        readonly handoff?: Partial<OrchestrationV2ContextHandoff>;
+        readonly row?: OrchestrationV2ProviderThread;
+      } = {},
+    ) => {
+      const runs = [run(1, "pt:limbase"), run(2, "pt:limbase", input.target)];
+      return refusal({
+        projection: projection({
+          runs,
+          providerThreads: [input.row ?? row],
+          thread: appThread({ activeProviderThreadId: row.id }),
+          contextHandoffs: [
+            {
+              id: ContextHandoffId.make("handoff:2"),
+              threadId: THREAD_ID,
+              targetRunId: runs[1]!.id,
+              fromProviderThreadIds: [row.id],
+              toProviderThreadId: row.id,
+              coveredRunOrdinals: { from: 1, to: 1 },
+              strategy: "full_thread_summary",
+              status: "ready",
+              summaryMessageId: null,
+              summaryText: "",
+              delivery: { nativeThreadId: "session-l", status: "inline", itemIds: [] },
+              createdByProviderInstanceId: LIMBASE,
+              createdAt: NOW,
+              updatedAt: NOW,
+              ...input.handoff,
+            },
+          ],
+        }),
+        command: bindCommand(2, LimbaseMigration.historyDigest(runs)),
+        providerThreadId: NEW_ROW,
+        now: NOW,
+      });
+    };
+    assert.include(bind(), "run 2 sent the earlier ones again as text");
+    // The edit that rolled the run back also gave the row another Limbase thread.
+    assert.isUndefined(bind({ target: { status: "rolled_back" } }));
+    // Limbase refused the prompt that carried the text, as it does after a downgrade.
+    assert.isUndefined(bind({ target: { status: "failed" } }));
+    assert.isUndefined(bind({ handoff: { strategy: "delta_since_target_last_seen" } }));
+    assert.isUndefined(bind({ row: { ...row, nativeMetadata: { limbaseThreadId: "th_other" } } }));
+  });
 
   it("refuses a thread that ran again after the export", () => {
     assert.include(
