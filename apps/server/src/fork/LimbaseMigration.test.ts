@@ -285,6 +285,40 @@ describe("LimbaseMigration.buildManifest", () => {
   });
 });
 
+describe("LimbaseMigration.failedBeforeRebind", () => {
+  const onLimbase = (id: string, limbaseThreadId: string) =>
+    providerThread(id, `session:${id}`, {
+      providerInstanceId: LIMBASE,
+      nativeMetadata: { limbaseThreadId },
+    });
+  const old = onLimbase("pt:old", "th_old");
+  const rebound = onLimbase("pt:new", "th_new");
+  const failed = run(2, "pt:old", { status: "failed" });
+  const kept = [run(1, "pt:old"), failed];
+
+  it("finds the failed runs of the other Limbase thread that a bind left", () => {
+    assert.deepEqual(LimbaseMigration.failedBeforeRebind(rebound, [old, rebound], kept), [failed]);
+  });
+
+  it("leaves every other handoff as it is", () => {
+    const none = (
+      row: OrchestrationV2ProviderThread,
+      rows: ReadonlyArray<OrchestrationV2ProviderThread>,
+      runs = kept,
+    ) => assert.deepEqual(LimbaseMigration.failedBeforeRebind(row, rows, runs), []);
+    // An ordinary migration, from a plain session.
+    none(rebound, [{ ...old, nativeMetadata: null }, rebound]);
+    // A lost session on the thread's one Limbase thread.
+    none(old, [old]);
+    none(onLimbase("pt:new", "th_old"), [old]);
+    // A row set aside before this context, and one on another instance.
+    none(rebound, [old, rebound], [run(3, "pt:new", { status: "failed" })]);
+    none(rebound, [{ ...old, providerInstanceId: PLAIN }, rebound]);
+    // A thread that left Limbase.
+    none({ ...rebound, nativeMetadata: null }, [old]);
+  });
+});
+
 describe("LimbaseMigration.planBind", () => {
   const idle = projection({
     runs: [run(1, "pt:session-a"), run(2, "pt:session-a")],

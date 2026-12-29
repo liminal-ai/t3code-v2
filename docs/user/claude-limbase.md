@@ -146,7 +146,21 @@ change a thread's bounds for good, change them in the details panel or on the in
   history.` The fork is then a new Limbase thread that starts from a summary of the source.
 - **Edit from here.** Works as on any Claude thread. When you send the edited message, Limbase cuts
   the thread back to the turn before it, and the answer knows nothing after that turn. Editing the
-  first message starts a new Limbase thread.
+  first message starts a new Limbase thread, and the old one stays in Limbase as it was.
+  `t3 thread show <thread>` prints the provider thread and the current Limbase thread, and
+  `limbase thread show <th id>` prints that thread's alias once its first message is sent. The alias
+  `claude:<provider thread id>` keeps naming the Limbase thread that the T3 thread began on.
+- **A thread that fails with `AliasBoundToOtherThread`.** An earlier T3 Code release could not go on
+  after an edit of the first message: every message fails with `limbase: stopped at capture: the
+  thread did not open: AliasBoundToOtherThread`. This release does not mend such a thread by itself.
+  Look at the timeline since that edit:
+  - It shows no answer, no tool activity and no file change, and you need nothing from it: edit the
+    first message again. The thread starts over.
+  - It shows anything else, or you are not sure: move the thread to a new Limbase thread, as
+    described under **Go on after a rollback**. A message with no answer can still have done work,
+    such as a file it wrote before it failed. Editing the first message again takes that work out of
+    what the agent knows, even when you choose **Revert and keep changes**, which keeps only the
+    files.
 - **An edit that Limbase cannot make.** The run fails with `limbase: stopped at`, the reason, and
   a sentence that says what to do. Every message you send fails the same way until you edit again.
   `rollback refused: anchor` and `overBound` (more than 1,001 turns after the edited message) say
@@ -157,6 +171,48 @@ change a thread's bounds for good, change them in the details panel or on the in
   the stopped turn natively instead.
 - **Restarts.** After a restart of T3 Code, or after the 30-minute idle release, the thread goes on
   from the view that Limbase last installed, under the same Claude session.
+
+## Go on after a rollback
+
+Rolling T3 Code back to a release that fails with `AliasBoundToOtherThread` stops each thread whose
+first message was edited and that is then sent a message. It still fails after you upgrade again. To
+keep its turns, give it a new Limbase thread. `MEMBASE_HOME` is the **Limbase home** of the thread's
+instance.
+
+1. Run `t3 thread show <thread>`. Note the instance, which is the part before `/` on the second line,
+   and the Limbase thread, which is where the older history stays.
+2. Run `MEMBASE_HOME=<Limbase home> limbase thread create`. It prints the id of an empty Limbase thread.
+3. Run `t3 thread export-manifest <thread>`. Note `lastRunOrdinal` and `historyDigest`.
+4. Bind the thread. When more than one Claude instance has a Limbase home, add
+   `--provider <instance>` with the instance from step 1.
+
+   ```bash
+   t3 thread limbase-bind <thread> --limbase-thread-id <new th id> --session-id <new UUID> \
+     --if-last-run <lastRunOrdinal> --if-history <historyDigest>
+   ```
+
+5. Send a message. T3 Code gives the agent the thread's own history as text, once.
+
+Within the size limit below, the agent gets every answered turn, and what a failed run did before it
+failed: its finished replies, the tools it used and the names of the files it changed, not their
+contents. It does not get a message that no model worked on, so send those again if you still want
+them. A reply that was cut off before its first finished part does not count as work. If the run did
+nothing else, neither the message nor that text is included, so copy what you need of it from the
+timeline. Turns that an edit removed stay removed.
+
+The text has a size limit, and an item that does not fit is left out whole. T3 Code first tries to
+fit your newest message, the newest answer, your first message, and the newest tool result and file
+change. The rest of the conversation follows, newest first, and then other tool activity. No item is
+certain to fit, your first message included when it is very long. The text says how many items it
+left out and names the latest of them. Attached files are not sent again. Put any instruction or
+decision that the agent must have in the message you send in step 5, and keep that message short,
+because a longer one leaves less room for history.
+
+Nothing is deleted. The whole conversation stays in the T3 Code timeline, where the agent can read
+left-out items with its `t3_thread_read` tool. The earlier Limbase threads stay as they were:
+`limbase thread show <th id>` still opens the one from step 1. Bind to a new Limbase thread, not to
+that one: Limbase can hold turns twice there, or turns that an edit removed, and would give them to
+the agent again.
 
 ## Known costs
 

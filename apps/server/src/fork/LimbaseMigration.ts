@@ -29,6 +29,8 @@ import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2Thread
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { DEFERRED_WORK_ITEM_TYPES } from "../orchestration-v2/threadHistoryPaging.ts";
+
 const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
 
 /** The owner's route; the CLI posts here and `LimbaseMigrationRoute` answers. */
@@ -277,6 +279,80 @@ export const planUnbind = (input: {
     limbaseRuns:
       limbaseRuns.length === 0 ? undefined : { from: limbaseRuns[0]!, to: limbaseRuns.at(-1)! },
   });
+};
+
+/** What an agent's work leaves in a run. Claude's own errors come as assistant messages too. */
+export const WORK_EVIDENCE_TYPES = [
+  ...DEFERRED_WORK_ITEM_TYPES,
+  "subagent",
+  "assistant_message",
+] as const;
+
+/**
+ * The failed runs a text handoff should be checked for, or none. Only a bind gives a thread runs on
+ * two Limbase threads of one instance inside one context: the way on after a downgrade.
+ */
+export const failedBeforeRebind = (
+  row: OrchestrationV2ProviderThread,
+  providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>,
+  kept: ReadonlyArray<OrchestrationV2Run>,
+): ReadonlyArray<OrchestrationV2Run> => {
+  const limbaseThreadId = row.nativeMetadata?.limbaseThreadId;
+  if (limbaseThreadId === undefined) return [];
+  const before = new Set(
+    providerThreads.flatMap((other) =>
+      other.providerInstanceId === row.providerInstanceId &&
+      other.nativeMetadata?.limbaseThreadId !== undefined &&
+      other.nativeMetadata.limbaseThreadId !== limbaseThreadId
+        ? [other.id]
+        : [],
+    ),
+  );
+  return kept.some((run) => run.providerThreadId !== null && before.has(run.providerThreadId))
+    ? kept.filter((run) => run.status === "failed")
+    : [];
+};
+
+/**
+ * Those of the failed runs that show no work. An assistant message of a Claude run counts only when
+ * a model answered in it, which its provider turn records.
+ */
+export const withoutWork = (
+  failed: ReadonlyArray<OrchestrationV2Run>,
+  records: {
+    readonly turnItems: ReadonlyArray<
+      Pick<OrchestrationV2TurnItem, "runId" | "type" | "providerThreadId">
+    >;
+    readonly attempts: ReadonlyArray<Pick<OrchestrationV2RunAttempt, "id" | "runId">>;
+    readonly providerTurns: ReadonlyArray<
+      Pick<OrchestrationV2ProviderTurn, "runAttemptId" | "model">
+    >;
+    readonly providerThreads: ReadonlyArray<Pick<OrchestrationV2ProviderThread, "id" | "driver">>;
+  },
+): ReadonlySet<OrchestrationV2Run["id"]> => {
+  const runOfAttempt = new Map(records.attempts.map((attempt) => [attempt.id, attempt.runId]));
+  const answered = new Set(
+    records.providerTurns.flatMap((turn) =>
+      turn.model === undefined || turn.runAttemptId === null
+        ? []
+        : [runOfAttempt.get(turn.runAttemptId)],
+    ),
+  );
+  const onClaude = new Set(
+    records.providerThreads.flatMap((row) => (isClaudeDriver(row.driver) ? [row.id] : [])),
+  );
+  const worked = new Set(
+    records.turnItems.flatMap((item) =>
+      item.type !== "assistant_message" ||
+      item.providerThreadId === undefined ||
+      item.providerThreadId === null ||
+      !onClaude.has(item.providerThreadId) ||
+      (item.runId !== null && answered.has(item.runId))
+        ? [item.runId]
+        : [],
+    ),
+  );
+  return new Set(failed.flatMap((run) => (worked.has(run.id) ? [] : [run.id])));
 };
 
 const ManifestSession = Schema.Struct({

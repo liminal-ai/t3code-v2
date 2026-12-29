@@ -4,6 +4,7 @@ import {
   type Options,
   type query as sdkQuery,
   type SDKMessage,
+  type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import { assert, it } from "@effect/vitest";
 import { ProviderThreadId } from "@t3tools/contracts/baseSchemas";
@@ -37,6 +38,15 @@ const threadsRead: string[] = [];
 /** The host entry of each rollback the fake service made. */
 const rolledBack: unknown[] = [];
 
+/** What one fake service holds. As in Limbase, an alias names one thread for ever. */
+interface FakeService {
+  readonly aliases: Map<string, string>;
+  readonly created: Set<string>;
+  /** The prompts captured, each as `<thread id> <text>`. */
+  readonly prompts: string[];
+}
+const services = new Map<string, FakeService>();
+
 /** A fail-out the host reports, as the real host does from the hook that failed. */
 let failOut: { readonly where: string; readonly what: string } | undefined;
 /** Reports `failOut` where a fake SDK stream holds `"failOut"`, instead of as the host starts. */
@@ -48,6 +58,15 @@ let markResultRead: () => void = () => {};
 
 vi.mock("@limbase/host-agent-sdk", async (original) => {
   const actual = await original<typeof import("@limbase/host-agent-sdk")>();
+  // The host ends a step at once only for its own error class, which its package does not export.
+  const { createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const hostRequire = createRequire(
+    createRequire(import.meta.url).resolve("@limbase/host-agent-sdk/package.json"),
+  );
+  const { LimbaseCallError } = (await import(
+    pathToFileURL(hostRequire.resolve("@limbase/contract/host")).href
+  )) as { readonly LimbaseCallError: new (tag: string, rejected: boolean) => Error };
   return {
     ...actual,
     createAgentSdkHost: (options: Parameters<typeof actual.createAgentSdkHost>[0]) => {
@@ -66,46 +85,79 @@ vi.mock("@limbase/host-agent-sdk", async (original) => {
       return actual.createAgentSdkHost(options);
     },
     // The fake service answers each call with its value, which `call` resolves to.
-    connectLimbase: async () => ({
-      call: async (rpc: (client: unknown) => unknown) =>
-        rpc({
-          CreateThread: (payload: unknown) => {
-            created.push(payload);
-            return { threadId: `th_${created.length}`, createdAt: 0 };
-          },
-          GetThread: ({ threadId }: { threadId: string }) => {
-            threadsRead.push(threadId);
-            return {
+    connectLimbase: async (socketPath: string) => {
+      const service: FakeService = { aliases: new Map(), created: new Set(), prompts: [] };
+      services.set(socketPath, service);
+      return {
+        service,
+        call: async (rpc: (client: unknown) => unknown) =>
+          rpc({
+            CreateThread: (payload: unknown) => {
+              created.push(payload);
+              const threadId = `th_${created.length}`;
+              service.created.add(threadId);
+              return { threadId, createdAt: 0 };
+            },
+            RegisterAlias: ({ threadId, alias }: { threadId: string; alias: string }) => {
+              const bound = service.aliases.get(alias);
+              if (bound !== undefined && bound !== threadId)
+                throw new LimbaseCallError("AliasBoundToOtherThread", true);
+              service.aliases.set(alias, threadId);
+              return { alias, threadId, currentAlias: alias };
+            },
+            GetThread: ({ threadId }: { threadId: string }) => {
+              threadsRead.push(threadId);
+              return {
+                threadId,
+                createdAt: 0,
+                ...(held.has(threadId) ? { compactPolicy: held.get(threadId) } : {}),
+              };
+            },
+            SetCompactPolicy: ({
               threadId,
-              createdAt: 0,
-              ...(held.has(threadId) ? { compactPolicy: held.get(threadId) } : {}),
-            };
-          },
-          SetCompactPolicy: ({
-            threadId,
-            compactPolicy,
-          }: {
-            threadId: string;
-            compactPolicy: { trigger: number; target: number };
-          }) => {
-            held.set(threadId, compactPolicy);
-            policiesSet.push({ threadId, ...compactPolicy });
-            return { threadId, createdAt: 0, compactPolicy };
-          },
+              compactPolicy,
+            }: {
+              threadId: string;
+              compactPolicy: { trigger: number; target: number };
+            }) => {
+              held.set(threadId, compactPolicy);
+              policiesSet.push({ threadId, ...compactPolicy });
+              return { threadId, createdAt: 0, compactPolicy };
+            },
+          }),
+        close: async () => {},
+      };
+    },
+    // A thread the service created holds nothing yet. Any other's capture ends at its second turn,
+    // whose answer is `assistant-2`.
+    threadCalls: (...args: Parameters<typeof actual.threadCalls>) => {
+      const { service } = args[0] as unknown as { readonly service: FakeService };
+      const threadId = args[1];
+      return {
+        ...actual.threadCalls(...args),
+        open: async () => ({}),
+        cursor: async () => ({
+          viewRevision: 0,
+          ...(service.created.has(threadId)
+            ? {}
+            : { durableThrough: "claude:assistant-2:turn_end" }),
         }),
-      close: async () => {},
-    }),
-    // A thread's capture ends at its second turn, whose answer is `assistant-2`.
-    threadCalls: (...args: Parameters<typeof actual.threadCalls>) => ({
-      ...actual.threadCalls(...args),
-      registerAlias: async () => ({}),
-      open: async () => ({}),
-      cursor: async () => ({ durableThrough: "claude:assistant-2:turn_end", viewRevision: 0 }),
-      rollBack: async (entry: string) => {
-        rolledBack.push(entry);
-        return { _tag: "rolledBack", viewRevision: 1, through: "claude:assistant-1:turn_end" };
-      },
-    }),
+        capture: async (records: ReadonlyArray<{ readonly event: unknown }>) => {
+          for (const { event } of records) {
+            const { eventKind, payload } = event as {
+              readonly eventKind: string;
+              readonly payload?: { readonly text?: string };
+            };
+            if (eventKind === "user_prompt") service.prompts.push(`${threadId} ${payload?.text}`);
+          }
+          return { answers: records.map(() => ({ _tag: "admitted" })), viewRevision: 0 };
+        },
+        rollBack: async (entry: string) => {
+          rolledBack.push(entry);
+          return { _tag: "rolledBack", viewRevision: 1, through: "claude:assistant-1:turn_end" };
+        },
+      };
+    },
   };
 });
 
@@ -174,6 +226,77 @@ const drain = async (stream: AsyncIterable<SDKMessage>) => {
 const prompts = (async function* () {})();
 
 const done = { type: "result", subtype: "success", is_error: false, result: "Done." } as SDKMessage;
+
+/** An SDK that submits each prompt to its hooks, as the CLI does, and answers it unless one stops it. */
+const submittingSdk = {
+  createSdkMcpServer,
+  query: (({ prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options?: Options }) =>
+    Object.assign(
+      (async function* () {
+        yield init(Limbase.TESTED_CLAUDE_CODE);
+        for await (const message of prompt) {
+          let stopped: string | undefined;
+          for (const hook of (options?.hooks?.UserPromptSubmit ?? []).flatMap((m) => m.hooks)) {
+            const output = (await hook(
+              {
+                hook_event_name: "UserPromptSubmit",
+                prompt: message.message.content,
+                cwd: "/work/app",
+              } as never,
+              undefined,
+              { signal: new AbortController().signal },
+            )) as { readonly continue?: boolean; readonly stopReason?: string };
+            if (output.continue === false) stopped = output.stopReason;
+          }
+          yield stopped === undefined
+            ? done
+            : ({ ...done, result: `Operation stopped by hook: ${stopped}` } as SDKMessage);
+        }
+      })(),
+      { close: () => {} },
+    )) as unknown as typeof sdkQuery,
+};
+
+/** Sends one prompt on a row in a new query, as T3 does after a reset or a restart, and gives its errors. */
+const sendOn = Effect.fn("sendOn")(function* (
+  settings: ClaudeSettings,
+  row: OrchestrationV2ProviderThread,
+  text: string,
+) {
+  const hosted = yield* Limbase.queryFor(settings, row, undefined, submittingSdk);
+  const prompt = (async function* () {
+    yield {
+      type: "user",
+      message: { role: "user", content: text },
+      parent_tool_use_id: null,
+    } as SDKUserMessage;
+  })();
+  const seen = yield* Effect.promise(() => drain(hosted!({ prompt, options: {} })));
+  return seen.flatMap((m) => (m.type === "result" && m.subtype !== "success" ? m.errors : []));
+});
+
+/** A Limbase instance, its fake service, and a new thread's row. The rollback service keeps the row's id. */
+const editFirst = Effect.gen(function* () {
+  const home = yield* limbaseHome;
+  const settings = decodeSettings({ limbaseHome: home });
+  const newThread = Limbase.ensureThread({
+    settings,
+    existing: undefined,
+    title: undefined,
+    cwd: null,
+    compaction: undefined,
+  }).pipe(Effect.map(({ nativeMetadata }) => providerThread(nativeMetadata)));
+  const resetRow = (reset: OrchestrationV2ProviderThread) =>
+    Limbase.threadAfterReset({ settings, reset, cwd: null }).pipe(
+      Effect.map(({ nativeMetadata }) => providerThread(nativeMetadata)),
+    );
+  const row = yield* newThread;
+  const path = yield* Path.Path;
+  const service = services.get(path.join(home, "run", "limbase.sock"))!;
+  return { settings, service, row, newThread, resetRow };
+});
+
+const threadOf = (row: OrchestrationV2ProviderThread) => row.nativeMetadata!.limbaseThreadId!;
 
 const setsOn = (threadId: string) =>
   policiesSet
@@ -539,6 +662,92 @@ it.layer(NodeServices.layer)("Limbase", (it) => {
         {},
       );
       assert.equal(created.length, before + 1);
+    }),
+  );
+
+  it.effect(
+    "runs the next prompt on the new Limbase thread after an edit of the first message",
+    () =>
+      Effect.gen(function* () {
+        const { settings, service, row, resetRow } = yield* editFirst;
+        assert.deepEqual(yield* sendOn(settings, row, "ALPHA"), []);
+        const reset = yield* resetRow(row);
+        assert.deepEqual(yield* sendOn(settings, reset, "DELTA only"), []);
+        assert.deepEqual(service.prompts, [
+          `${threadOf(row)} ALPHA`,
+          `${threadOf(reset)} DELTA only`,
+        ]);
+        assert.equal(service.aliases.get(`claude:${row.id}`), threadOf(row));
+      }),
+  );
+
+  it.effect("gives each edit of the first message its own alias, and keeps the earlier ones", () =>
+    Effect.gen(function* () {
+      const { settings, service, row, resetRow } = yield* editFirst;
+      yield* sendOn(settings, row, "ALPHA");
+      const first = yield* resetRow(row);
+      yield* sendOn(settings, first, "BRAVO");
+      const second = yield* resetRow(first);
+      assert.deepEqual(yield* sendOn(settings, second, "CHARLIE"), []);
+      assert.deepEqual(
+        [...service.aliases],
+        [
+          [`claude:${row.id}`, threadOf(row)],
+          [`claude:${row.id}:${threadOf(first)}`, threadOf(first)],
+          [`claude:${row.id}:${threadOf(second)}`, threadOf(second)],
+        ],
+      );
+      assert.equal(new Set([row, first, second].map(threadOf)).size, 3);
+      assert.equal(service.prompts.at(-1), `${threadOf(second)} CHARLIE`);
+    }),
+  );
+
+  it.effect("keeps refusing a row reset without an alias until its first message is edited", () =>
+    Effect.gen(function* () {
+      const { settings, service, row, newThread, resetRow } = yield* editFirst;
+      yield* sendOn(settings, row, "ALPHA");
+      const stuck = yield* newThread;
+      const refused = [
+        "limbase: stopped at capture: the thread did not open: AliasBoundToOtherThread",
+      ];
+      assert.deepEqual(yield* sendOn(settings, stuck, "BRAVO"), refused);
+      assert.deepEqual(yield* sendOn(settings, stuck, "BRAVO"), refused);
+      assert.deepEqual([...service.aliases], [[`claude:${row.id}`, threadOf(row)]]);
+      assert.deepEqual(service.prompts, [`${threadOf(row)} ALPHA`]);
+
+      const reset = yield* resetRow(stuck);
+      assert.deepEqual(yield* sendOn(settings, reset, "DELTA"), []);
+      assert.equal(service.prompts.at(-1), `${threadOf(reset)} DELTA`);
+      assert.equal(service.aliases.get(`claude:${row.id}`), threadOf(row));
+    }),
+  );
+
+  it.effect("keeps a reset row's alias when its native session starts over", () =>
+    Effect.gen(function* () {
+      const { settings, service, row, resetRow } = yield* editFirst;
+      yield* sendOn(settings, row, "ALPHA");
+      const reset = yield* resetRow(row);
+      yield* sendOn(settings, reset, "BRAVO");
+      const { nativeMetadata } = yield* Limbase.ensureThread({
+        settings,
+        existing: { ...reset, nativeThreadRef: null },
+        title: undefined,
+        cwd: null,
+        compaction: undefined,
+      });
+      const restarted = providerThread(nativeMetadata);
+      assert.deepEqual(restarted, reset);
+      assert.equal(service.created.size, 2);
+      assert.deepEqual(yield* sendOn(settings, restarted, "CHARLIE"), []);
+    }),
+  );
+
+  it.effect("opens a thread that was never reset under its row's id", () =>
+    Effect.gen(function* () {
+      const { settings, service, row } = yield* editFirst;
+      assert.deepEqual(row.nativeMetadata, { limbaseThreadId: threadOf(row) });
+      assert.deepEqual(yield* sendOn(settings, row, "ALPHA"), []);
+      assert.deepEqual([...service.aliases], [[`claude:${row.id}`, threadOf(row)]]);
     }),
   );
 

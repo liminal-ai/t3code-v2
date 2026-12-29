@@ -52,6 +52,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
 import * as LimbaseContext from "../fork/LimbaseContext.ts";
+import * as LimbaseMigration from "../fork/LimbaseMigration.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -2457,10 +2458,31 @@ export const layer: Layer.Layer<
           // One kept-run predicate feeds both the stored range and the item filter below, so
           // coverage cannot claim a run the filter excludes. Seeding at `from` preserves
           // `to >= from` when no kept run exists.
-          const isIncludedRun = (source: OrchestrationV2Run) =>
+          const isKeptRun = (source: OrchestrationV2Run) =>
             source.ordinal >= boundary &&
             source.ordinal < run.ordinal &&
             source.status !== "rolled_back";
+          const failed = LimbaseMigration.failedBeforeRebind(
+            providerThread,
+            projection.providerThreads,
+            runs.filter(isKeptRun),
+          );
+          const withoutWork =
+            failed.length === 0
+              ? undefined
+              : LimbaseMigration.withoutWork(
+                  failed,
+                  yield* projectionStore.getThreadRecords(
+                    input.threadId,
+                    ["turnItems", "attempts", "providerTurns", "providerThreads"],
+                    {
+                      turnItemRunIds: failed.map((source) => source.id),
+                      turnItemTypes: LimbaseMigration.WORK_EVIDENCE_TYPES,
+                    },
+                  ),
+                );
+          const isIncludedRun = (source: OrchestrationV2Run) =>
+            isKeptRun(source) && withoutWork?.has(source.id) !== true;
           const includedRunIds = new Set<OrchestrationV2Run["id"]>();
           let to = from;
           for (const source of runs) {

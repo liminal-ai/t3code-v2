@@ -1424,6 +1424,8 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   itemIdentityVersion: Schema.optional(Schema.Literal(2)),
   forkHeadMessageId: Schema.optional(TrimmedNonEmptyString),
   limbaseThreadId: Schema.optional(TrimmedNonEmptyString),
+  /** The alias `limbaseThreadId` is opened under, set when a reset gave a row that kept its id a new one. */
+  limbaseAlias: Schema.optional(TrimmedNonEmptyString),
   /**
    * The row was bound to a Limbase thread that a migration filled with this thread's runs up to
    * and including this ordinal, so those runs already reach the provider through Limbase.
