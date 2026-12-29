@@ -45,6 +45,51 @@ export interface TaskFoldersTestState {
   otherProjectRoots?: ReadonlyArray<string>;
 }
 
+/** The one project of a test, as `state` has it, for every service that reads projects. */
+export const layerTaskFoldersTestProjects = (state: TaskFoldersTestState) => {
+  const project = (): ProjectStore.ProjectRow => ({
+    projectId: taskFoldersTestProjectId,
+    title: "Shop",
+    hasCustomTitle: false,
+    defaultModelSelection: null,
+    defaultThreadEnvMode: null,
+    autoPull: false,
+    faviconPath: null,
+    projectIcon: null,
+    scripts: [],
+    pinnedAt: null,
+    archivedAt: null,
+    createdAt: "2026-06-21T00:00:00.000Z",
+    updatedAt: "2026-06-21T00:00:00.000Z",
+    deletedAt: null,
+    workspaceRoot: state.workspaceRoot,
+    trackedFolders: state.trackedFolders,
+  });
+  return Layer.effect(
+    ProjectStore.ProjectStoreV2,
+    Effect.map(ProjectStore.ProjectStoreV2, (store) =>
+      ProjectStore.ProjectStoreV2.of({
+        ...store,
+        get: () => Effect.succeedSome(project()),
+        listShells: () =>
+          Effect.sync(() =>
+            [state.workspaceRoot, ...(state.otherProjectRoots ?? [])].map((workspaceRoot) => ({
+              ...project(),
+              id: taskFoldersTestProjectId,
+              title: workspaceRoot.split(/[\\/]/).at(-1)!,
+              workspaceRoot,
+              repositoryIdentity: null,
+            })),
+          ),
+        findActiveByWorkspaceRoot: (workspaceRoot) =>
+          Effect.succeed(
+            workspaceRoot === state.workspaceRoot ? Option.some(project()) : Option.none(),
+          ),
+      }),
+    ),
+  ).pipe(Layer.provide(ProjectStore.layer));
+};
+
 /** The real service, workflow, and stores over real Git, with hooks for concurrency tests. */
 export const layerTaskFoldersWithGit = (
   state: TaskFoldersTestState,
@@ -72,47 +117,7 @@ export const layerTaskFoldersWithGit = (
     Layer.provide(VcsProcess.layer),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
-  const project = (): ProjectStore.ProjectRow => ({
-    projectId: taskFoldersTestProjectId,
-    title: "Shop",
-    hasCustomTitle: false,
-    defaultModelSelection: null,
-    defaultThreadEnvMode: null,
-    autoPull: false,
-    faviconPath: null,
-    projectIcon: null,
-    scripts: [],
-    pinnedAt: null,
-    archivedAt: null,
-    createdAt: "2026-06-21T00:00:00.000Z",
-    updatedAt: "2026-06-21T00:00:00.000Z",
-    deletedAt: null,
-    workspaceRoot: state.workspaceRoot,
-    trackedFolders: state.trackedFolders,
-  });
-  const layerProjectStore = Layer.effect(
-    ProjectStore.ProjectStoreV2,
-    Effect.map(ProjectStore.ProjectStoreV2, (store) =>
-      ProjectStore.ProjectStoreV2.of({
-        ...store,
-        get: () => Effect.succeedSome(project()),
-        listShells: () =>
-          Effect.sync(() =>
-            [state.workspaceRoot, ...(state.otherProjectRoots ?? [])].map((workspaceRoot) => ({
-              ...project(),
-              id: taskFoldersTestProjectId,
-              title: workspaceRoot.split(/[\\/]/).at(-1)!,
-              workspaceRoot,
-              repositoryIdentity: null,
-            })),
-          ),
-        findActiveByWorkspaceRoot: (workspaceRoot) =>
-          Effect.succeed(
-            workspaceRoot === state.workspaceRoot ? Option.some(project()) : Option.none(),
-          ),
-      }),
-    ),
-  ).pipe(Layer.provide(ProjectStore.layer), Layer.provide(sqlite));
+  const layerProjectStore = layerTaskFoldersTestProjects(state).pipe(Layer.provide(sqlite));
   const layerProjectionStore = Layer.effect(
     ProjectionStore.ProjectionStoreV2,
     Effect.map(ProjectionStore.ProjectionStoreV2, (store) =>
