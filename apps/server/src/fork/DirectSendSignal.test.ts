@@ -15,6 +15,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2StoredEvent,
 } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -33,10 +34,11 @@ import {
   runEvent,
 } from "../../testkit/PersistenceFixtures.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
-import type { OrchestratorV2DispatchResult } from "../orchestration-v2/Orchestrator.ts";
-import type * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as DirectSendSignal from "./DirectSendSignal.ts";
 import {
+  createThreads,
   elsewhere,
   limbase,
   makeAdapter,
@@ -51,6 +53,8 @@ import {
   unlisted,
   connect,
 } from "./DirectSendSignal.testkit.ts";
+
+type Threads = ThreadManagementService.ThreadManagementService["Service"];
 
 const episode = (n: number) => String(n).padStart(32, "0");
 const wakeFor = (send: DirectSendSignal.DirectSend, n: number) => ({
@@ -123,6 +127,15 @@ describe("ownText", () => {
       comments.map(({ start, end }) => text.slice(start, end)),
       ["I still have to chase it."],
     );
+
+    const inside = DirectSendSignal.ownText(
+      `Two notes. ${citation("Agent words.", `  Why this?\n\n${pasted}  `)} ${citation("More.", "Fine.")}`,
+    );
+    assert.equal(inside.text, `Two notes.\nWhy this?\n${pasted}\nFine.`);
+    assert.deepEqual(
+      inside.comments.map(({ start, end }) => inside.text.slice(start, end)),
+      [`Why this?\n${pasted}`, "Fine."],
+    );
   });
 
   it.each([
@@ -156,13 +169,16 @@ const typed: Dispatch = {
   createdBy: "user",
   creationSource: "web",
 };
-const committed = (messageId = typed.messageId): OrchestratorV2DispatchResult => ({
+const committed = (
+  messageId = typed.messageId,
+  at = now,
+): Orchestrator.OrchestratorV2DispatchResult => ({
   sequence: 1,
   storedEvents: [
     {
       event: messageUpdatedEvent(
         "event",
-        makeMessage(source, messageId, now, { role: "user", text: typed.text }),
+        makeMessage(source, messageId, at, { role: "user", text: typed.text }),
       ),
     } as OrchestrationV2StoredEvent,
   ],
@@ -359,7 +375,6 @@ describe("a send through the real command handler", () => {
     }).pipe(Effect.provide(makeLayer()));
   });
 
-  type Threads = ThreadManagementService.ThreadManagementService["Service"];
   const openLink = Effect.fn(function* (
     threads: Threads,
     threadId: ThreadId,
@@ -418,12 +433,42 @@ describe("a send through the real command handler", () => {
       yield* openLink(threads, source, "expired", -1);
       yield* web.send("expired", "Still broken.");
       yield* until(() => counts["no-wake"] === 3);
+      // This one was sent while that link still worked, and waited here until it ran out.
+      yield* signal.observe(typed, {
+        ...committed(typed.messageId, DateTime.subtract(yield* DateTime.now, { hours: 2 })),
+        sequence: yield* threads.getThreadEventSequence(source),
+      });
+      yield* until(() => counts["source-shared"] === 3);
 
       assert.deepEqual(seen, ["before", "after", "expired"]);
       assert.sameMembers(
         (yield* read(source)).messages.map(({ id }) => id),
         ["before", "during", "after", "expired"].map((id) => MessageId.make(id)),
       );
+    }).pipe(Effect.provide(makeLayer()));
+  });
+
+  it.effect("submits nothing sent under a guest link that is closed before its turn comes", () => {
+    const seen: Array<string> = [];
+    return Effect.gen(function* () {
+      const free = yield* Deferred.make<void>();
+      const { signal, threads, web } = yield* start(
+        limbase(({ messageId }) => {
+          seen.push(messageId);
+          return Effect.as(Deferred.await(free), { wake: null });
+        }),
+      );
+      const { counts } = signal;
+      yield* web.send("slow", "Still broken.");
+      yield* until(() => seen.length === 1);
+      yield* openLink(threads, source, "short");
+      yield* web.send("waiting", "Still broken.", { dispatchMode: "queue" });
+      yield* closeLink(threads, source, "short");
+      yield* web.send("private", "Still broken.", { dispatchMode: "queue" });
+      yield* Deferred.succeed(free, undefined);
+      yield* until(() => counts["no-wake"] === 2);
+      assert.deepEqual(seen, ["slow", "private"]);
+      assert.equal(counts["source-shared"], 1);
     }).pipe(Effect.provide(makeLayer()));
   });
 
@@ -635,6 +680,7 @@ describe("the wake", () => {
       const { messages, runs } = yield* read(recipient);
       assert.lengthOf(runs, 1);
       assert.lengthOf(messages, 1);
+      assert.deepInclude(messages[0], { createdBy: "agent", creationSource: "server" });
       assert.equal(
         messages[0]!.text,
         DirectSendSignal.wakeText(
@@ -795,20 +841,105 @@ describe("the wake", () => {
     }).pipe(Effect.provide(makeLayer())),
   );
 
-  it.effect("tells a refusal T3 keeps for good from one the next repeat can get past", () =>
-    Effect.gen(function* () {
-      const { signal, read } = yield* start(limbase());
-      const sink = yield* EventSink.EventSinkV2;
-      yield* sink.commitRejectedCommand({
-        commandId: CommandId.make(`command:fork-direct-send-signal:${wake.episodeId}`),
-        threadId: recipient,
-        commandType: "message.dispatch",
-        rejectedAt: now,
-        error: "Refused.",
-      });
+  const attempt = (n: number) =>
+    CommandId.make(
+      `command:fork-direct-send-signal:${wake.episodeId}${n === 1 ? "" : `:${String(n)}`}`,
+    );
+  /** Which of the first four attempts T3 has an answer on record for. */
+  const recorded = (threads: Threads) =>
+    Effect.forEach([1, 2, 3, 4], (n) => threads.hasReceipt(attempt(n)));
+  const refuse = Effect.fn(function* (n: number) {
+    yield* (yield* EventSink.EventSinkV2).commitRejectedCommand({
+      commandId: attempt(n),
+      threadId: recipient,
+      commandType: "message.dispatch",
+      rejectedAt: now,
+      error: "Refused.",
+    });
+  });
+
+  it.effect("gets past recorded refusals, one new attempt a time, and arrives once", () => {
+    const found = makeAdapter();
+    let working = false;
+    const adapter = {
+      ...found,
+      // T3 finds no provider by the recipient's id while this is off.
+      get instanceId() {
+        return working ? found.instanceId : ProviderInstanceId.make("removed");
+      },
+    };
+    return Effect.gen(function* () {
+      const { threads, signal, read } = yield* start(limbase());
       assert.isTrue(Option.isNone(yield* signal.deliver(wake, to)));
-      assert.deepInclude(signal.counts, { "wake-refused-for-good": 1, "wake-failed": 0 });
-      assert.lengthOf((yield* read(recipient)).messages, 0);
+      assert.deepEqual(yield* recorded(threads), [true, false, false, false]);
+      assert.isTrue(Option.isNone(yield* signal.deliver(wake, to)));
+      assert.deepEqual(yield* recorded(threads), [true, true, false, false]);
+      assert.equal(signal.counts["wake-failed"], 2);
+
+      working = true;
+      const sent = Option.getOrThrow(yield* signal.deliver(wake, to));
+      const again = Option.getOrThrow(yield* signal.deliver(wake, to));
+      assert.isTrue(again.dispatch.replayed);
+      assert.equal(sent.message.id, `message:fork-direct-send-signal:${wake.episodeId}`);
+      assert.deepEqual(yield* recorded(threads), [true, true, true, false]);
+      assert.lengthOf((yield* read(recipient)).messages, 1);
+      assert.deepInclude(signal.counts, { "wake-accepted": 1, "wake-repeated": 1 });
+    }).pipe(Effect.provide(makeLayer(adapter)));
+  });
+
+  it.effect.each([
+    ["before T3 has it", false],
+    ["after T3 took it", true],
+  ] as const)("keeps to the same attempt when the answer is lost %s", ([, taken]) =>
+    Effect.gen(function* () {
+      const threads = yield* createThreads();
+      yield* refuse(1);
+      let lose = true;
+      const signal = yield* DirectSendSignal.make({
+        client: limbase(),
+        recipientThreadId: recipient,
+        limbaseCommand: "limbase",
+      }).pipe(
+        Effect.provideService(ThreadManagementService.ThreadManagementService, {
+          ...threads,
+          sendToThread: (input) => {
+            if (!lose || input.commandId === attempt(1)) return threads.sendToThread(input);
+            const lost = new Orchestrator.OrchestratorDispatchError({
+              commandId: input.commandId,
+              commandType: "message.dispatch",
+              cause: "Lost.",
+            });
+            return taken
+              ? Effect.andThen(threads.sendToThread(input), Effect.fail(lost))
+              : Effect.fail(lost);
+          },
+        }),
+      );
+      assert.isTrue(Option.isNone(yield* signal.deliver(wake, to)));
+      assert.deepEqual(yield* recorded(threads), [true, taken, false, false]);
+      lose = false;
+      const sent = Option.getOrThrow(yield* signal.deliver(wake, to));
+      assert.equal(sent.dispatch.replayed ?? false, taken);
+      assert.deepEqual(yield* recorded(threads), [true, true, false, false]);
+      assert.lengthOf((yield* threads.getThreadProjection(recipient)).messages, 1);
+    }).pipe(Effect.provide(makeLayer())),
+  );
+
+  it.effect("keeps a queue on hold when it gets past a refusal", () =>
+    Effect.gen(function* () {
+      const { threads, signal, read } = yield* start(limbase());
+      yield* threads.dispatch({ ...typed, threadId: recipient });
+      yield* holdMessage(2);
+      yield* refuse(1);
+      const first = Option.getOrThrow(yield* signal.deliver(wake, to));
+      const again = Option.getOrThrow(yield* signal.deliver(wake, to));
+      assert.isTrue(first.run.queueHeld);
+      assert.isTrue(again.dispatch.replayed);
+      assert.deepEqual(yield* recorded(threads), [true, true, false, false]);
+      assert.deepEqual(heldRuns((yield* read(recipient)).runs), [
+        MessageId.make("message:held"),
+        first.message.id,
+      ]);
     }).pipe(Effect.provide(makeLayer())),
   );
 

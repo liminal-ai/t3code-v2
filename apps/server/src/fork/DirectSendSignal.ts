@@ -21,6 +21,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import type { OrchestratorV2DispatchResult } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -146,9 +147,9 @@ const CHIPS_FIRST_ON_LINE = /^(?:[^\S\n]*\uFFFC)+[^\S\n]*/gm;
 
 /**
  * What the sender wrote: comments stay, and quotes, context chips and pasted blocks go. Each
- * comment gets its own lines and its range in `text`, so Limbase can tell it from a paste. Typed
- * lines keep their indentation, which is how Limbase knows a paste nothing introduces. Callers cap
- * `raw`, because this runs on the server's one thread.
+ * comment gets its own lines and its range in `text`, so Limbase can tell it from a paste. Lines
+ * keep their indentation, which is how Limbase knows a paste nothing introduces. Callers cap `raw`,
+ * because this runs on the server's one thread.
  */
 export const ownText = (raw: string): Pick<DirectSend, "text"> & { comments: CommentRange[] } => {
   const typed = replaceComposerContextReferences(
@@ -172,7 +173,7 @@ export const ownText = (raw: string): Pick<DirectSend, "text"> & { comments: Com
   let cursor = 0;
   for (const { citation, start, end } of collectAssistantCitations(typed)) {
     append(typed.slice(cursor, start), false);
-    append(withoutQuotedBlocks(citation.comment ?? "").replace(INDENTATION, ""), true);
+    append(withoutQuotedBlocks(citation.comment ?? "").trimStart(), true);
     // The space after a citation is no indentation either.
     cursor = end + typed.slice(end).search(/[^ \t]|$/);
   }
@@ -191,6 +192,8 @@ interface AcceptedSend {
   readonly command: MessageDispatch;
   readonly channel: DirectSend["channel"];
   readonly createdAt: DateTime.Utc;
+  /** T3's event sequence once the send was in. Later events on the thread come after it. */
+  readonly sequence: number;
 }
 
 /** Whether a send may be offered at all, decided without reading its text. */
@@ -217,7 +220,7 @@ export const acceptSend = (
       : [],
   )[0];
   if (message === undefined || !isPlainId(command.messageId)) return "no-new-message";
-  return { command, channel, createdAt: message.createdAt };
+  return { command, channel, createdAt: message.createdAt, sequence: result.sequence };
 };
 
 /** Reads the text. Only for a thread Limbase has opted in. */
@@ -309,7 +312,7 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
     "no-scope": 0,
     "not-listed": 0,
     "no-source": 0,
-    /** Someone else can read the thread through a guest link. */
+    /** Someone else can read the thread through a guest link, or could when it was sent. */
     "source-shared": 0,
     "no-recipient": 0,
     "recipient-shared": 0,
@@ -323,41 +326,47 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
     "wake-repeated": 0,
     /** The recipient could not take it now. The source thread's next send tries again. */
     "wake-failed": 0,
-    /** The orchestrator recorded a refusal, which every repeat of the episode then gets too. */
-    "wake-refused-for-good": 0,
   } satisfies Record<Skipped, number> & Record<string, number>;
 
   /**
-   * One message per episode, whoever asks: the command id is the episode's, so a repeat replays
-   * the first receipt. Success means the recipient's thread accepted it, not that anyone read it.
+   * One message per episode. T3 saves none with a refusal and keeps that refusal under its command
+   * id for good, so only one already on record moves on to the next id. After any other failure T3
+   * may have the message, and the id stays. Success means accepted, not read.
    */
   const deliver = Effect.fn("DirectSendSignal.deliver")(function* (
     wake: Wake,
     recipient: Recipient,
   ) {
     const key = `fork-direct-send-signal:${wake.episodeId}`;
-    const commandId = CommandId.make(`command:${key}`);
-    const sent = yield* threads
-      .sendToThread({
-        ...recipient,
-        commandId,
-        messageId: MessageId.make(`message:${key}`),
-        text: wakeText(wake, options.limbaseCommand),
-        attachments: [],
-        mode: "auto",
-        // Not "user": a user's send would release a queue the recipient has on hold.
-        createdBy: "agent",
-        creationSource: "server",
-      })
-      .pipe(Effect.option);
-    if (Option.isSome(sent)) {
-      counts[sent.value.dispatch.replayed ? "wake-repeated" : "wake-accepted"] += 1;
-    } else {
-      const final =
-        (yield* threads.hasReceipt(commandId)) && !(yield* threads.hasAcceptedReceipt(commandId));
-      counts[final ? "wake-refused-for-good" : "wake-failed"] += 1;
+    const text = wakeText(wake, options.limbaseCommand);
+    for (let attempt = 1; ; attempt += 1) {
+      const sent = yield* threads
+        .sendToThread({
+          ...recipient,
+          commandId: CommandId.make(`command:${key}${attempt === 1 ? "" : `:${attempt}`}`),
+          messageId: MessageId.make(`message:${key}`),
+          text,
+          attachments: [],
+          mode: "auto",
+          // Not the user's own send, which from a client would release a queue on hold.
+          createdBy: "agent",
+          creationSource: "server",
+        })
+        .pipe(
+          Effect.asSome,
+          Effect.catch((cause) =>
+            Effect.succeed(
+              cause._tag === "OrchestratorCommandPreviouslyRejectedError"
+                ? ("refused-before" as const)
+                : Option.none(),
+            ),
+          ),
+        );
+      if (sent === "refused-before") continue;
+      if (Option.isNone(sent)) counts["wake-failed"] += 1;
+      else counts[sent.value.dispatch.replayed ? "wake-repeated" : "wake-accepted"] += 1;
+      return sent;
     }
-    return sent;
   });
 
   // Limbase's own limit on a judgment is 10 seconds. One more try covers an answer lost on the
@@ -375,27 +384,39 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
   const readThread = (threadId: ThreadId) =>
     threads.getThreadRecords(threadId, []).pipe(
       Effect.map(({ thread }) => thread),
+      // An archive drops the guest link, so an archived thread no longer says whether it had one.
+      Effect.filterOrFail((thread) => thread.archivedAt === null && thread.deletedAt === null),
       Effect.option,
     );
-  // As `GuestShareDecider.ts` has it: a link that ran out stays on the thread and opens nothing.
-  const isShared = Effect.fnUntraced(function* ({ guestShare }: OrchestrationV2AppThread) {
-    if (guestShare == null) return false;
-    return !(DateTime.toEpochMillis(yield* DateTime.now) >= Date.parse(guestShare.expiresAt));
-  });
-  /** The recipient, or why neither thread's text or locator may go anywhere now. */
-  const openRoute = Effect.fnUntraced(function* (sourceThreadId: ThreadId) {
-    const source = yield* readThread(sourceThreadId);
+  /** As `GuestShareDecider.ts` has it: a link that ran out stays on the thread and opens nothing. */
+  const isSharedAt = ({ guestShare }: OrchestrationV2AppThread, at: DateTime.Utc) =>
+    guestShare != null && !(DateTime.toEpochMillis(at) >= Date.parse(guestShare.expiresAt));
+  /** Whether a guest link was opened or closed since the send. True when that cannot be read. */
+  const linkChangedSince = ({ command: { threadId }, sequence }: AcceptedSend) =>
+    threads.getThreadEventSequence(threadId).pipe(
+      Effect.flatMap((throughSequence) =>
+        threads
+          .streamStoredEventsFrom({
+            threadId,
+            afterSequence: sequence,
+            throughSequence,
+            eventType: "thread.guest-share-updated",
+          })
+          .pipe(Stream.runHead),
+      ),
+      Effect.map(Option.isSome),
+      Effect.orElseSucceed(() => true),
+    );
+  /** The recipient, or why neither the send nor a locator may go anywhere now. */
+  const openRoute = Effect.fnUntraced(function* (accepted: AcceptedSend) {
+    const source = yield* readThread(accepted.command.threadId);
     if (Option.isNone(source)) return "no-source" as const;
-    if (yield* isShared(source.value)) return "source-shared" as const;
-    const recipient = yield* readThread(recipientThreadId);
-    if (
-      Option.isNone(recipient) ||
-      recipient.value.archivedAt !== null ||
-      recipient.value.deletedAt !== null
-    ) {
-      return "no-recipient" as const;
+    if (isSharedAt(source.value, accepted.createdAt) || (yield* linkChangedSince(accepted))) {
+      return "source-shared" as const;
     }
-    if (yield* isShared(recipient.value)) return "recipient-shared" as const;
+    const recipient = yield* readThread(recipientThreadId);
+    if (Option.isNone(recipient)) return "no-recipient" as const;
+    if (isSharedAt(recipient.value, yield* DateTime.now)) return "recipient-shared" as const;
     return { projectId: recipient.value.projectId, threadId: recipientThreadId };
   });
 
@@ -417,7 +438,7 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
     ) {
       return "no-recipient" as const;
     }
-    const route = yield* openRoute(source);
+    const route = yield* openRoute(accepted);
     if (typeof route === "string") return route;
     const send = readSend(accepted);
     if (typeof send === "string") return send;
@@ -430,7 +451,7 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
     if (wake.sourceThreadId !== source) return "wake-refused" as const;
     // A judgment takes seconds, and either thread can be shared meanwhile. The wake stays open at
     // Limbase, so a later send brings it back.
-    const recipient = yield* openRoute(source);
+    const recipient = yield* openRoute(accepted);
     if (typeof recipient === "string") return recipient;
     yield* deliver(wake, recipient);
     return undefined;
