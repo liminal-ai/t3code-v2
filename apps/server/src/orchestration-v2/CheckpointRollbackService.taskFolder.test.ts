@@ -17,9 +17,13 @@ import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestratio
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
@@ -65,6 +69,8 @@ interface Options {
 /** What the test supplies before the layer is built; the last commit's events land in `committed`. */
 interface State extends TaskFoldersTestState {
   readonly committed: Array<OrchestrationV2DomainEvent>;
+  /** The server dies as soon as a command's events are committed. */
+  diesAfterCommit?: boolean;
 }
 
 const layerFor = (state: State) => {
@@ -137,8 +143,9 @@ const layerFor = (state: State) => {
         commitCommand: (input) =>
           realSink.commitCommand(input).pipe(
             Effect.tap(() =>
-              Effect.sync(() => {
+              Effect.suspend(() => {
                 committed.splice(0, committed.length, ...input.events);
+                return state.diesAfterCommit === true ? Effect.interrupt : Effect.void;
               }),
             ),
           ),
@@ -365,13 +372,16 @@ const taskFolderThread = Effect.fn(function* (state: State, options: Options) {
         completedAt: now,
       },
     });
-    yield* checkpoints
-      .captureBaseline({
-        scope: rootScope,
-        ordinalWithinScope: ordinal - 1,
-        thread: { projectId, worktreePath },
-      })
-      .pipe(Effect.orDie);
+    yield* (
+      checkpoints
+        .captureBaseline({
+          scope: rootScope,
+          ordinalWithinScope: ordinal - 1,
+          thread: { projectId, worktreePath },
+        })
+        // As a run does, which starts without the baseline it could not take.
+        .pipe(Effect.catch((cause) => Effect.logWarning("baseline capture failed", { cause })))
+    );
     yield* edits;
     yield* capture.execute({ threadId, runId, scopeId: rootScope.id }).pipe(Effect.orDie);
     const scopes = yield* recordedScopes;
@@ -414,6 +424,23 @@ const taskFolderThread = Effect.fn(function* (state: State, options: Options) {
       ...(requestId === undefined ? {} : { requestId }),
     });
   });
+  /** The server dies between a rewind's commit and its cleanup, then runs its effect again. */
+  const rewindAcrossRestart = Effect.fnUntraced(function* (
+    ordinal: number,
+    requestId: CommandId,
+    beforeReplay: Effect.Effect<
+      unknown,
+      never,
+      ChildProcessSpawner.ChildProcessSpawner
+    > = Effect.void,
+  ) {
+    state.diesAfterCommit = true;
+    const died = yield* Effect.exit(rewind(ordinal, requestId));
+    state.diesAfterCommit = false;
+    assert.isTrue(Exit.hasInterrupts(died));
+    yield* beforeReplay;
+    yield* rewind(ordinal, requestId);
+  });
   /** Run statuses by ordinal, and each folder's checkpoint statuses by ordinal. */
   const recorded = Effect.gen(function* () {
     const { runs, checkpoints: all } = yield* records;
@@ -438,11 +465,38 @@ const taskFolderThread = Effect.fn(function* (state: State, options: Options) {
     taskFolder,
     turn,
     rewind,
+    rewindAcrossRestart,
     recorded,
     records,
     apply,
   };
 });
+
+/** Leaves what a Git killed while it deletes refs leaves: the refs, and a lock on each. */
+const killGitWhileItDeletes = Effect.fnUntraced(
+  function* (cwd: string, ref: string) {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const git = yield* spawner.spawn(
+      ChildProcess.make("git", ["update-ref", "--stdin"], {
+        cwd,
+        extendEnv: true,
+        stdin: Stream.concat(
+          Stream.make(new TextEncoder().encode(`start\ndelete ${ref}\nprepare\n`)),
+          Stream.never,
+        ),
+      }),
+    );
+    yield* git.stdout.pipe(
+      Stream.decodeText(),
+      Stream.splitLines,
+      Stream.takeUntil((line) => line === "prepare: ok"),
+      Stream.runDrain,
+    );
+    yield* git.kill({ killSignal: "SIGKILL" });
+  },
+  Effect.scoped,
+  Effect.orDie,
+);
 
 const withThread = <A, E>(
   options: Options,
@@ -744,6 +798,174 @@ it.live("a rewind marks a linked project folder's discarded root checkpoints sta
         2: "stale",
         3: "stale",
       });
+    }),
+  ),
+);
+
+it.live("a rewind cut short by a restart leaves nothing it discarded for the next turn", () =>
+  withThread({ projectIsRepository: true }, (thread) =>
+    Effect.gen(function* () {
+      const { path, folders, write, read } = thread;
+      const web = path.join(folders.web, "a.txt");
+      yield* thread.turn(1, write(path.join(folders.api, "a.txt"), "1"));
+      yield* thread.turn(2, write(path.join(folders.api, "a.txt"), "2"));
+      yield* thread.turn(
+        3,
+        Effect.all([write(web, "3"), write(path.join(folders.shop, "b.txt"), "3")]),
+      );
+
+      yield* thread.rewindAcrossRestart(1, CommandId.make("command:rewind:cut-short"));
+
+      // The next run's baseline has the ordinal of the last run the rewind discarded.
+      const listed = yield* thread.turn(4, write(web, "4"));
+      yield* thread.rewind(1, CommandId.make("command:rewind:later"));
+      assert.deepEqual(
+        { listed, web: yield* read(web) },
+        { listed: { shop: [], web: ["a.txt"] }, web: null },
+      );
+    }),
+  ),
+);
+
+it.live("a rewind that runs again after a later turn started keeps that turn's baseline", () =>
+  withThread({ projectIsRepository: true }, (thread) =>
+    Effect.gen(function* () {
+      const { path, folders, write, read } = thread;
+      const web = path.join(folders.web, "a.txt");
+      const shop = path.join(folders.shop, "a.txt");
+      yield* thread.turn(1, Effect.all([write(web, "1"), write(shop, "1")]));
+      yield* thread.turn(2, Effect.all([write(web, "2"), write(shop, "2")]));
+      const first = CommandId.make("command:rewind:replayed-late");
+      yield* thread.rewind(1, first);
+      const refs = (cwd: string) =>
+        thread.run(cwd, "for-each-ref", "--format=%(refname) %(objectname)", "refs/t3");
+      // Its baseline is at ordinal 2, which the rewind discarded.
+      yield* thread.turn(3, Effect.all([write(web, "3"), write(shop, "3")]));
+      const kept = yield* Effect.all([refs(folders.web), refs(folders.shop)]);
+
+      yield* thread.rewind(1, first);
+
+      assert.deepEqual(yield* Effect.all([refs(folders.web), refs(folders.shop)]), kept);
+      assert.deepEqual(yield* Effect.all([read(web), read(shop)]), ["3", "3"]);
+    }),
+  ),
+);
+
+it.live("a rewind that runs again leaves an older rewind's reused snapshots alone", () =>
+  withThread({ projectIsRepository: true }, (thread) =>
+    Effect.gen(function* () {
+      const { path, folders, write } = thread;
+      const shop = path.join(folders.shop, "a.txt");
+      for (const ordinal of [1, 2, 3, 4]) yield* thread.turn(ordinal, write(shop, `${ordinal}`));
+      // Run 2 was discarded once. Its record is stale, and run 3's baseline has taken its ref.
+      const { checkpoints, checkpointScopes } = yield* thread.records;
+      const root = checkpointScopes.find((scope) => scope.label === undefined)!;
+      const second = checkpoints.find(
+        (checkpoint) => checkpoint.scopeId === root.id && checkpoint.ordinalWithinScope === 2,
+      )!;
+      yield* thread.apply({
+        type: "checkpoint.captured",
+        nodeId: second.nodeId,
+        payload: { ...second, status: "stale" },
+      });
+      const snapshot = thread.run(folders.shop, "rev-parse", second.ref);
+      const before = yield* snapshot;
+
+      yield* thread.rewindAcrossRestart(3, CommandId.make("command:rewind:to-3"));
+
+      assert.equal(yield* snapshot, before);
+    }),
+  ),
+);
+
+it.live.each([
+  { lock: "is still there", listed: [], web: "4", unrestored: ["web"] },
+  { lock: "is gone by then", listed: ["a.txt"], web: null, unrestored: undefined },
+])("a snapshot Git could not drop is never the next turn's start: its lock $lock", (expected) =>
+  withThread({ projectIsRepository: true }, (thread) =>
+    Effect.gen(function* () {
+      const { path, fileSystem, folders, write, read } = thread;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const web = path.join(folders.web, "a.txt");
+      const shop = path.join(folders.shop, "b.txt");
+      yield* thread.turn(1, write(path.join(folders.api, "a.txt"), "1"));
+      yield* thread.turn(2, write(path.join(folders.api, "a.txt"), "2"));
+      yield* thread.turn(3, Effect.all([write(web, "3"), write(shop, "3")]));
+      const { checkpoints, checkpointScopes } = yield* thread.records;
+      const locks = yield* Effect.forEach([folders.web, folders.shop], (cwd) =>
+        Effect.gen(function* () {
+          const label = cwd === folders.web ? "web" : undefined;
+          const scope = checkpointScopes.find((candidate) => candidate.label === label)!;
+          const { ref } = checkpoints.find(
+            (checkpoint) => checkpoint.scopeId === scope.id && checkpoint.ordinalWithinScope === 3,
+          )!;
+          const lock = yield* thread.run(cwd, "rev-parse", "--git-path", `${ref}.lock`);
+          return { cwd, ref, file: path.resolve(cwd, lock) };
+        }),
+      );
+
+      yield* thread.rewindAcrossRestart(
+        1,
+        CommandId.make("command:rewind:git-killed"),
+        Effect.forEach(locks, ({ cwd, ref }) => killGitWhileItDeletes(cwd, ref)),
+      );
+
+      // The locks are not T3's to break.
+      for (const { file } of locks) assert.isTrue(yield* fileSystem.exists(file));
+      if (expected.unrestored === undefined) {
+        for (const { file } of locks) yield* fileSystem.remove(file);
+      }
+      const listed = yield* thread.turn(4, write(web, "4"));
+      yield* thread.rewind(1, CommandId.make("command:rewind:later"));
+      const { rollbackUnrestored } = yield* store.getThread(threadId);
+      assert.deepEqual(
+        {
+          listed,
+          web: yield* read(web),
+          shop: yield* read(shop),
+          unrestored: rollbackUnrestored?.repositories,
+        },
+        {
+          listed: { shop: [], web: expected.listed },
+          web: expected.web,
+          shop: null,
+          unrestored: expected.unrestored,
+        },
+      );
+    }),
+  ),
+);
+
+it.live("a lock left on the recovery snapshot does not stop later rewinds", () =>
+  withThread({ projectIsRepository: true }, (thread) =>
+    Effect.gen(function* () {
+      const { path, folders, write, read } = thread;
+      const file = path.join(folders.shop, "a.txt");
+      yield* thread.turn(1, write(file, "1"));
+      yield* thread.turn(2, write(file, "2"));
+      const { checkpoints, checkpointScopes } = yield* thread.records;
+      const root = checkpointScopes.find((scope) => scope.label === undefined)!;
+      const { ref } = checkpoints.find((checkpoint) => checkpoint.scopeId === root.id)!;
+      const recovery = ref.replace(/ordinal\/\d+$/, "pre-rewind");
+      // What a server killed while it drops the snapshot of an earlier rewind leaves.
+      yield* thread.run(folders.shop, "update-ref", recovery, "HEAD");
+      yield* write(
+        path.resolve(
+          folders.shop,
+          yield* thread.run(folders.shop, "rev-parse", "--git-path", `${recovery}.lock`),
+        ),
+        "",
+      );
+
+      yield* thread.rewind(1, CommandId.make("command:rewind:locked-first"));
+      yield* thread.turn(3, write(file, "3"));
+      yield* thread.rewind(1, CommandId.make("command:rewind:locked-second"));
+
+      assert.equal(yield* read(file), "1");
+      assert.equal(
+        yield* thread.run(folders.shop, "for-each-ref", "--format=%(refname)", `${recovery}*`),
+        recovery,
+      );
     }),
   ),
 );

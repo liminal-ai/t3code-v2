@@ -67,6 +67,8 @@ export interface ListAuthoredPathsInput {
 export interface DeleteCheckpointRefsInput {
   readonly cwd: string;
   readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
+  /** As in `VcsDeleteCheckpointRefsInput`. */
+  readonly markUndeleted?: true;
 }
 
 export class CheckpointStore extends Context.Service<

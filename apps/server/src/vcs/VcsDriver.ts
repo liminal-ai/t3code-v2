@@ -93,6 +93,11 @@ export interface VcsListAuthoredPathsInput {
 export interface VcsDeleteCheckpointRefsInput {
   readonly cwd: string;
   readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
+  /**
+   * For the snapshots of discarded runs: a ref Git cannot delete reads as deleted from now on.
+   * Without it such a ref still counts, because a recovery snapshot can be a folder's only copy.
+   */
+  readonly markUndeleted?: true;
 }
 
 export interface VcsCheckpointOps {
