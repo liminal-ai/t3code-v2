@@ -190,9 +190,14 @@ const createThreads = Effect.fn(function* () {
   return threads;
 });
 
-/** Lets the server's own fibers run until `done`, without moving the test clock. */
+/** Lets the server's own fibers run until `done`. Fails after five real seconds. */
 const untilEffect = <E, R>(done: Effect.Effect<boolean, E, R>) =>
-  Effect.yieldNow.pipe(Effect.andThen(done), Effect.repeat({ until: (value) => value }));
+  Effect.yieldNow.pipe(
+    Effect.andThen(done),
+    Effect.repeat({ until: (value) => value }),
+    Effect.timeout("5 seconds"),
+    TestClock.withLive,
+  );
 const until = (done: () => boolean) => untilEffect(Effect.sync(done));
 
 const start = Effect.fn(function* (
