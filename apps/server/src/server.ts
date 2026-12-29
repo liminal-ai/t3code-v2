@@ -21,6 +21,7 @@ import * as BoatService from "./fork/boat/BoatService.ts";
 import * as ForkSettings from "./fork/ForkSettings.ts";
 import * as HeldQueueResumer from "./fork/HeldQueueResumer.ts";
 import * as DelegatedRequestTimeout from "./fork/DelegatedRequestTimeout.ts";
+import * as DirectSendSignalSetup from "./fork/DirectSendSignalSetup.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
 // Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
@@ -856,6 +857,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ).pipe(Layer.provide(DelegatedTaskQuestionReactor.layer), Layer.provide(ProjectionStoreV2.layer)),
   HeldQueueResumer.layerStart,
   DelegatedRequestTimeout.layerStart,
+  DirectSendSignalSetup.layer,
   AgentCatchUpService.layerStarted,
   Layer.effectDiscard(
     Effect.gen(function* () {

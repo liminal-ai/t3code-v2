@@ -520,24 +520,30 @@ describe("the wake", () => {
       assert.lengthOf(messages, 1);
       assert.equal(
         messages[0]!.text,
-        DirectSendSignal.wakeText({
-          episodeId: episode(1),
-          sourceThreadId: source,
-          messageId: MessageId.make("m1"),
-          sentAt: first!.sentAt,
-        }),
+        DirectSendSignal.wakeText(
+          {
+            episodeId: episode(1),
+            sourceThreadId: source,
+            messageId: MessageId.make("m1"),
+            sentAt: first!.sentAt,
+          },
+          "limbase",
+        ),
       );
       assert.lengthOf((yield* read(elsewhere)).messages, 0);
     }).pipe(Effect.provide(makeLayer()));
   });
 
   it("tells the reader where to look, what cannot be known, and the one mark to make", () => {
-    const text = DirectSendSignal.wakeText({
-      episodeId: episode(1),
-      sourceThreadId: source,
-      messageId: MessageId.make("m1"),
-      sentAt: "2026-12-29T20:00:00.000Z",
-    });
+    const text = DirectSendSignal.wakeText(
+      {
+        episodeId: episode(1),
+        sourceThreadId: source,
+        messageId: MessageId.make("m1"),
+        sentAt: "2026-12-29T20:00:00.000Z",
+      },
+      "limbase",
+    );
     for (const part of [
       "The user did not send this.",
       `Episode: ${episode(1)}\nThread: thread:source\nMessage: m1\nSent: 2026-12-29T20:00:00.000Z\n`,

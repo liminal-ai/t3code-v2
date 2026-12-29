@@ -5,8 +5,8 @@ import * as NodeFS from "node:fs";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Undici from "undici";
 
+import { loadUndici } from "../outboundHttp.ts";
 import * as DirectSendSignal from "./DirectSendSignal.ts";
 
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -14,7 +14,7 @@ const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unkno
 export const SIGNATURE_HEADER = "x-limbase-signal-signature";
 
 /** The key in `file`, or undefined unless it is this user's own private file in Limbase's format. */
-const readSigningKey = (file: string): Buffer | undefined => {
+export const readSigningKey = (file: string): Buffer | undefined => {
   const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = NodeFS.constants;
   let fd: number | undefined;
   try {
@@ -46,14 +46,15 @@ export const socketClient = Effect.fn("DirectSendSignalClient.socketClient")(fun
     const off = Effect.fail(new DirectSendSignal.LimbaseUnavailable());
     return { scope: off, submit: () => off } satisfies DirectSendSignal.SignalClient;
   }
+  const undici = loadUndici();
   const dispatcher = yield* Effect.acquireRelease(
-    Effect.sync(() => new Undici.Agent({ connect: { socketPath } })),
+    Effect.sync(() => new undici.Agent({ connect: { socketPath } })),
     (agent) => Effect.promise(() => agent.destroy()),
   );
   const call = (method: "GET" | "POST", path: string, body?: Buffer) =>
     Effect.tryPromise({
       try: async (signal) => {
-        const response = await Undici.request(`http://limbase/dissatisfaction/${path}`, {
+        const response = await undici.request(`http://limbase/dissatisfaction/${path}`, {
           dispatcher,
           method,
           signal,

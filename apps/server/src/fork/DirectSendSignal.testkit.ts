@@ -227,30 +227,13 @@ export const observer = {
     ),
 };
 
-/** The web and mobile clients' own send, over the server's real command handler. */
-export const connect = Effect.fn(function* (
-  observe: DirectSendSignal.ObserveDirectSend,
-  surface: ClientSurface | undefined,
-) {
-  const client = yield* RpcTest.makeClient(Ws.OrchestrationDispatchWsRpcGroup).pipe(
-    Effect.provide(
-      Ws.layerOrchestrationDispatchWsRpc({
-        currentSession: {
-          sessionId: AuthSessionId.make("session:test"),
-          subject: "one-time-token",
-          method: "browser-session-cookie",
-          scopes: [AuthOrchestrationOperateScope],
-        },
-        clientAnalyticsProps: surface === undefined ? {} : { surface },
-      }).pipe(
-        Layer.provide(Layer.succeed(DirectSendSignal.DirectSendObserver, observe)),
-        Layer.merge(RpcAuthorization.layer([AuthOrchestrationOperateScope])),
-        Layer.merge(
-          RpcInstrumentation.makeRpcInstrumentationLayer({ userAgent: undefined, surface }),
-        ),
-      ),
-    ),
-  );
+type DispatchClient = Pick<
+  RpcSession.RpcSession["client"],
+  typeof ORCHESTRATION_V2_WS_METHODS.dispatchCommand
+>;
+
+/** The web and mobile clients' own send, over a connection of either kind. */
+export const sendsOver = Effect.fn(function* (client: DispatchClient) {
   const session = { client } as unknown as RpcSession.RpcSession;
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
     target: new PrimaryConnectionTarget({
@@ -280,6 +263,33 @@ export const connect = Effect.fn(function* (
       ...input,
     }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
   return { send, dispatch: client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand] };
+});
+
+/** The clients' own send, over the server's real command handler. */
+export const connect = Effect.fn(function* (
+  observe: DirectSendSignal.ObserveDirectSend,
+  surface: ClientSurface | undefined,
+) {
+  const client = yield* RpcTest.makeClient(Ws.OrchestrationDispatchWsRpcGroup).pipe(
+    Effect.provide(
+      Ws.layerOrchestrationDispatchWsRpc({
+        currentSession: {
+          sessionId: AuthSessionId.make("session:test"),
+          subject: "one-time-token",
+          method: "browser-session-cookie",
+          scopes: [AuthOrchestrationOperateScope],
+        },
+        clientAnalyticsProps: surface === undefined ? {} : { surface },
+      }).pipe(
+        Layer.provide(Layer.succeed(DirectSendSignal.DirectSendObserver, observe)),
+        Layer.merge(RpcAuthorization.layer([AuthOrchestrationOperateScope])),
+        Layer.merge(
+          RpcInstrumentation.makeRpcInstrumentationLayer({ userAgent: undefined, surface }),
+        ),
+      ),
+    ),
+  );
+  return yield* sendsOver(client);
 });
 
 export const createThreads = Effect.fn(function* () {
@@ -333,6 +343,7 @@ export const start = Effect.fn(function* (
   const signal = yield* DirectSendSignal.make({
     client,
     recipientThreadId: recipient,
+    limbaseCommand: "limbase",
     ...(capacity === undefined ? {} : { capacity }),
   });
   const read = (threadId: ThreadId) => threads.getThreadProjection(threadId);

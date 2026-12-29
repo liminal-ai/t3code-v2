@@ -21,12 +21,13 @@ import * as Schema from "effect/Schema";
 
 import type { OrchestratorV2DispatchResult } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { forkParked } from "../serverActivation.ts";
 import { holdsLikelySecret } from "./likelySecret.ts";
 
 /**
  * Submits a message sent from an interactive client, on a thread Limbase has opted in, to
- * Limbase, which may answer with one wake for its one observer thread (LH-424). Nothing installs
- * this yet, so it is off everywhere.
+ * Limbase, which may answer with one wake for its one observer thread (LH-424). It is off unless
+ * `DirectSendSignalSetup.ts` finds the server set up for it.
  *
  * "Interactive client" is what the client says of itself. It does not prove a person typed.
  */
@@ -54,7 +55,7 @@ export interface DirectSend {
 // These ids reach another agent's prompt and a command line in it, so they hold no spaces, line
 // breaks or markup, and cannot start like a flag.
 const PlainId = Schema.String.check(Schema.isPattern(/^\w[\w:%.~-]{0,1023}$/));
-const isPlainId = Schema.is(PlainId);
+export const isPlainId = Schema.is(PlainId);
 
 /** The message that first crossed the threshold, frozen by Limbase under one episode id. */
 export const Wake = Schema.Struct({
@@ -236,7 +237,7 @@ export type ObserveDirectSend = (
   surface: unknown,
 ) => Effect.Effect<void>;
 
-/** Called after each accepted client command. Off unless a server provides one. */
+/** Called after each accepted client command. Off unless the server is set up for it. */
 export const DirectSendObserver = Context.Reference<ObserveDirectSend>(
   "t3/fork/DirectSendSignal/DirectSendObserver",
   { defaultValue: () => () => Effect.void },
@@ -248,7 +249,10 @@ export interface Recipient {
 }
 
 /** The whole notice: fixed words and the locator, nothing of the message. */
-export const wakeText = ({ episodeId, sourceThreadId, messageId, sentAt }: Wake) =>
+export const wakeText = (
+  { episodeId, sourceThreadId, messageId, sentAt }: Wake,
+  limbaseCommand: string,
+) =>
   `Automated notice from T3 Code. The user did not send this.
 
 Limbase flagged a message in another thread as possible dissatisfaction with how the work is being handled. That is a reason to read it, not a finding.
@@ -269,7 +273,7 @@ A changed or missing message leaves this unresolved. It doesn't make it a false 
 
 Once you have assessed this one, run exactly:
 
-limbase signal handled ${episodeId} --thread ${sourceThreadId} --through ${messageId}
+${limbaseCommand} signal handled ${episodeId} --thread ${sourceThreadId} --through ${messageId}
 
 It marks this one signal only. If it prints another wake, look that one up the same way. Exit code 2 means nothing was marked.`;
 
@@ -277,6 +281,8 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
   readonly client: SignalClient;
   /** The one thread this server lets Limbase wake. Limbase naming any other turns this off. */
   readonly recipientThreadId: ThreadId;
+  /** How the recipient's shell runs Limbase's CLI. It comes from the server's own setup. */
+  readonly limbaseCommand: string;
   readonly capacity?: number;
 }) {
   const { client, recipientThreadId } = options;
@@ -325,7 +331,7 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
         ...recipient,
         commandId,
         messageId: MessageId.make(`message:${key}`),
-        text: wakeText(wake),
+        text: wakeText(wake, options.limbaseCommand),
         attachments: [],
         mode: "auto",
         // Not "user": a user's send would release a queue the recipient has on hold.
@@ -399,7 +405,7 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
       if (outcome !== undefined) counts[outcome] += 1;
     }),
     Effect.forever,
-    Effect.forkScoped,
+    forkParked,
   );
 
   const observe: ObserveDirectSend = (command, result, surface) =>
