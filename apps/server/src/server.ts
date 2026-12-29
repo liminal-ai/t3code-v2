@@ -22,6 +22,7 @@ import * as ForkSettings from "./fork/ForkSettings.ts";
 import * as HeldQueueResumer from "./fork/HeldQueueResumer.ts";
 import * as DelegatedRequestTimeout from "./fork/DelegatedRequestTimeout.ts";
 import * as DirectSendSignalSetup from "./fork/DirectSendSignalSetup.ts";
+import * as ProviderRefusalAlert from "./fork/ProviderRefusalAlert.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
 // Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
@@ -858,6 +859,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   HeldQueueResumer.layerStart,
   DelegatedRequestTimeout.layerStart,
   DirectSendSignalSetup.layer,
+  ProviderRefusalAlert.layerStart,
   AgentCatchUpService.layerStarted,
   Layer.effectDiscard(
     Effect.gen(function* () {
