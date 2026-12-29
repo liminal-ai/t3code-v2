@@ -151,12 +151,11 @@ change a thread's bounds for good, change them in the details panel or on the in
   `limbase thread show <th id>` prints that thread's alias once its first message is sent. The alias
   `claude:<provider thread id>` keeps naming the Limbase thread that the T3 thread began on.
 - **A thread that fails with `AliasBoundToOtherThread`.** An earlier T3 Code release could not go on
-  after an edit of the first message: every message failed with `limbase: stopped at capture: the
-  thread did not open: AliasBoundToOtherThread`. Edit the first message again to start over on a new
-  Limbase thread. Nothing is lost when no message was answered since the first edit, because the
-  Limbase thread that edit made is empty. When messages were answered since then, as when T3 Code was
-  rolled back to such a release, editing the first message is a new reset: those turns stay in
-  Limbase, but the T3 thread no longer has them.
+  after an edit of the first message: every message fails with `limbase: stopped at capture: the
+  thread did not open: AliasBoundToOtherThread`. This release does not mend such a thread by itself.
+  When no message was answered since that edit, edit the first message again. Nothing is lost. When
+  some were, as when T3 Code was rolled back to such a release, move the thread to a new Limbase
+  thread as described under **Go on after a rollback**.
 - **An edit that Limbase cannot make.** The run fails with `limbase: stopped at`, the reason, and
   a sentence that says what to do. Every message you send fails the same way until you edit again.
   `rollback refused: anchor` and `overBound` (more than 1,001 turns after the edited message) say
@@ -167,6 +166,41 @@ change a thread's bounds for good, change them in the details panel or on the in
   the stopped turn natively instead.
 - **Restarts.** After a restart of T3 Code, or after the 30-minute idle release, the thread goes on
   from the view that Limbase last installed, under the same Claude session.
+
+## Go on after a rollback
+
+Rolling T3 Code back to a release that fails with `AliasBoundToOtherThread` stops each thread whose
+first message was edited and that is then sent a message. It still fails after you upgrade again. To
+keep its turns, give it a new Limbase thread. `MEMBASE_HOME` is the **Limbase home** of the thread's
+instance.
+
+1. Run `t3 thread show <thread>`. Note the instance, which is the part before `/` on the second line,
+   and the Limbase thread, which is where the older history stays.
+2. Run `MEMBASE_HOME=<Limbase home> limbase thread create`. It prints the id of an empty Limbase thread.
+3. Run `t3 thread export-manifest <thread>`. Note `lastRunOrdinal` and `historyDigest`.
+4. Bind the thread. When more than one Claude instance has a Limbase home, add
+   `--provider <instance>` with the instance from step 1.
+
+   ```bash
+   t3 thread limbase-bind <thread> --limbase-thread-id <new th id> --session-id <new UUID> \
+     --if-last-run <lastRunOrdinal> --if-history <historyDigest>
+   ```
+
+5. Send a message. T3 Code gives the agent the thread's own history as text, once.
+
+The agent gets every answered turn, and what a failed run did before it failed. It does not get a
+message that no model worked on, so send those again if you still want them. Turns that an edit
+removed stay removed.
+
+The text has a size limit. On a long thread it keeps your first message and the newest conversation,
+and leaves out older items, tool activity first. It says how many it left out and names the latest of
+them. Attached files are not sent again.
+
+Nothing is deleted. The whole conversation stays in the T3 Code timeline, where the agent can read
+left-out items with its `t3_thread_read` tool. The earlier Limbase threads stay as they were:
+`limbase thread show <th id>` still opens the one from step 1. Bind to a new Limbase thread, not to
+that one: Limbase can hold turns twice there, or turns that an edit removed, and would give them to
+the agent again.
 
 ## Known costs
 
