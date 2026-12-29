@@ -1146,6 +1146,19 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       ...(env !== undefined ? { env } : {}),
     }).pipe(Effect.map((result) => result.exitCode === 0));
 
+  // Git cannot delete a ref while a lock is on it, and a Git that was killed leaves its locks for
+  // good. T3 breaks no lock. It names the commit here instead, and reads the ref as deleted for as
+  // long as it still holds that commit.
+  const discardedCheckpointRef = (checkpointRef: string) => `${checkpointRef}-discarded`;
+
+  const isDiscardedCheckpoint = (cwd: string, checkpointRef: string, commit: string) =>
+    execute({
+      operation: "GitVcsDriver.checkpoints.isDiscardedCheckpoint",
+      cwd,
+      args: ["rev-parse", "--verify", "--quiet", discardedCheckpointRef(checkpointRef)],
+      allowNonZeroExit: true,
+    }).pipe(Effect.map((result) => result.exitCode === 0 && result.stdout.trim() === commit));
+
   const resolveCheckpointCommit = (cwd: string, checkpointRef: string) =>
     execute({
       operation: "GitVcsDriver.checkpoints.resolveCheckpointCommit",
@@ -1172,7 +1185,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           );
         }
         const commit = result.stdout.trim();
-        return Effect.succeed(commit.length > 0 ? commit : null);
+        if (commit.length === 0) return Effect.succeed(null);
+        return Effect.map(isDiscardedCheckpoint(cwd, checkpointRef, commit), (discarded) =>
+          discarded ? null : commit,
+        );
       }),
     );
 
@@ -2796,6 +2812,33 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     }, Effect.scoped),
   };
 
+  const discardCheckpointRef = Effect.fnUntraced(
+    function* (cwd: string, checkpointRef: string) {
+      const commit = yield* resolveCheckpointCommit(cwd, checkpointRef);
+      if (commit === null) return;
+      yield* execute({
+        operation: "GitVcsDriver.checkpoints.discardCheckpointRef",
+        cwd,
+        args: [...durableWrite, "update-ref", discardedCheckpointRef(checkpointRef), commit],
+      });
+      yield* Effect.logWarning("Git could not delete a checkpoint ref; T3 ignores it from now on", {
+        cwd,
+        checkpointRef,
+      });
+    },
+    // The refs after this one still have to go.
+    (effect, cwd, checkpointRef) =>
+      effect.pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Git could not delete a checkpoint ref or mark it discarded", {
+            cwd,
+            checkpointRef,
+            cause,
+          }),
+        ),
+      ),
+  );
+
   const checkpoints: VcsDriver.VcsCheckpointOps = {
     prepareCheckpoint,
     // A kept index that turns out stale costs one more capture, rebuilt as before.
@@ -2961,7 +3004,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         userIndexPath,
         indexConfig,
       });
-      if (!unchanged) return false;
+      if (!unchanged || (yield* isDiscardedCheckpoint(input.cwd, from, commit))) return false;
       // Submodules keep the checkpoint under the same ref, so each has to be unchanged as well.
       const hasSubmodules = yield* fileSystem
         .exists(path.join(topLevel, ".gitmodules"))
@@ -3660,7 +3703,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                   cwd: input.cwd,
                   args: ["update-ref", "-d", checkpointRef],
                   allowNonZeroExit: true,
-                }),
+                }).pipe(
+                  Effect.flatMap((deleted) =>
+                    deleted.exitCode === 0
+                      ? Effect.void
+                      : discardCheckpointRef(input.cwd, checkpointRef),
+                  ),
+                ),
               { discard: true },
             );
           }

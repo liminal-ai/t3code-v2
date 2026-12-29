@@ -21,6 +21,9 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
@@ -369,13 +372,16 @@ const taskFolderThread = Effect.fn(function* (state: State, options: Options) {
         completedAt: now,
       },
     });
-    yield* checkpoints
-      .captureBaseline({
-        scope: rootScope,
-        ordinalWithinScope: ordinal - 1,
-        thread: { projectId, worktreePath },
-      })
-      .pipe(Effect.orDie);
+    yield* (
+      checkpoints
+        .captureBaseline({
+          scope: rootScope,
+          ordinalWithinScope: ordinal - 1,
+          thread: { projectId, worktreePath },
+        })
+        // As a run does, which starts without the baseline it could not take.
+        .pipe(Effect.catch((cause) => Effect.logWarning("baseline capture failed", { cause })))
+    );
     yield* edits;
     yield* capture.execute({ threadId, runId, scopeId: rootScope.id }).pipe(Effect.orDie);
     const scopes = yield* recordedScopes;
@@ -422,7 +428,11 @@ const taskFolderThread = Effect.fn(function* (state: State, options: Options) {
   const rewindAcrossRestart = Effect.fnUntraced(function* (
     ordinal: number,
     requestId: CommandId,
-    beforeReplay: Effect.Effect<unknown> = Effect.void,
+    beforeReplay: Effect.Effect<
+      unknown,
+      never,
+      ChildProcessSpawner.ChildProcessSpawner
+    > = Effect.void,
   ) {
     state.diesAfterCommit = true;
     const died = yield* Effect.exit(rewind(ordinal, requestId));
@@ -461,6 +471,32 @@ const taskFolderThread = Effect.fn(function* (state: State, options: Options) {
     apply,
   };
 });
+
+/** Leaves what a Git killed while it deletes refs leaves: the refs, and a lock on each. */
+const killGitWhileItDeletes = Effect.fnUntraced(
+  function* (cwd: string, ref: string) {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const git = yield* spawner.spawn(
+      ChildProcess.make("git", ["update-ref", "--stdin"], {
+        cwd,
+        extendEnv: true,
+        stdin: Stream.concat(
+          Stream.make(new TextEncoder().encode(`start\ndelete ${ref}\nprepare\n`)),
+          Stream.never,
+        ),
+      }),
+    );
+    yield* git.stdout.pipe(
+      Stream.decodeText(),
+      Stream.splitLines,
+      Stream.takeUntil((line) => line === "prepare: ok"),
+      Stream.runDrain,
+    );
+    yield* git.kill({ killSignal: "SIGKILL" });
+  },
+  Effect.scoped,
+  Effect.orDie,
+);
 
 const withThread = <A, E>(
   options: Options,
@@ -838,6 +874,64 @@ it.live("a rewind that runs again leaves an older rewind's reused snapshots alon
       yield* thread.rewindAcrossRestart(3, CommandId.make("command:rewind:to-3"));
 
       assert.equal(yield* snapshot, before);
+    }),
+  ),
+);
+
+it.live.each([
+  { lock: "is still there", listed: [], web: "4", unrestored: ["web"] },
+  { lock: "is gone by then", listed: ["a.txt"], web: null, unrestored: undefined },
+])("a snapshot Git could not drop is never the next turn's start: its lock $lock", (expected) =>
+  withThread({ projectIsRepository: true }, (thread) =>
+    Effect.gen(function* () {
+      const { path, fileSystem, folders, write, read } = thread;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const web = path.join(folders.web, "a.txt");
+      const shop = path.join(folders.shop, "b.txt");
+      yield* thread.turn(1, write(path.join(folders.api, "a.txt"), "1"));
+      yield* thread.turn(2, write(path.join(folders.api, "a.txt"), "2"));
+      yield* thread.turn(3, Effect.all([write(web, "3"), write(shop, "3")]));
+      const { checkpoints, checkpointScopes } = yield* thread.records;
+      const locks = yield* Effect.forEach([folders.web, folders.shop], (cwd) =>
+        Effect.gen(function* () {
+          const label = cwd === folders.web ? "web" : undefined;
+          const scope = checkpointScopes.find((candidate) => candidate.label === label)!;
+          const { ref } = checkpoints.find(
+            (checkpoint) => checkpoint.scopeId === scope.id && checkpoint.ordinalWithinScope === 3,
+          )!;
+          const lock = yield* thread.run(cwd, "rev-parse", "--git-path", `${ref}.lock`);
+          return { cwd, ref, file: path.resolve(cwd, lock) };
+        }),
+      );
+
+      yield* thread.rewindAcrossRestart(
+        1,
+        CommandId.make("command:rewind:git-killed"),
+        Effect.forEach(locks, ({ cwd, ref }) => killGitWhileItDeletes(cwd, ref)),
+      );
+
+      // The locks are not T3's to break.
+      for (const { file } of locks) assert.isTrue(yield* fileSystem.exists(file));
+      if (expected.unrestored === undefined) {
+        for (const { file } of locks) yield* fileSystem.remove(file);
+      }
+      const listed = yield* thread.turn(4, write(web, "4"));
+      yield* thread.rewind(1, CommandId.make("command:rewind:later"));
+      const { rollbackUnrestored } = yield* store.getThread(threadId);
+      assert.deepEqual(
+        {
+          listed,
+          web: yield* read(web),
+          shop: yield* read(shop),
+          unrestored: rollbackUnrestored?.repositories,
+        },
+        {
+          listed: { shop: [], web: expected.listed },
+          web: expected.web,
+          shop: null,
+          unrestored: expected.unrestored,
+        },
+      );
     }),
   ),
 );
