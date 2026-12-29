@@ -85,9 +85,29 @@ describe("ownText", () => {
           citation("The preview is ready."),
           citation(quote, "> Nobody followed through.\nI still have to chase it."),
         ].join(" "),
-      ),
+      ).text,
       "Two notes.\nThat was last winter.\nAnd this one:\nI still have to chase it.",
     );
+  });
+
+  it("says where each comment is, and only those", () => {
+    const last = "I asked for this twice and I still have to chase it myself, every single day.";
+    const { text, comments } = DirectSendSignal.ownText(
+      [
+        "Feedback:",
+        citation("The first agent words.", "  Fine 🙃 so far.\n\n> pasted\nMostly. "),
+        citation("Uncommented agent words."),
+        citation("More agent words.", "> only a quote"),
+        "And typed after.",
+        citation("The last agent words.", last),
+      ].join("\n"),
+    );
+    assert.equal(text, `Feedback:\nFine 🙃 so far.\nMostly.\nAnd typed after.\n${last}`);
+    assert.deepEqual(
+      comments.map(({ start, end }) => text.slice(start, end)),
+      ["Fine 🙃 so far.\nMostly.", last],
+    );
+    assert.deepEqual(DirectSendSignal.ownText("Nothing quoted.").comments, []);
   });
 
   it.each([
@@ -102,7 +122,7 @@ describe("ownText", () => {
     ],
     ["Hm [Assistant quote](t3-citation://v9/unreadable?text=absurd)", ""],
   ])("reads %j as %j", (raw, own) => {
-    assert.equal(DirectSendSignal.ownText(raw), own);
+    assert.equal(DirectSendSignal.ownText(raw).text, own);
   });
 });
 
@@ -198,6 +218,16 @@ describe("what counts as a direct send", () => {
     ["field this build does not know", { laterField: true } as Partial<Dispatch>],
   ])("refuses a %s", (_, fields) => {
     assert.equal(readDirectSend({ ...typed, ...fields }, committed(), "web"), "special-send");
+  });
+
+  it("sends the comment ranges only when there are comments, and never too many", () => {
+    const send = (text: string) => readDirectSend({ ...typed, text }, committed(), "web");
+    assert.notProperty(send("Typed only."), "comments");
+    assert.deepInclude(send(citation("Agent words.", "Still broken.")), {
+      text: "Still broken.",
+      comments: [{ start: 0, end: 13 }],
+    });
+    assert.equal(send(citation("Agent words.", "No.").repeat(201)), "too-long");
   });
 
   it("refuses an id that could not go into a command line, and text too long to judge", () => {
@@ -490,23 +520,37 @@ describe("the wake", () => {
       assert.lengthOf(messages, 1);
       assert.equal(
         messages[0]!.text,
-        `Automated notice from T3 Code. The user did not send this.
-
-Limbase flagged a message in another thread as possible dissatisfaction with how the work is being handled. That is a reason to read it, not a finding.
-
-Episode: 00000000000000000000000000000001
-Thread: thread:source
-Message: m1
-Sent: ${first!.sentAt}
-
-Read that message and what came before it first. Once you have dealt with it, or decided it needs nothing, run:
-
-limbase signal handled 00000000000000000000000000000001 --thread thread:source --through m1
-
-If you read later messages from the user in that thread, give the last one's id to --through instead. If that exits with code 2, run the command above as written.`,
+        DirectSendSignal.wakeText({
+          episodeId: episode(1),
+          sourceThreadId: source,
+          messageId: MessageId.make("m1"),
+          sentAt: first!.sentAt,
+        }),
       );
       assert.lengthOf((yield* read(elsewhere)).messages, 0);
     }).pipe(Effect.provide(makeLayer()));
+  });
+
+  it("tells the reader where to look, what cannot be known, and the one mark to make", () => {
+    const text = DirectSendSignal.wakeText({
+      episodeId: episode(1),
+      sourceThreadId: source,
+      messageId: MessageId.make("m1"),
+      sentAt: "2026-12-29T20:00:00.000Z",
+    });
+    for (const part of [
+      "The user did not send this.",
+      `Episode: ${episode(1)}\nThread: thread:source\nMessage: m1\nSent: 2026-12-29T20:00:00.000Z\n`,
+      "t3_thread_read",
+      't3_queue with action "list"',
+      "never by its place or wording",
+      "It doesn't make it a false alarm.",
+      `\nlimbase signal handled ${episode(1)} --thread thread:source --through m1\n`,
+      "It marks this one signal only.",
+    ]) {
+      assert.include(text, part);
+    }
+    assert.notInclude(text, "later messages");
   });
 
   it.effect("comes from the second try when the first answer is lost", () => {

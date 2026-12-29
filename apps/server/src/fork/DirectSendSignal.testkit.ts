@@ -16,6 +16,10 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as McpSchema from "effect/ai/McpSchema";
+// oxlint-disable-next-line t3code/no-raw-mcp-registration -- calls the tools McpHttpServer registered and registers none.
+import * as McpServer from "effect/ai/McpServer";
+import * as Schema from "effect/Schema";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
@@ -31,10 +35,13 @@ import {
   startThreadTurn,
 } from "../../../../packages/client-runtime/src/operations/commands.ts";
 import type * as RpcSession from "../../../../packages/client-runtime/src/rpc/session.ts";
+import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../config.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as RpcInstrumentation from "../observability/RpcInstrumentation.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -68,6 +75,15 @@ export const makeAdapter = (
   openSession,
 });
 
+const layerHandlerExtras = Layer.mergeAll(
+  // The orchestrator, its store and the command handler are real. The handler only needs these
+  // two to exist.
+  // oxlint-disable t3code/no-mock-soup-in-tests -- see above
+  Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({ enqueueCommand: (effect) => effect }),
+  Layer.mock(AnalyticsService.AnalyticsService)({ record: () => Effect.succeed(true) }),
+  // oxlint-enable t3code/no-mock-soup-in-tests
+);
+
 export const makeLayer = (adapter = makeAdapter(), runEffectWorker = false) =>
   Layer.mergeAll(
     ProviderReplayHarness.layerWithRegistry(
@@ -75,17 +91,141 @@ export const makeLayer = (adapter = makeAdapter(), runEffectWorker = false) =>
       ProviderAdapterRegistry.layerFromAdapters([adapter]),
       { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker },
     ),
-    // The orchestrator, its store and the command handler are real. The handler only needs these
-    // three to exist.
-    // oxlint-disable t3code/no-mock-soup-in-tests -- see above
+    // oxlint-disable-next-line t3code/no-mock-soup-in-tests -- the handler only needs it to exist.
     Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
-    Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({ enqueueCommand: (effect) => effect }),
-    Layer.mock(AnalyticsService.AnalyticsService)({ record: () => Effect.succeed(true) }),
-    // oxlint-enable t3code/no-mock-soup-in-tests
+    layerHandlerExtras,
     ServerSettings.layerTest(),
     DocumentText.layer,
     ServerConfig.layerTest(process.cwd(), { prefix: "t3-direct-send-signal-" }),
   ).pipe(Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)));
+
+/** The same server with the MCP tools an agent in the recipient thread reads other threads with. */
+export const makeObserverLayer = (adapter: ProviderAdapter.ProviderAdapter["Service"]) =>
+  Layer.mergeAll(McpHttpServer.layerOrchestratorToolkit, McpHttpServer.layerThreadToolkit).pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provideMerge(DocumentText.layer.pipe(Layer.provide(NodeServices.layer))),
+    Layer.provideMerge(layerHandlerExtras),
+    Layer.provideMerge(
+      McpToolkitSupport.makeMcpTestBaseLayer({
+        name: "direct-send-signal-observer",
+        prefix: "t3-direct-send-signal-observer-",
+        adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([adapter]),
+        runEffectWorker: true,
+      }),
+    ),
+  );
+
+const mcpClient = McpSchema.McpServerClient.of({
+  clientId: 1,
+  protocolVersion: "2025-06-18",
+  clientCapabilities: {},
+  clientInfo: { name: "observer", version: "1" },
+  initializePayload: {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "observer", version: "1" },
+  },
+  getClient: Effect.die("unused"),
+});
+
+const callAsRecipient = Effect.fn(function* (name: string, args: Record<string, unknown>) {
+  const server = yield* McpServer.McpServer;
+  const result = yield* server.callTool({ name, arguments: args }).pipe(
+    Effect.provideService(McpInvocationContext.McpInvocationContext, {
+      environmentId: EnvironmentId.make("env-local"),
+      requestNamespace: "observer",
+      thread: {
+        threadId: recipient,
+        providerSessionId: "observer",
+        providerInstanceId: instanceId,
+      },
+      client: undefined,
+      capabilities: new Set(["orchestration" as const]),
+      issuedAt: 0,
+    }),
+    Effect.provideService(McpSchema.McpServerClient, mcpClient),
+  );
+  if (result.isError === true) return yield* Effect.die(new Error(`${name} was refused`));
+  return result.structuredContent;
+});
+
+const ReadPage = Schema.Struct({
+  items: Schema.Array(
+    Schema.Struct({
+      itemId: Schema.String,
+      messageId: Schema.NullOr(Schema.String),
+      type: Schema.String,
+      text: Schema.NullOr(Schema.String),
+      textTruncated: Schema.Boolean,
+      nextTextOffset: Schema.optional(Schema.Number),
+      updatedAt: Schema.String,
+    }),
+  ),
+  earlierPosition: Schema.optional(Schema.Number),
+});
+const QueueEntry = Schema.Struct({
+  queuedRunId: Schema.String,
+  messageId: Schema.String,
+  sentAt: Schema.String,
+  updatedAt: Schema.String,
+  text: Schema.String,
+  truncated: Schema.Boolean,
+});
+const QueuePage = Schema.Struct({
+  items: Schema.Array(QueueEntry),
+  nextCursor: Schema.NullOr(Schema.Number),
+});
+
+/** What the recipient's agent can see of `source`, through its supported tools and nothing else. */
+export const observer = {
+  history: Effect.fn(function* () {
+    const items: Array<(typeof ReadPage.Type)["items"][number]> = [];
+    let beforePosition: number | undefined;
+    do {
+      const page = yield* callAsRecipient("t3_thread_read", {
+        threadId: source,
+        limit: 2,
+        ...(beforePosition === undefined ? {} : { beforePosition }),
+      }).pipe(Effect.flatMap(Schema.decodeUnknownEffect(ReadPage)));
+      items.unshift(...page.items);
+      beforePosition = page.earlierPosition;
+    } while (beforePosition !== undefined);
+    return items;
+  }),
+  wholeText: Effect.fn(function* (itemId: string) {
+    let text = "";
+    let textOffset: number | undefined = 0;
+    while (textOffset !== undefined) {
+      const page: typeof ReadPage.Type = yield* callAsRecipient("t3_thread_read", {
+        threadId: source,
+        itemId,
+        textOffset,
+      }).pipe(Effect.flatMap(Schema.decodeUnknownEffect(ReadPage)));
+      text += page.items[0]?.text ?? "";
+      textOffset = page.items[0]?.nextTextOffset;
+    }
+    return text;
+  }),
+  queue: Effect.fn(function* () {
+    const items: Array<typeof QueueEntry.Type> = [];
+    let cursor: number | null = 0;
+    while (cursor !== null) {
+      const page: typeof QueuePage.Type = yield* callAsRecipient("t3_queue", {
+        action: "list",
+        threadId: source,
+        limit: 1,
+        cursor,
+      }).pipe(Effect.flatMap(Schema.decodeUnknownEffect(QueuePage)));
+      items.push(...page.items);
+      cursor = page.nextCursor;
+    }
+    return items;
+  }),
+  readQueued: (queuedRunId: string) =>
+    callAsRecipient("t3_queue", { action: "read", threadId: source, queuedRunId }).pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(QueueEntry)),
+    ),
+};
 
 /** The web and mobile clients' own send, over the server's real command handler. */
 export const connect = Effect.fn(function* (

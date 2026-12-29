@@ -33,6 +33,12 @@ import { holdsLikelySecret } from "./likelySecret.ts";
 
 type MessageDispatch = Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
 
+/** One comment in `text`, in UTF-16 units. `end` is exclusive. */
+interface CommentRange {
+  readonly start: number;
+  readonly end: number;
+}
+
 export interface DirectSend {
   readonly sourceThreadId: ThreadId;
   readonly messageId: MessageId;
@@ -41,6 +47,8 @@ export interface DirectSend {
   readonly channel: "web" | "mobile";
   /** Only what the sender wrote, comments on quotes included. Never the quotes. */
   readonly text: string;
+  /** In order, and absent when the sender commented on nothing. */
+  readonly comments?: ReadonlyArray<CommentRange>;
 }
 
 // These ids reach another agent's prompt and a command line in it, so they hold no spaces, line
@@ -123,11 +131,19 @@ const FENCED_CODE = /^[ \t]*(`{3,}|~{3,})[\s\S]*?(?:^[ \t]*\1[`~]*[ \t]*$|$(?![\
 const BLOCKQUOTE = /^[ \t]*>.*$/gm;
 const withoutQuotedBlocks = (text: string) => text.replace(FENCED_CODE, "").replace(BLOCKQUOTE, "");
 
+const withoutBlankLines = (text: string) =>
+  text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .join("\n");
+
 /**
- * What the sender wrote: comments stay, and quotes, context chips and pasted blocks go. Callers
+ * What the sender wrote: comments stay, and quotes, context chips and pasted blocks go. Each
+ * comment gets its own lines and its range in `text`, so Limbase can tell it from a paste. Callers
  * cap `raw`, because this runs on the server's one thread.
  */
-export const ownText = (raw: string): string => {
+export const ownText = (raw: string): Pick<DirectSend, "text"> & { comments: CommentRange[] } => {
   const typed = replaceComposerContextReferences(
     withoutQuotedBlocks(
       stripAttachmentOnlyBootstrapPrompt(raw).replace(/^Ultrathink:\s*/i, ""),
@@ -136,25 +152,30 @@ export const ownText = (raw: string): string => {
     () => "",
   );
   let text = "";
+  const comments: CommentRange[] = [];
+  const append = (part: string, isComment: boolean) => {
+    const own = withoutBlankLines(part);
+    if (own === "") return;
+    if (text !== "") text += "\n";
+    if (isComment) comments.push({ start: text.length, end: text.length + own.length });
+    text += own;
+  };
   let cursor = 0;
   for (const { citation, start, end } of collectAssistantCitations(typed)) {
-    text += `${typed.slice(cursor, start)}\n${withoutQuotedBlocks(citation.comment ?? "")}\n`;
+    append(typed.slice(cursor, start), false);
+    append(withoutQuotedBlocks(citation.comment ?? ""), true);
     cursor = end;
   }
-  text += typed.slice(cursor);
+  append(typed.slice(cursor), false);
   // A citation this build cannot read still carries its quote in the link.
-  if (text.includes("t3-citation:")) return "";
-  return text
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "")
-    .join("\n");
+  return text.includes("t3-citation:") ? { text: "", comments: [] } : { text, comments };
 };
 
 // Raw text is longer than what its sender wrote, because a citation link holds its encoded quote.
 const MAX_RAW_CHARS = 120_000;
-/** Limbase judges nothing longer. */
+/** Limbase judges nothing past these. */
 const MAX_OWN_CHARS = 32_000;
+const MAX_COMMENTS = 200;
 
 interface AcceptedSend {
   readonly command: MessageDispatch;
@@ -194,9 +215,9 @@ export const acceptSend = (
 export const readSend = ({ command, channel, createdAt }: AcceptedSend): DirectSend | Skipped => {
   if (command.text.length > MAX_RAW_CHARS) return "too-long";
   if (isSlashCommand(command)) return "special-send";
-  const text = ownText(command.text);
+  const { text, comments } = ownText(command.text);
   if (text === "") return "no-own-text";
-  if (text.length > MAX_OWN_CHARS) return "too-long";
+  if (text.length > MAX_OWN_CHARS || comments.length > MAX_COMMENTS) return "too-long";
   // The whole send stays here, because what is left around a secret can still hold part of it.
   if (holdsLikelySecret(text)) return "likely-secret";
   return {
@@ -205,6 +226,7 @@ export const readSend = ({ command, channel, createdAt }: AcceptedSend): DirectS
     sentAt: DateTime.formatIso(createdAt),
     channel,
     text,
+    ...(comments.length === 0 ? {} : { comments }),
   };
 };
 
@@ -225,7 +247,8 @@ export interface Recipient {
   readonly threadId: ThreadId;
 }
 
-const wakeText = ({ episodeId, sourceThreadId, messageId, sentAt }: Wake) =>
+/** The whole notice: fixed words and the locator, nothing of the message. */
+export const wakeText = ({ episodeId, sourceThreadId, messageId, sentAt }: Wake) =>
   `Automated notice from T3 Code. The user did not send this.
 
 Limbase flagged a message in another thread as possible dissatisfaction with how the work is being handled. That is a reason to read it, not a finding.
@@ -235,11 +258,20 @@ Thread: ${sourceThreadId}
 Message: ${messageId}
 Sent: ${sentAt}
 
-Read that message and what came before it first. Once you have dealt with it, or decided it needs nothing, run:
+Find it by that exact id, never by its place or wording: page back through t3_thread_read for that thread, and if it isn't there, t3_queue with action "list". Read what came before it too.
+
+You see the message as it is now:
+- updatedAt the same as Sent: unchanged.
+- updatedAt later: in t3_queue, it may have been edited. In t3_thread_read, it was edited or only waited in the queue, and you can't tell which.
+- Marked truncated: read the rest first (in t3_queue, action "read" with its queuedRunId).
+- In neither: it was withdrawn or is unavailable. Don't guess which message it was.
+A changed or missing message leaves this unresolved. It doesn't make it a false alarm.
+
+Once you have assessed this one, run exactly:
 
 limbase signal handled ${episodeId} --thread ${sourceThreadId} --through ${messageId}
 
-If you read later messages from the user in that thread, give the last one's id to --through instead. If that exits with code 2, run the command above as written.`;
+It marks this one signal only. If it prints another wake, look that one up the same way. Exit code 2 means nothing was marked.`;
 
 export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
   readonly client: SignalClient;
