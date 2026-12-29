@@ -118,7 +118,7 @@ Pass the seam tests, the feature drives in `.agents/merge-brief.md`, and `releas
 4. Read the report. Reload every open T3 browser tab. A tab keeps the web client it loaded before the restart, and an old client can reject values the new server sends. The report ends with that reminder.
 5. Keep the backup. A release can rewrite data on first start. 3238 compacted 54,269 events, so its backup is the only uncompacted copy.
 
-To roll back, run `t3-v2-cutover <previous release>`, and never point `prod/current` at it by hand. `facts.env` in the run folder names the previous release. A rollback runs the old binary on data the new one may have migrated or compacted. Nobody has tested that for 3238.
+To roll back, run `t3-v2-cutover <previous release name>`, and never point `prod/current` at it by hand. `previous_release` in the run folder's `facts.env` holds `releases/<name>`. Pass only `<name>`, without the leading `releases/`, or the script looks under `releases/releases/` and stops. A rollback runs the old binary on data the new one may have migrated or compacted. Nobody has tested that for 3238.
 
 ### Roll out to the fleet
 
