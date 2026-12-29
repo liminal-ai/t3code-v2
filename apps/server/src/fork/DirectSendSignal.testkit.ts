@@ -180,7 +180,10 @@ export const limbase = (
     sourceThreadIds: [source],
     recipientThreadId: recipient,
   }),
-): DirectSendSignal.SignalClient => ({ scope, submit });
+): DirectSendSignal.SignalClient => ({
+  scope,
+  submit: (send) => Effect.suspend(() => submit(send)),
+});
 
 export const start = Effect.fn(function* (
   client: DirectSendSignal.SignalClient,

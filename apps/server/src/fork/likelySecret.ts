@@ -53,6 +53,10 @@ const NOT_A_VALUE = new RegExp(
 );
 const isNumber = (value: string) => /^-?\d+(?:\.\d+)?%?$/.test(value);
 
+// What a sentence says about a password rather than what it is.
+const ABOUT_A_PASSWORD =
+  /^(?:\w+(?:ed|ing|able|ible)|(?:in)?correct|reset|fine|okay|good|weak|strong|short|long|easy|hard|gone|there|here|hidden|kept|sent|shown|lost|given|known|unknown|stale|blank|same|different|ready|back|safe|(?:in)?secure|public|private|this|that|what|mine|yours|theirs|nowhere|somewhere|always|never|still|again|also|only|just|plain|text|plaintext|visible|valid|not)$/i;
+
 /** Reads as a made-up string and not as a word: letters with digits, a mark inside it, or length. */
 const looksMadeUp = (value: string, shortest: number) =>
   value.length >= shortest &&
@@ -68,7 +72,7 @@ export const holdsLikelySecret = (text: string): boolean => {
     const [all, name = "", nameQuote, mark, valueQuote, raw = ""] = match;
     // `primary_key` and `cache_key` are ordinary, and `STRIPE_KEY` is not.
     if (name === "_key") continue;
-    const value = raw.replace(/[.:!?)\]}]+$/, "");
+    const value = raw.replace(/^`|[`.:!?)\]}]+$/g, "");
     if (value.length < 4 || NOT_A_VALUE.test(value)) continue;
     const password = /^_?(?:pass|pwd)/i.test(name);
     if (isNumber(value)) {
@@ -88,6 +92,13 @@ export const holdsLikelySecret = (text: string): boolean => {
     // such as "the token: still broken" or "the password is required".
     if (mark === "=" || (mark === ":" && (nameQuote || valueQuote || aloneOnItsLine))) return true;
     if (looksMadeUp(value, password ? 6 : 8)) return true;
+    // "The password is swordfish": a quoted word, or one that ends its clause and says nothing
+    // about the password.
+    const after = text.slice(start + raw.length, start + raw.length + 12);
+    const endsClause =
+      raw !== value ||
+      /^(?:["'\\,;]|\s*$|[ \t]*\n|\s+(?:and|but|so|for|on|if|or|then)\b)/i.test(after);
+    if (password && (valueQuote || (endsClause && !ABOUT_A_PASSWORD.test(value)))) return true;
   }
   return false;
 };

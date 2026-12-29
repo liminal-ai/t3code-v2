@@ -72,7 +72,9 @@ export class LimbaseUnavailable extends Schema.TaggedError<LimbaseUnavailable>()
 
 export interface SignalClient {
   readonly scope: Effect.Effect<unknown, LimbaseUnavailable>;
-  /** Limbase judges one `messageId` once, so sending the same submission again is safe. */
+  /**
+   * One submission. Running it again sends the same bytes, and Limbase judges a `messageId` once.
+   */
   readonly submit: (send: DirectSend) => Effect.Effect<unknown, LimbaseUnavailable>;
 }
 
@@ -312,11 +314,14 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
   // Limbase's own limit on a judgment is 10 seconds. One more try covers an answer lost on the
   // way; it is the same submission, so it is not judged again.
   const submit = (send: DirectSend) =>
-    client.submit(send).pipe(
-      Effect.timeout("12 seconds"),
-      Effect.catch(() => client.submit(send).pipe(Effect.timeout("2 seconds"))),
-      Effect.option,
-    );
+    Effect.suspend(() => {
+      const submission = client.submit(send);
+      return submission.pipe(
+        Effect.timeout("12 seconds"),
+        Effect.catch(() => submission.pipe(Effect.timeout("2 seconds"))),
+        Effect.option,
+      );
+    });
 
   const handle = Effect.fn("DirectSendSignal.handle")(function* (accepted: AcceptedSend) {
     // Read for each send, so an opt-out also covers the sends already waiting here.
