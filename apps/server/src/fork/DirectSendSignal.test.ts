@@ -3,10 +3,12 @@ import {
   CommandId,
   EnvironmentId,
   GuestMessageId,
+  GuestShareId,
   MessageId,
   PlanId,
   RunId,
   ScheduledTaskId,
+  type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import {
   type OrchestrationV2Command,
@@ -32,6 +34,7 @@ import {
 } from "../../testkit/PersistenceFixtures.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import type { OrchestratorV2DispatchResult } from "../orchestration-v2/Orchestrator.ts";
+import type * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as DirectSendSignal from "./DirectSendSignal.ts";
 import {
   elsewhere,
@@ -110,11 +113,24 @@ describe("ownText", () => {
     assert.deepEqual(DirectSendSignal.ownText("Nothing quoted.").comments, []);
   });
 
+  it("keeps the indentation a paste is known by, and the comment ranges in step with it", () => {
+    const pasted = Array.from({ length: 24 }, (_, i) => `    made-up step ${i} ended`).join("\n");
+    const { text, comments } = DirectSendSignal.ownText(
+      `Why this?\n\n${pasted}  \n${citation("Agent words.", "  I still have to chase it.")}  Typed after.\n\tTabbed.`,
+    );
+    assert.equal(text, `Why this?\n${pasted}\nI still have to chase it.\nTyped after.\n\tTabbed.`);
+    assert.deepEqual(
+      comments.map(({ start, end }) => text.slice(start, end)),
+      ["I still have to chase it."],
+    );
+  });
+
   it.each([
     ["> agent said this\nI asked twice.", "I asked twice."],
     ["Look:\n```\nerror: absurd\n```\nStill broken.", "Look:\nStill broken."],
     ["Mine\n```\nnever closed", "Mine"],
     ["See [log.txt](t3-context://v1/file/abc) please", "See  please"],
+    ["[a](t3-context://v1/file/abc) [b](t3-context://v1/file/abd) look here", "look here"],
     ["Ultrathink:\nCan I use it yet?", "Can I use it yet?"],
     [
       "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]",
@@ -255,6 +271,7 @@ describe("what counts as a direct send", () => {
     ["a value in a comment, named before it", `The token is ${citation(quoted, madeUp)}`],
     ["a value after a comment that names it", `${citation(quoted, "My password is")} notreal42`],
     ["a value after a dropped quote", `password:\n> old one\nnotreal42`],
+    ["an indented setting", "Why?\n    credential: swordfish\nStill broken."],
     ["a paste of many lines", `Why?\nA=1\nB=2\nSECRET=${madeUp}\nC=3\nStill broken.`],
   ])("refuses the whole send for a likely secret in %s", (_, text) => {
     assert.equal(readDirectSend({ ...typed, text }, committed()), "likely-secret");
@@ -338,6 +355,105 @@ describe("a send through the real command handler", () => {
       const history = yield* read(source);
       assert.notInclude(JSON.stringify(history), "sentFrom");
       assert.lengthOf(history.messages, 7);
+      assert.lengthOf((yield* read(recipient)).messages, 1);
+    }).pipe(Effect.provide(makeLayer()));
+  });
+
+  type Threads = ThreadManagementService.ThreadManagementService["Service"];
+  const openLink = Effect.fn(function* (
+    threads: Threads,
+    threadId: ThreadId,
+    id: string,
+    hours = 24,
+  ) {
+    yield* threads.dispatch({
+      type: "thread.guest-share.open",
+      commandId: CommandId.make(`command:open:${id}`),
+      threadId,
+      shareId: GuestShareId.make(`share:${id}`),
+      host: "env.t3.test",
+      expiresAt: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours })),
+    });
+  });
+  const closeLink = (threads: Threads, threadId: ThreadId, id: string) =>
+    threads.dispatch({
+      type: "thread.guest-share.close",
+      commandId: CommandId.make(`command:close:${id}`),
+      threadId,
+    });
+
+  it.effect("submits nothing of a thread while it has a live guest link", () => {
+    const seen: Array<string> = [];
+    return Effect.gen(function* () {
+      const { signal, threads, read, web } = yield* start(
+        limbase(({ messageId }) => {
+          seen.push(messageId);
+          return Effect.succeed({ wake: null });
+        }),
+      );
+      const { counts } = signal;
+      yield* web.send("before", "Still broken.");
+      yield* until(() => counts["no-wake"] === 1);
+
+      yield* openLink(threads, source, "source");
+      yield* web.send("during", "Still broken.");
+      let reads = 0;
+      yield* signal.observe(
+        Object.defineProperty({ ...typed }, "text", {
+          enumerable: true,
+          get: () => {
+            reads += 1;
+            return "private";
+          },
+        }),
+        committed(),
+      );
+      yield* until(() => counts["source-shared"] === 2);
+      assert.equal(reads, 0);
+
+      yield* closeLink(threads, source, "source");
+      yield* web.send("after", "Still broken.");
+      yield* until(() => counts["no-wake"] === 2);
+      // Nobody can open a link that ran out, though T3 keeps it on the thread.
+      yield* openLink(threads, source, "expired", -1);
+      yield* web.send("expired", "Still broken.");
+      yield* until(() => counts["no-wake"] === 3);
+
+      assert.deepEqual(seen, ["before", "after", "expired"]);
+      assert.sameMembers(
+        (yield* read(source)).messages.map(({ id }) => id),
+        ["before", "during", "after", "expired"].map((id) => MessageId.make(id)),
+      );
+    }).pipe(Effect.provide(makeLayer()));
+  });
+
+  it.effect("puts no notice in a recipient thread that has a live guest link", () => {
+    const seen: Array<string> = [];
+    let whileJudged: Effect.Effect<void> = Effect.void;
+    return Effect.gen(function* () {
+      const { signal, threads, read, web } = yield* start(
+        limbase((send) => {
+          seen.push(send.messageId);
+          return Effect.as(whileJudged, wakeFor(send, 1));
+        }),
+      );
+      const { counts } = signal;
+      yield* openLink(threads, recipient, "recipient");
+      yield* web.send("m1", "Still broken.");
+      yield* until(() => counts["recipient-shared"] === 1);
+      assert.deepEqual(seen, []);
+      yield* closeLink(threads, recipient, "recipient");
+
+      whileJudged = openLink(threads, recipient, "late").pipe(Effect.orDie);
+      yield* web.send("m2", "Still broken.");
+      yield* until(() => counts["recipient-shared"] === 2);
+      assert.deepEqual(seen, ["m2"]);
+      assert.lengthOf((yield* read(recipient)).messages, 0);
+
+      whileJudged = Effect.void;
+      yield* closeLink(threads, recipient, "late");
+      yield* web.send("m3", "Still broken.");
+      yield* until(() => counts["wake-accepted"] === 1);
       assert.lengthOf((yield* read(recipient)).messages, 1);
     }).pipe(Effect.provide(makeLayer()));
   });

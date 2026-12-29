@@ -5,7 +5,10 @@ import {
   type ProjectId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2Command,
+} from "@t3tools/contracts/orchestrationV2";
 import { collectAssistantCitations } from "@t3tools/shared/assistantCitations";
 import {
   replaceComposerContextReferences,
@@ -132,14 +135,20 @@ const withoutQuotedBlocks = (text: string) => text.replace(FENCED_CODE, "").repl
 const withoutBlankLines = (text: string) =>
   text
     .split("\n")
-    .map((line) => line.trim())
+    .map((line) => line.trimEnd())
     .filter((line) => line !== "")
     .join("\n");
+const INDENTATION = /^[^\S\n]+/gm;
+
+// Stands for a removed chip until the space around it is gone too. That space is no indentation.
+const CHIP = "\uFFFC";
+const CHIPS_FIRST_ON_LINE = /^(?:[^\S\n]*\uFFFC)+[^\S\n]*/gm;
 
 /**
  * What the sender wrote: comments stay, and quotes, context chips and pasted blocks go. Each
- * comment gets its own lines and its range in `text`, so Limbase can tell it from a paste. Callers
- * cap `raw`, because this runs on the server's one thread.
+ * comment gets its own lines and its range in `text`, so Limbase can tell it from a paste. Typed
+ * lines keep their indentation, which is how Limbase knows a paste nothing introduces. Callers cap
+ * `raw`, because this runs on the server's one thread.
  */
 export const ownText = (raw: string): Pick<DirectSend, "text"> & { comments: CommentRange[] } => {
   const typed = replaceComposerContextReferences(
@@ -147,8 +156,10 @@ export const ownText = (raw: string): Pick<DirectSend, "text"> & { comments: Com
       stripAttachmentOnlyBootstrapPrompt(raw).replace(/^Ultrathink:\s*/i, ""),
       // A stray fence mark would make the chip reader parse the whole text as Markdown.
     ).replace(/`{3,}|~{3,}/g, ""),
-    () => "",
-  );
+    () => CHIP,
+  )
+    .replace(CHIPS_FIRST_ON_LINE, "")
+    .replaceAll(CHIP, "");
   let text = "";
   const comments: CommentRange[] = [];
   const append = (part: string, isComment: boolean) => {
@@ -161,8 +172,9 @@ export const ownText = (raw: string): Pick<DirectSend, "text"> & { comments: Com
   let cursor = 0;
   for (const { citation, start, end } of collectAssistantCitations(typed)) {
     append(typed.slice(cursor, start), false);
-    append(withoutQuotedBlocks(citation.comment ?? ""), true);
-    cursor = end;
+    append(withoutQuotedBlocks(citation.comment ?? "").replace(INDENTATION, ""), true);
+    // The space after a citation is no indentation either.
+    cursor = end + typed.slice(end).search(/[^ \t]|$/);
   }
   append(typed.slice(cursor), false);
   // A citation this build cannot read still carries its quote in the link.
@@ -216,7 +228,7 @@ export const readSend = ({ command, channel, createdAt }: AcceptedSend): DirectS
   if (text === "") return "no-own-text";
   if (text.length > MAX_OWN_CHARS || comments.length > MAX_COMMENTS) return "too-long";
   // The whole send stays here, because what is left around a secret can still hold part of it.
-  if (holdsLikelySecret(text)) return "likely-secret";
+  if (holdsLikelySecret(text.replace(INDENTATION, ""))) return "likely-secret";
   return {
     sourceThreadId: command.threadId,
     messageId: command.messageId,
@@ -296,7 +308,11 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
     dropped: 0,
     "no-scope": 0,
     "not-listed": 0,
+    "no-source": 0,
+    /** Someone else can read the thread through a guest link. */
+    "source-shared": 0,
     "no-recipient": 0,
+    "recipient-shared": 0,
     /** Neither try got an answer. The thread's next send asks again. */
     unanswered: 0,
     "bad-answer": 0,
@@ -356,6 +372,33 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
       );
     });
 
+  const readThread = (threadId: ThreadId) =>
+    threads.getThreadRecords(threadId, []).pipe(
+      Effect.map(({ thread }) => thread),
+      Effect.option,
+    );
+  // As `GuestShareDecider.ts` has it: a link that ran out stays on the thread and opens nothing.
+  const isShared = Effect.fnUntraced(function* ({ guestShare }: OrchestrationV2AppThread) {
+    if (guestShare == null) return false;
+    return !(DateTime.toEpochMillis(yield* DateTime.now) >= Date.parse(guestShare.expiresAt));
+  });
+  /** The recipient, or why neither thread's text or locator may go anywhere now. */
+  const openRoute = Effect.fnUntraced(function* (sourceThreadId: ThreadId) {
+    const source = yield* readThread(sourceThreadId);
+    if (Option.isNone(source)) return "no-source" as const;
+    if (yield* isShared(source.value)) return "source-shared" as const;
+    const recipient = yield* readThread(recipientThreadId);
+    if (
+      Option.isNone(recipient) ||
+      recipient.value.archivedAt !== null ||
+      recipient.value.deletedAt !== null
+    ) {
+      return "no-recipient" as const;
+    }
+    if (yield* isShared(recipient.value)) return "recipient-shared" as const;
+    return { projectId: recipient.value.projectId, threadId: recipientThreadId };
+  });
+
   const handle = Effect.fn("DirectSendSignal.handle")(function* (accepted: AcceptedSend) {
     // Read for each send, so an opt-out also covers the sends already waiting here.
     const scope = yield* client.scope.pipe(
@@ -368,17 +411,14 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
     const source = accepted.command.threadId;
     if (!sourceThreadIds.includes(source)) return "not-listed" as const;
     // Limbase's answer alone does not authorize a thread to wake.
-    if (scope.value.recipientThreadId !== recipientThreadId) return "no-recipient" as const;
-    const recipient = yield* threads
-      .getThreadShell(recipientThreadId)
-      .pipe(Effect.orElseSucceed(() => null));
     if (
-      recipient === null ||
-      recipient.archivedAt !== null ||
+      scope.value.recipientThreadId !== recipientThreadId ||
       sourceThreadIds.includes(recipientThreadId)
     ) {
       return "no-recipient" as const;
     }
+    const route = yield* openRoute(source);
+    if (typeof route === "string") return route;
     const send = readSend(accepted);
     if (typeof send === "string") return send;
     const answer = yield* submit(send);
@@ -388,7 +428,11 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
     const { wake } = reply.value;
     if (wake === null) return "no-wake" as const;
     if (wake.sourceThreadId !== source) return "wake-refused" as const;
-    yield* deliver(wake, { projectId: recipient.projectId, threadId: recipient.id });
+    // A judgment takes seconds, and either thread can be shared meanwhile. The wake stays open at
+    // Limbase, so a later send brings it back.
+    const recipient = yield* openRoute(source);
+    if (typeof recipient === "string") return recipient;
+    yield* deliver(wake, recipient);
     return undefined;
   });
 
