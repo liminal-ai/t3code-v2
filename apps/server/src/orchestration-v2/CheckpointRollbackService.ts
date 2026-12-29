@@ -581,7 +581,11 @@ export const layer: Layer.Layer<
               runtimePolicy: resolvedRuntimePolicy,
             });
       if (restoreFiles) {
-        yield* checkpoints.restore({ targets: restoreTargets, scopes: [scope, ...repositories] });
+        yield* checkpoints.restore({
+          targets: restoreTargets,
+          scopes: [scope, ...repositories],
+          ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
+        });
       }
       // Lock against full-row thread writes that could restore the old native session after rollback.
       const committed = yield* threadCommands.withLock(
