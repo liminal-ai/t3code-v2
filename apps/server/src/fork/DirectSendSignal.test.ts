@@ -213,6 +213,29 @@ describe("what counts as a direct send", () => {
     });
   });
 
+  const quoted = "The preview is ready.";
+  const madeUp = "FAKE0fake1".repeat(3);
+  it.each([
+    ["the text", `Still broken with token=${madeUp}`],
+    [
+      "the last of several comments",
+      `Two notes. ${citation(quoted, "Not this.")} ${citation(quoted, `Still fails. --token ${madeUp}`)}`,
+    ],
+    ["a value in a comment, named before it", `The token is ${citation(quoted, madeUp)}`],
+    ["a value after a comment that names it", `${citation(quoted, "My password is")} notreal42`],
+    ["a value after a dropped quote", `password:\n> old one\nnotreal42`],
+    ["a paste of many lines", `Why?\nA=1\nB=2\nSECRET=${madeUp}\nC=3\nStill broken.`],
+  ])("refuses the whole send for a likely secret in %s", (_, text) => {
+    assert.equal(readDirectSend({ ...typed, text }, committed(), "web"), "likely-secret");
+  });
+
+  it("does not mind a secret in what the send quotes, which goes nowhere", () => {
+    const text = citation(`token=${madeUp}`, "You still have not removed this.");
+    assert.deepInclude(readDirectSend({ ...typed, text }, committed(), "web"), {
+      text: "You still have not removed this.",
+    });
+  });
+
   it("refuses a replay, and a commit that only rewrote older messages", () => {
     assert.equal(readDirectSend(typed, { ...committed(), replayed: true }, "web"), "replayed");
     assert.equal(
@@ -350,6 +373,25 @@ describe("a send through the real command handler", () => {
       yield* Deferred.succeed(held, undefined);
       yield* until(() => signal.counts["not-listed"] === 1);
       assert.deepEqual(seen, ["before"]);
+    }).pipe(Effect.provide(makeLayer()));
+  });
+
+  it.effect("submits nothing of a send with a likely secret, and counts it", () => {
+    const seen: Array<string> = [];
+    return Effect.gen(function* () {
+      const { signal, web, read } = yield* start(
+        limbase((send) => {
+          seen.push(send.text);
+          return Effect.succeed(wakeFor(send, 1));
+        }),
+      );
+      yield* web.send("secret", "Still broken. The password is notreal42.");
+      yield* web.send("plain", "It is still broken.");
+      yield* until(() => signal.counts["wake-accepted"] === 1);
+      assert.deepEqual(seen, ["It is still broken."]);
+      assert.equal(signal.counts["likely-secret"], 1);
+      assert.lengthOf((yield* read(source)).messages, 2);
+      assert.lengthOf((yield* read(recipient)).messages, 1);
     }).pipe(Effect.provide(makeLayer()));
   });
 

@@ -21,6 +21,7 @@ import * as Schema from "effect/Schema";
 
 import type { OrchestratorV2DispatchResult } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { holdsLikelySecret } from "./likelySecret.ts";
 
 /**
  * Submits a message sent from an interactive client, on a thread Limbase has opted in, to
@@ -82,7 +83,8 @@ type Skipped =
   | "special-send"
   | "no-new-message"
   | "too-long"
-  | "no-own-text";
+  | "no-own-text"
+  | "likely-secret";
 
 // Fields an ordinary composer send carries. Any other field a command sets, one upstream adds
 // later included, marks a send that something other than the composer built.
@@ -193,6 +195,8 @@ export const readSend = ({ command, channel, createdAt }: AcceptedSend): DirectS
   const text = ownText(command.text);
   if (text === "") return "no-own-text";
   if (text.length > MAX_OWN_CHARS) return "too-long";
+  // The whole send stays here, because what is left around a secret can still hold part of it.
+  if (holdsLikelySecret(text)) return "likely-secret";
   return {
     sourceThreadId: command.threadId,
     messageId: command.messageId,
@@ -253,6 +257,7 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
     "no-new-message": 0,
     "too-long": 0,
     "no-own-text": 0,
+    "likely-secret": 0,
     dropped: 0,
     "no-scope": 0,
     "not-listed": 0,
