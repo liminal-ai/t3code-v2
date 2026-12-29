@@ -12548,8 +12548,13 @@ describe("ClaudeAdapter on Limbase", () => {
 
   it.effect("resumes a session bound to a migrated Limbase thread before its file exists", () =>
     Effect.gen(function* () {
-      const h = yield* makeClaudeHarness({ query: { sessionId: "native-session-identity" } });
-      yield* h.startTurn("Respond ok", {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const configDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-lb-" });
+      const h = yield* makeClaudeHarness({
+        query: { sessionId: "native-session-identity" },
+        environment: { CLAUDE_CONFIG_DIR: configDir },
+      });
+      const providerThread = yield* h.runtime.resumeThread({
         providerThread: limbaseRow(
           {
             ...h.providerThread,
@@ -12561,6 +12566,9 @@ describe("ClaudeAdapter on Limbase", () => {
           },
           { limbaseThreadId: "th_migrated", limbaseMigratedThroughRunOrdinal: 3 },
         ),
+      });
+      yield* h.startTurn("Respond ok", {
+        providerThread,
         providerTurnOrdinal: 1,
         nativeThreadHasTurns: false,
       });

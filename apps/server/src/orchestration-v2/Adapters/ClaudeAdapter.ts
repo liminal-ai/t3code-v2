@@ -18909,9 +18909,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 // This home (CLAUDE_CONFIG_DIR) has no such conversation, e.g. after a move to
                 // another instance; failing hands the thread's history to a fresh session.
                 if (
-                  transcript === "empty" ||
-                  transcript === "missing" ||
-                  (transcript === "unreadable" && threadInput.importedNativeSession === true)
+                  !Limbase.resumesMigratedHistory(threadInput.providerThread) &&
+                  (transcript === "empty" ||
+                    transcript === "missing" ||
+                    (transcript === "unreadable" && threadInput.importedNativeSession === true))
                 ) {
                   return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                     driver: CLAUDE_PROVIDER,

@@ -152,11 +152,16 @@ change a thread's bounds for good, change them in the details panel or on the in
   `claude:<provider thread id>` keeps naming the Limbase thread that the T3 thread began on.
 - **A thread that fails with `AliasBoundToOtherThread`.** An earlier T3 Code release could not go on
   after an edit of the first message: every message failed with `limbase: stopped at capture: the
-  thread did not open: AliasBoundToOtherThread`. Edit the first message again to start over on a new
-  Limbase thread. Nothing is lost when no message was answered since the first edit, because the
-  Limbase thread that edit made is empty. When messages were answered since then, as when T3 Code was
-  rolled back to such a release, editing the first message is a new reset: those turns stay in
-  Limbase, but the T3 thread no longer has them.
+  thread did not open: AliasBoundToOtherThread`. What to do depends on whether a message was answered
+  after that edit.
+  - None was answered: edit the first message again. Nothing is lost, because the Limbase thread that
+    the first edit made is empty.
+  - Some were answered, as when T3 Code was rolled back to such a release: do not edit the first
+    message, which would leave those turns behind in Limbase. Run
+    `t3 thread export-manifest <thread>` and `t3 thread show <thread>`. Then run
+    `t3 thread limbase-bind <thread> --limbase-thread-id <th id> --session-id <new UUID> --if-last-run <lastRunOrdinal> --if-history <historyDigest>`
+    with the Limbase thread that `show` prints and the last two values from the manifest. The thread
+    goes on from its answered turns, without the messages that failed. Send those again.
 - **An edit that Limbase cannot make.** The run fails with `limbase: stopped at`, the reason, and
   a sentence that says what to do. Every message you send fails the same way until you edit again.
   `rollback refused: anchor` and `overBound` (more than 1,001 turns after the edited message) say
