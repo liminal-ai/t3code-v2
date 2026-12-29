@@ -153,6 +153,7 @@ export const layer: Layer.Layer<
           appRunOrdinal: run.ordinal,
           capturedAt,
           forceMissing: sideChat,
+          baselineMissing: baselineCheckpoint?.status === "missing",
           capturesBeforeLock,
           ...excluded(scope),
         });

@@ -1,14 +1,17 @@
 import {
   CheckpointId,
   CheckpointScopeId,
+  CommandId,
   ProviderThreadId,
   ThreadId,
-  type CommandId,
 } from "@t3tools/contracts/baseSchemas";
 import {
   isIntermediateCheckpointBaseline,
   latestProviderTurnForAttempt,
   repositoryRewindCheckpoint,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2Checkpoint,
+  type OrchestrationV2CheckpointScope,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts/orchestrationV2";
 import { VcsProcessExitError } from "@t3tools/contracts/vcs";
@@ -35,6 +38,7 @@ import {
   SHARED_WORKSPACE_RESTORE_MESSAGE,
 } from "./CheckpointRestoreSafety.ts";
 import { CheckpointRestoreError, CheckpointServiceV2 } from "./CheckpointService.ts";
+import { CommandReceiptStoreV2 } from "./CommandReceiptStore.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
@@ -98,6 +102,10 @@ export function rollbackFailureClientMessage(error: CheckpointRollbackExecutionE
     : ROLLBACK_FAILED_MESSAGE;
 }
 
+/** The receipt of a rewind that committed, stored with its events. */
+const rewindCommitCommandId = (requestId: CommandId) =>
+  CommandId.make(`command:effect:provider-thread.rollback:${requestId}`);
+
 export interface CheckpointRollbackServiceV2Shape {
   readonly execute: (input: {
     readonly threadId: ThreadId;
@@ -105,7 +113,10 @@ export interface CheckpointRollbackServiceV2Shape {
     readonly checkpointId: CheckpointId;
     readonly scopeId: CheckpointScopeId;
     readonly restoreFiles?: boolean;
-    /** The rewind command: names the request when repositories are reported as left unrestored. */
+    /**
+     * The rewind command: names the request when repositories are reported as left unrestored, and
+     * keeps a request that already committed from restoring files again.
+     */
     readonly requestId?: CommandId;
   }) => Effect.Effect<void, CheckpointRollbackExecutionError>;
 }
@@ -119,6 +130,7 @@ export const layer: Layer.Layer<
   CheckpointRollbackServiceV2,
   never,
   | CheckpointServiceV2
+  | CommandReceiptStoreV2
   | GitWorkflowService.GitWorkflowService
   | EventSinkV2
   | IdAllocator.IdAllocatorV2
@@ -147,6 +159,7 @@ export const layer: Layer.Layer<
     const path = yield* Path.Path;
     const taskFolders = yield* TaskFolders.TaskFolders;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    const receipts = yield* CommandReceiptStoreV2;
     const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
 
     // Merges `from` into `to` by renaming; an entry `to` already has stays as it is there.
@@ -168,6 +181,63 @@ export const layer: Layer.Layer<
             }
           }
         }
+      },
+    );
+
+    const dropDiscardedSnapshots = Effect.fn(
+      "orchestrationV2.checkpointRollback.dropDiscardedSnapshots",
+    )(function* (input: {
+      readonly thread: OrchestrationV2AppThread;
+      readonly scope: OrchestrationV2CheckpointScope;
+      readonly checkpoints: ReadonlyArray<OrchestrationV2Checkpoint>;
+      readonly ordinals: ReadonlyArray<number>;
+    }) {
+      const { thread, scope } = input;
+      const own = input.checkpoints.filter((checkpoint) => checkpoint.scopeId === scope.id);
+      if (own.length > 0) {
+        yield* checkpoints.deleteStaleRefs({ scope, checkpoints: own }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Edit from here kept stale checkpoint refs", {
+              threadId: thread.id,
+              cause,
+            }),
+          ),
+        );
+      }
+      yield* checkpoints.discardRepositorySnapshots({
+        rootScope: scope,
+        thread,
+        ordinals: input.ordinals,
+      });
+    });
+
+    // What a restart can leave of a committed rewind. The next run's baseline takes the ordinal of
+    // the last run discarded, so a snapshot left there would pass for it. This effect holds back
+    // later turns until it settles; a run that started anyway keeps its baseline.
+    const finishCommitted = Effect.fn("orchestrationV2.checkpointRollback.finishCommitted")(
+      function* (input: Parameters<CheckpointRollbackServiceV2Shape["execute"]>[0]) {
+        const { thread, checkpoint, scope } = yield* projections.getCheckpointRollbackContext(
+          input.threadId,
+          input,
+        );
+        if (thread.deletedAt !== null || checkpoint === undefined || scope === undefined) return;
+        const targetOrdinal = checkpoint.appRunOrdinal ?? checkpoint.ordinalWithinScope;
+        const recorded = yield* projections.getThreadRecords(input.threadId, [
+          "runs",
+          "checkpoints",
+        ]);
+        const later = recorded.runs.filter((run) => run.ordinal > targetOrdinal);
+        if (later.some((run) => run.status !== "rolled_back" && run.startedAt !== null)) return;
+        yield* dropDiscardedSnapshots({
+          thread,
+          scope,
+          checkpoints: recorded.checkpoints.filter(
+            (stale) =>
+              stale.status === "stale" &&
+              (stale.appRunOrdinal ?? stale.ordinalWithinScope) > targetOrdinal,
+          ),
+          ordinals: later.filter((run) => run.status === "rolled_back").map((run) => run.ordinal),
+        });
       },
     );
 
@@ -197,6 +267,13 @@ export const layer: Layer.Layer<
           ),
         );
       });
+      const commitId =
+        input.requestId === undefined ? undefined : rewindCommitCommandId(input.requestId);
+      // The effect settles after its rewind commits, so a restart between the two runs it again.
+      // The files may have changed since; only a new request may restore them.
+      if (commitId !== undefined && Option.isSome(yield* receipts.getByCommandId(commitId))) {
+        return yield* finishCommitted(input);
+      }
       const context = yield* projections.getCheckpointRollbackContext(input.threadId, input);
       if (context.thread.deletedAt !== null) return;
       if (context.hasActiveRun === true) {
@@ -663,7 +740,18 @@ export const layer: Layer.Layer<
               );
             }
           }
-          yield* eventSink.write({ events });
+          if (commitId === undefined) {
+            yield* eventSink.write({ events });
+          } else {
+            yield* eventSink.commitCommand({
+              commandId: commitId,
+              threadId: input.threadId,
+              commandType: "checkpoint.rollback.commit",
+              acceptedAt: now,
+              events,
+              effects: [],
+            });
+          }
           return freshContext;
         }),
       );
@@ -672,22 +760,10 @@ export const layer: Layer.Layer<
       // After the rewind commits: these wait on the folder's lock, which a turn-end capture can
       // hold until its Git timeout. Still before this effect ends, so the next turn's baseline
       // is taken after them.
-      const staleScopeCheckpoints = committed.staleCheckpoints.filter(
-        (stale) => stale.scopeId === scope.id && stale.status !== "missing",
-      );
-      if (staleScopeCheckpoints.length > 0) {
-        yield* checkpoints.deleteStaleRefs({ scope, checkpoints: staleScopeCheckpoints }).pipe(
-          Effect.catch((cause) =>
-            Effect.logWarning("Edit from here kept stale checkpoint refs", {
-              threadId: input.threadId,
-              cause,
-            }),
-          ),
-        );
-      }
-      yield* checkpoints.discardRepositorySnapshots({
-        rootScope: scope,
+      yield* dropDiscardedSnapshots({
         thread: committed.thread,
+        scope,
+        checkpoints: committed.staleCheckpoints.filter((stale) => stale.status !== "missing"),
         ordinals: committed.runsToRollback.map((run) => run.ordinal),
       });
     }, Effect.scoped);

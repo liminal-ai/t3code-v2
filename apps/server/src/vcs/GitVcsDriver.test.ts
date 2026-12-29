@@ -2332,6 +2332,55 @@ it.effect("copies a checkpoint under another name without making a commit", () =
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
+it.effect("reads a checkpoint as deleted when a lock keeps Git from deleting it", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const driver = yield* GitVcsDriver.makeVcsDriverShape();
+    const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-checkpoint-locked-" });
+    const { git, checkpointRef } = yield* makeCheckpointFixture(driver, cwd);
+    const ref = (ordinal: number) => CheckpointRef.make(`${checkpointRef}/${ordinal}`);
+    const has = (ordinal: number) =>
+      driver.checkpoints.hasCheckpointRef({ cwd, checkpointRef: ref(ordinal) });
+    const from = (ordinal: number) => ({
+      cwd,
+      fromCheckpointRef: ref(ordinal),
+      toCheckpointRef: ref(9),
+    });
+    for (const ordinal of [1, 2, 3]) {
+      yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef: ref(ordinal) });
+    }
+    const kept = (yield* git(["rev-parse", ref(2)])).stdout;
+    const lock = path.join(cwd, ".git", `${ref(2)}.lock`);
+    yield* fileSystem.writeFileString(lock, "");
+
+    // A recovery copy is deleted without the mark, so one Git cannot delete still counts.
+    yield* driver.checkpoints.deleteCheckpointRefs({ cwd, checkpointRefs: [ref(2)] });
+    assert.isTrue(yield* has(2));
+
+    yield* driver.checkpoints.deleteCheckpointRefs({
+      cwd,
+      checkpointRefs: [ref(1), ref(2)],
+      markUndeleted: true,
+    });
+
+    assert.deepStrictEqual([yield* has(1), yield* has(2), yield* has(3)], [false, false, true]);
+    // The lock and the ref under it are left as they were.
+    assert.isTrue(yield* fileSystem.exists(lock));
+    assert.strictEqual((yield* git(["rev-parse", ref(2)])).stdout, kept);
+    assert.isFalse(yield* driver.checkpoints.copyCheckpointRef(from(2)));
+    assert.isFalse(yield* driver.checkpoints.copyCheckpointRefIfUnchanged(from(2)));
+    yield* fileSystem.writeFileString(path.join(cwd, "file.txt"), "newer\n");
+    assert.isFalse(yield* driver.checkpoints.restoreCheckpoint({ cwd, checkpointRef: ref(2) }));
+    assert.strictEqual(yield* fileSystem.readFileString(path.join(cwd, "file.txt")), "newer\n");
+
+    // With the lock gone, a new checkpoint under the same name is one again.
+    yield* fileSystem.remove(lock);
+    yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef: ref(2) });
+    assert.isTrue(yield* has(2));
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
 // A turn leaves most of a project's repositories alone, uncommitted work included.
 it.effect("copies a checkpoint only while a capture would record the same files", () =>
   Effect.gen(function* () {
