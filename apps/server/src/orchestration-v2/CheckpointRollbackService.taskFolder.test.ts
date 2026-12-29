@@ -969,3 +969,114 @@ it.live("a lock left on the recovery snapshot does not stop later rewinds", () =
     }),
   ),
 );
+
+/** The copies rewinds took of a folder before restoring it, and did not delete. */
+const recoveryCopies = (thread: Effect.Success<ReturnType<typeof taskFolderThread>>, cwd: string) =>
+  thread.run(
+    cwd,
+    "for-each-ref",
+    "--format=%(refname) %(objectname)",
+    "refs/t3/orchestration-v2/checkpoints/*/pre-rewind*",
+  );
+
+/** A Git file of `cwd` that keeps Git from writing `name`. */
+const lockIn = (
+  thread: Effect.Success<ReturnType<typeof taskFolderThread>>,
+  cwd: string,
+  name: string,
+) =>
+  thread.run(cwd, "rev-parse", "--git-path", `${name}.lock`).pipe(
+    Effect.map((file) => thread.path.resolve(cwd, file)),
+    Effect.tap((file) => thread.write(file, "")),
+  );
+
+it.live.each([{ left: "a failed rewind" }, { left: "an older build" }])(
+  "a rewind that fails puts back the work done since $left left its copy of the folder",
+  ({ left }) =>
+    withThread({ projectIsRepository: true }, (thread) =>
+      Effect.gen(function* () {
+        const { path, fileSystem, folders, taskFolder, write, read } = thread;
+        const file = (name: string) => path.join(folders.shop, name);
+        // The project folder restores first, and the repository the task folder lists last does last.
+        const last = taskFolder.repositories.at(-1)!.worktreePath;
+        yield* thread.turn(1, write(file("a.txt"), "1"));
+        yield* thread.turn(2, write(file("a.txt"), "2"));
+        if (left === "a failed rewind") {
+          const lock = yield* lockIn(thread, folders.shop, "index");
+          yield* thread.rewind(1, CommandId.make("command:rewind:earlier")).pipe(Effect.flip);
+          yield* fileSystem.remove(lock);
+        } else {
+          const { checkpoints, checkpointScopes } = yield* thread.records;
+          const root = checkpointScopes.find((scope) => scope.label === undefined)!;
+          const { ref } = checkpoints.find((checkpoint) => checkpoint.scopeId === root.id)!;
+          const copy = ref.replace(/ordinal\/\d+$/, "pre-rewind");
+          yield* thread.run(folders.shop, "update-ref", copy, "HEAD");
+          yield* lockIn(thread, folders.shop, copy);
+        }
+        const earlier = yield* recoveryCopies(thread, folders.shop);
+        assert.match(earlier, /^\S+ \S+$/);
+
+        yield* thread.turn(
+          3,
+          Effect.all([write(file("a.txt"), "3"), write(path.join(last, "a.txt"), "3")]),
+        );
+        yield* write(file("a.txt"), "staged");
+        yield* write(file("added.txt"), "staged");
+        yield* thread.run(folders.shop, "add", "a.txt", "added.txt");
+        yield* write(file("a.txt"), "unstaged");
+        yield* write(file("untracked.txt"), "untracked");
+        const work = Effect.all([
+          Effect.forEach(["a.txt", "added.txt", "untracked.txt"], (name) => read(file(name))),
+          thread.run(folders.shop, "ls-files", "--stage"),
+          thread.run(folders.shop, "status", "--porcelain"),
+        ]);
+        const before = yield* work;
+        yield* lockIn(thread, last, "index");
+
+        yield* thread.rewind(1, CommandId.make("command:rewind:later")).pipe(Effect.flip);
+
+        assert.deepEqual(yield* work, before);
+        // The earlier copy is not this rewind's to delete, and its own is gone.
+        assert.equal(yield* recoveryCopies(thread, folders.shop), earlier);
+        // The locked folder could not be put back, so its copy stays.
+        assert.match(yield* recoveryCopies(thread, last), /^\S+ \S+$/);
+      }),
+    ),
+);
+
+it.live("a rewind that runs again puts back what its first run found, and then drops it", () =>
+  withThread({ projectIsRepository: true }, (thread) =>
+    Effect.gen(function* () {
+      const { path, fileSystem, folders, taskFolder, write, read } = thread;
+      const file = (name: string) => path.join(folders.shop, name);
+      const contents = Effect.forEach(["a.txt", "untracked.txt"], (name) => read(file(name)));
+      const last = taskFolder.repositories.at(-1)!.worktreePath;
+      const requestId = CommandId.make("command:rewind:again");
+      yield* thread.turn(1, write(file("a.txt"), "1"));
+      yield* thread.turn(
+        2,
+        Effect.all([write(file("a.txt"), "2"), write(path.join(last, "a.txt"), "2")]),
+      );
+      yield* write(file("untracked.txt"), "2");
+
+      const shopLock = yield* lockIn(thread, folders.shop, "index");
+      yield* thread.rewind(1, requestId).pipe(Effect.flip);
+      yield* fileSystem.remove(shopLock);
+      // What a restore that could be neither finished nor undone leaves.
+      yield* write(file("a.txt"), "1");
+      yield* fileSystem.remove(file("untracked.txt"));
+
+      const lastLock = yield* lockIn(thread, last, "index");
+      yield* thread.rewind(1, requestId).pipe(Effect.flip);
+      assert.deepEqual(yield* contents, ["2", "2"]);
+
+      yield* fileSystem.remove(lastLock);
+      yield* thread.rewind(1, requestId);
+      assert.deepEqual(yield* contents, ["1", null]);
+      assert.deepEqual(
+        yield* Effect.forEach(Object.values(folders), (cwd) => recoveryCopies(thread, cwd)),
+        ["", "", ""],
+      );
+    }),
+  ),
+);
