@@ -43,6 +43,7 @@ Keep implementation details out of the map. Name only user paths, stable handles
 
 - [Start a thread and run a turn](./agent-turn.md) covers the composer, the model picker, and how a run ends.
 - [A delegated task's unanswered prompt](./delegated-requests.md) covers the parent's wake, the decline at 10 minutes with its note, the child finishing, and a top-level thread left alone.
+- [A turn a provider's safety check refused](./provider-refusal-alert.md) covers the one notice in the receiving thread, a streak and a fresh refusal, the failures that send nothing, an archived receiver, a delegated child, and the off switch.
 - [Projects](./projects.md) covers adding a local folder as a project and starting a thread in it.
 - [Settings for verification](./settings.md) covers provider instances.
 - [Pair another browser](./pairing.md) covers a fresh pairing URL, the pairing page, and a second browser.
