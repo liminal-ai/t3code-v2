@@ -153,9 +153,14 @@ change a thread's bounds for good, change them in the details panel or on the in
 - **A thread that fails with `AliasBoundToOtherThread`.** An earlier T3 Code release could not go on
   after an edit of the first message: every message fails with `limbase: stopped at capture: the
   thread did not open: AliasBoundToOtherThread`. This release does not mend such a thread by itself.
-  When no message was answered since that edit, edit the first message again. Nothing is lost. When
-  some were, as when T3 Code was rolled back to such a release, move the thread to a new Limbase
-  thread as described under **Go on after a rollback**.
+  Look at the timeline since that edit:
+  - It shows no answer, no tool activity and no file change, and you need nothing from it: edit the
+    first message again. The thread starts over.
+  - It shows anything else, or you are not sure: move the thread to a new Limbase thread, as
+    described under **Go on after a rollback**. A message with no answer can still have done work,
+    such as a file it wrote before it failed. Editing the first message again takes that work out of
+    what the agent knows, even when you choose **Revert and keep changes**, which keeps only the
+    files.
 - **An edit that Limbase cannot make.** The run fails with `limbase: stopped at`, the reason, and
   a sentence that says what to do. Every message you send fails the same way until you edit again.
   `rollback refused: anchor` and `overBound` (more than 1,001 turns after the edited message) say
@@ -188,13 +193,20 @@ instance.
 
 5. Send a message. T3 Code gives the agent the thread's own history as text, once.
 
-The agent gets every answered turn, and what a failed run did before it failed. It does not get a
-message that no model worked on, so send those again if you still want them. Turns that an edit
-removed stay removed.
+Within the size limit below, the agent gets every answered turn, and what a failed run did before it
+failed: its finished replies, the tools it used and the names of the files it changed, not their
+contents. It does not get a message that no model worked on, so send those again if you still want
+them. A reply that was cut off before its first finished part does not count as work. If the run did
+nothing else, neither the message nor that text is included, so copy what you need of it from the
+timeline. Turns that an edit removed stay removed.
 
-The text has a size limit. On a long thread it keeps your first message and the newest conversation,
-and leaves out older items, tool activity first. It says how many it left out and names the latest of
-them. Attached files are not sent again.
+The text has a size limit, and an item that does not fit is left out whole. T3 Code first tries to
+fit your newest message, the newest answer, your first message, and the newest tool result and file
+change. The rest of the conversation follows, newest first, and then other tool activity. No item is
+certain to fit, your first message included when it is very long. The text says how many items it
+left out and names the latest of them. Attached files are not sent again. Put any instruction or
+decision that the agent must have in the message you send in step 5, and keep that message short,
+because a longer one leaves less room for history.
 
 Nothing is deleted. The whole conversation stays in the T3 Code timeline, where the agent can read
 left-out items with its `t3_thread_read` tool. The earlier Limbase threads stay as they were:
