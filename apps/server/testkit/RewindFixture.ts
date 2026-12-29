@@ -16,10 +16,7 @@ import {
   ThreadId,
   type CommandId,
 } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2DomainEvent,
-  OrchestrationV2ProviderThread,
-} from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
@@ -52,7 +49,7 @@ import {
 } from "./PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "./ProviderReplayHarness.ts";
 
-export const threadId = ThreadId.make("thread:rewind");
+const threadId = ThreadId.make("thread:rewind");
 const providerThreadId = ProviderThreadId.make("provider-thread:rewind");
 const driver = ProviderDriverKind.make("claudeAgent");
 const instanceId = ProviderInstanceId.make("claudeAgent");
@@ -60,7 +57,7 @@ const modelSelection = { instanceId, model: "claude-sonnet-4-6" };
 const scopeId = CheckpointScopeId.make("checkpoint-scope:rewind");
 const checkpointId = (ordinal: number) => CheckpointId.make(`checkpoint:rewind:${ordinal}`);
 /** The last answer of run `ordinal`, where a rewind to its end pins the conversation. */
-export const answerOf = (ordinal: number) => `answer-${ordinal}`;
+const answerOf = (ordinal: number) => `answer-${ordinal}`;
 
 export interface RewindWorld {
   readonly workspace: string;
@@ -145,10 +142,7 @@ export const writeNotes = Effect.fnUntraced(function* (world: RewindWorld, conte
 const platform = Effect.all({ fileSystem: FileSystem.FileSystem, path: Path.Path });
 
 /** Two completed runs; the folder holds what run 2 wrote. */
-export const seedRewindThread = Effect.fn("seedRewindThread")(function* (
-  world: RewindWorld,
-  providerThread: Partial<OrchestrationV2ProviderThread> = {},
-) {
+export const seedRewindThread = Effect.fn("seedRewindThread")(function* (world: RewindWorld) {
   const eventSink = yield* EventSink.EventSinkV2;
   const now = yield* DateTime.now;
   const scope = makeCheckpointScope(threadId, scopeId, now, {
@@ -240,7 +234,6 @@ export const seedRewindThread = Effect.fn("seedRewindThread")(function* (
           providerSessionId: ProviderSessionId.make("provider-session:rewind"),
           nativeThreadRef: { driver, nativeId: "native-thread", strength: "strong" },
           lastRunOrdinal: 2,
-          ...providerThread,
         }),
       ),
       {
