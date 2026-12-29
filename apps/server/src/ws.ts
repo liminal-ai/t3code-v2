@@ -3346,7 +3346,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                   ),
                 )
                 .pipe(
-                  Effect.tap((result) => observeDirectSend(command, result, originProps.surface)),
+                  Effect.tap((result) => observeDirectSend(command, result)),
                   Effect.tap((result) =>
                     result.replayed ? Effect.void : recordClientCommandAnalytics(command),
                   ),

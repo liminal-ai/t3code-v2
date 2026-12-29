@@ -25,11 +25,11 @@ import { forkParked } from "../serverActivation.ts";
 import { holdsLikelySecret } from "./likelySecret.ts";
 
 /**
- * Submits a message sent from an interactive client, on a thread Limbase has opted in, to
+ * Submits a message a client's composer sent, on a thread Limbase has opted in, to
  * Limbase, which may answer with one wake for its one observer thread (LH-424). It is off unless
  * `DirectSendSignalSetup.ts` finds the server set up for it.
  *
- * "Interactive client" is what the client says of itself. It does not prove a person typed.
+ * "Composer" is what the client says of its own send. It does not prove a person typed.
  */
 
 type MessageDispatch = Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
@@ -90,7 +90,7 @@ export interface SignalClient {
 type Skipped =
   | "replayed"
   | "other-command"
-  | "not-stated-interactive"
+  | "not-from-composer"
   | "special-send"
   | "no-new-message"
   | "too-long"
@@ -101,6 +101,7 @@ type Skipped =
 // later included, marks a send that something other than the composer built.
 const COMPOSER_FIELDS: ReadonlySet<string> = new Set([
   "type",
+  "sentFrom",
   "commandId",
   "threadId",
   "messageId",
@@ -116,16 +117,12 @@ const COMPOSER_FIELDS: ReadonlySet<string> = new Set([
   "dispatchMode",
 ] satisfies ReadonlyArray<keyof MessageDispatch>);
 
-const channelOf = (
-  command: MessageDispatch,
-  surface: unknown,
-): DirectSend["channel"] | undefined => {
-  if (command.createdBy !== "user") return undefined;
-  // Clients that never name themselves also default to "web", so the socket must agree.
-  if (command.creationSource === "web" && (surface === "web" || surface === "desktop")) {
-    return "web";
-  }
-  return command.creationSource === "mobile" && surface === "mobile" ? "mobile" : undefined;
+const channelOf = (command: MessageDispatch): DirectSend["channel"] | undefined => {
+  // Our client library says "user" and, unless told otherwise, "web" for every send it makes. Only
+  // the marker is a statement of the composer's own.
+  if (command.sentFrom !== "composer" || command.createdBy !== "user") return undefined;
+  const { creationSource } = command;
+  return creationSource === "web" || creationSource === "mobile" ? creationSource : undefined;
 };
 
 const FENCED_CODE = /^[ \t]*(`{3,}|~{3,})[\s\S]*?(?:^[ \t]*\1[`~]*[ \t]*$|$(?![\s\S]))/gm;
@@ -188,12 +185,11 @@ interface AcceptedSend {
 export const acceptSend = (
   command: OrchestrationV2Command,
   result: OrchestratorV2DispatchResult,
-  surface: unknown,
 ): AcceptedSend | Skipped => {
   if (result.replayed) return "replayed";
   if (command.type !== "message.dispatch") return "other-command";
-  const channel = channelOf(command, surface);
-  if (channel === undefined) return "not-stated-interactive";
+  const channel = channelOf(command);
+  if (channel === undefined) return "not-from-composer";
   const fields = Object.keys(command) as Array<keyof MessageDispatch>;
   if (
     fields.some((field) => !COMPOSER_FIELDS.has(field) && command[field] !== undefined) ||
@@ -234,7 +230,6 @@ export const readSend = ({ command, channel, createdAt }: AcceptedSend): DirectS
 export type ObserveDirectSend = (
   command: OrchestrationV2Command,
   result: OrchestratorV2DispatchResult,
-  surface: unknown,
 ) => Effect.Effect<void>;
 
 /** Called after each accepted client command. Off unless the server is set up for it. */
@@ -292,7 +287,7 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
   const counts = {
     replayed: 0,
     "other-command": 0,
-    "not-stated-interactive": 0,
+    "not-from-composer": 0,
     "special-send": 0,
     "no-new-message": 0,
     "too-long": 0,
@@ -408,9 +403,9 @@ export const make = Effect.fn("DirectSendSignal.make")(function* (options: {
     forkParked,
   );
 
-  const observe: ObserveDirectSend = (command, result, surface) =>
+  const observe: ObserveDirectSend = (command, result) =>
     Effect.sync(() => {
-      const accepted = acceptSend(command, result, surface);
+      const accepted = acceptSend(command, result);
       if (typeof accepted === "string") counts[accepted] += 1;
       else if (!Queue.offerUnsafe(pending, accepted)) counts.dropped += 1;
     }).pipe(Effect.ignoreCause);

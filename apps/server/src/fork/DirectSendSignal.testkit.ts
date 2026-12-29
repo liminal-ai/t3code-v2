@@ -253,7 +253,7 @@ export const sendsOver = Effect.fn(function* (client: DispatchClient) {
     disconnect: Effect.void,
     retryNow: Effect.void,
   });
-  const send = (id: string, text: string, input: Partial<StartThreadTurnInput> = {}) =>
+  const sendUnmarked = (id: string, text: string, input: Partial<StartThreadTurnInput> = {}) =>
     startThreadTurn({
       threadId: source,
       commandId: CommandId.make(`command:${id}`),
@@ -262,7 +262,10 @@ export const sendsOver = Effect.fn(function* (client: DispatchClient) {
       interactionMode: "default",
       ...input,
     }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
-  return { send, dispatch: client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand] };
+  /** As the web composer sends, and mobile's with its own `creationSource`. */
+  const send = (id: string, text: string, input: Partial<StartThreadTurnInput> = {}) =>
+    sendUnmarked(id, text, { sentFrom: "composer", ...input });
+  return { send, sendUnmarked, dispatch: client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand] };
 });
 
 /** The clients' own send, over the server's real command handler. */

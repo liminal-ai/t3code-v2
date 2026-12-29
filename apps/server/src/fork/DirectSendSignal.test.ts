@@ -130,6 +130,7 @@ type Dispatch = Extract<OrchestrationV2Command, { readonly type: "message.dispat
 const now = DateTime.makeUnsafe("2026-12-29T20:00:00.000Z");
 const typed: Dispatch = {
   type: "message.dispatch",
+  sentFrom: "composer",
   commandId: CommandId.make("command:typed"),
   threadId: source,
   messageId: MessageId.make("typed"),
@@ -158,7 +159,7 @@ const readDirectSend = (...send: Parameters<typeof DirectSendSignal.acceptSend>)
 
 describe("what counts as a direct send", () => {
   it("accepts an ordinary send", () => {
-    assert.deepEqual(readDirectSend(typed, committed(), "desktop"), {
+    assert.deepEqual(readDirectSend(typed, committed()), {
       sourceThreadId: source,
       messageId: typed.messageId,
       sentAt: "2026-12-29T20:00:00.000Z",
@@ -171,16 +172,16 @@ describe("what counts as a direct send", () => {
     ["an agent", { createdBy: "agent" }],
     ["the server", { creationSource: "server" }],
     ["MCP", { creationSource: "mcp" }],
-    ["mobile on a web socket", { creationSource: "mobile" }],
-  ])("refuses a send stated to come from %s", (_, fields) => {
-    assert.equal(
-      readDirectSend({ ...typed, ...fields }, committed(), "web"),
-      "not-stated-interactive",
-    );
+  ])("refuses a marked send stated to come from %s", (_, fields) => {
+    assert.equal(readDirectSend({ ...typed, ...fields }, committed()), "not-from-composer");
   });
 
-  it.each([undefined, "cli", "mobile", "other"])("refuses web on a %s socket", (surface) => {
-    assert.equal(readDirectSend(typed, committed(), surface), "not-stated-interactive");
+  it.each(["web", "mobile"] as const)("refuses an unmarked %s send, however ordinary", (from) => {
+    const { sentFrom: _, ...unmarked } = typed;
+    assert.equal(
+      readDirectSend({ ...unmarked, creationSource: from }, committed()),
+      "not-from-composer",
+    );
   });
 
   const runId = RunId.make("run:earlier");
@@ -217,11 +218,11 @@ describe("what counts as a direct send", () => {
     ["slash command", { text: "/compact" }],
     ["field this build does not know", { laterField: true } as Partial<Dispatch>],
   ])("refuses a %s", (_, fields) => {
-    assert.equal(readDirectSend({ ...typed, ...fields }, committed(), "web"), "special-send");
+    assert.equal(readDirectSend({ ...typed, ...fields }, committed()), "special-send");
   });
 
   it("sends the comment ranges only when there are comments, and never too many", () => {
-    const send = (text: string) => readDirectSend({ ...typed, text }, committed(), "web");
+    const send = (text: string) => readDirectSend({ ...typed, text }, committed());
     assert.notProperty(send("Typed only."), "comments");
     assert.deepInclude(send(citation("Agent words.", "Still broken.")), {
       text: "Still broken.",
@@ -232,7 +233,7 @@ describe("what counts as a direct send", () => {
 
   it("refuses an id that could not go into a command line, and text too long to judge", () => {
     const send = (fields: Partial<Dispatch>) =>
-      readDirectSend({ ...typed, ...fields }, committed(fields.messageId), "web");
+      readDirectSend({ ...typed, ...fields }, committed(fields.messageId));
     assert.equal(send({ messageId: MessageId.make("--through") }), "no-new-message");
     assert.equal(send({ messageId: MessageId.make("a; b") }), "no-new-message");
     assert.equal(send({ text: "a".repeat(32_001) }), "too-long");
@@ -256,22 +257,19 @@ describe("what counts as a direct send", () => {
     ["a value after a dropped quote", `password:\n> old one\nnotreal42`],
     ["a paste of many lines", `Why?\nA=1\nB=2\nSECRET=${madeUp}\nC=3\nStill broken.`],
   ])("refuses the whole send for a likely secret in %s", (_, text) => {
-    assert.equal(readDirectSend({ ...typed, text }, committed(), "web"), "likely-secret");
+    assert.equal(readDirectSend({ ...typed, text }, committed()), "likely-secret");
   });
 
   it("does not mind a secret in what the send quotes, which goes nowhere", () => {
     const text = citation(`token=${madeUp}`, "You still have not removed this.");
-    assert.deepInclude(readDirectSend({ ...typed, text }, committed(), "web"), {
+    assert.deepInclude(readDirectSend({ ...typed, text }, committed()), {
       text: "You still have not removed this.",
     });
   });
 
   it("refuses a replay, and a commit that only rewrote older messages", () => {
-    assert.equal(readDirectSend(typed, { ...committed(), replayed: true }, "web"), "replayed");
-    assert.equal(
-      readDirectSend(typed, committed(MessageId.make("older")), "web"),
-      "no-new-message",
-    );
+    assert.equal(readDirectSend(typed, { ...committed(), replayed: true }), "replayed");
+    assert.equal(readDirectSend(typed, committed(MessageId.make("older"))), "no-new-message");
   });
 });
 
@@ -287,15 +285,17 @@ describe("a send through the real command handler", () => {
           }),
         ),
       );
-      const mobile = yield* connect(signal.observe, "mobile");
-      const unnamed = yield* connect(signal.observe, undefined);
+      // Analytics names a client only while its telemetry is on. It decides nothing here.
+      const mobile = yield* connect(signal.observe, undefined);
 
       yield* web.send("start", "First.", { dispatchMode: "start" });
       yield* web.send("start", "First.", { dispatchMode: "start" });
       yield* web.send("auto", "Second.", { titleSeed: "Second", modelSelection });
       yield* web.send("steer", "Third.", { dispatchMode: "steer" });
       yield* mobile.send("queue", "Fourth.", { dispatchMode: "queue", creationSource: "mobile" });
-      yield* unnamed.send("unnamed", "A script that names no surface.");
+      // What a client that predates the marker sends, and an MCP app in one that has it.
+      yield* web.sendUnmarked("unmarked", "An ordinary send with no marker.");
+      yield* web.sendUnmarked("app", "From an MCP app.", { dispatchMode: "queue" });
       yield* web.send("unlisted", "Another thread.", { threadId: unlisted });
       yield* web.send("to-recipient", "To the recipient itself.", { threadId: recipient });
       const queued = (yield* read(source)).runs.find((run) => run.userMessageId === "queue")!;
@@ -332,10 +332,12 @@ describe("a send through the real command handler", () => {
       assert.deepInclude(signal.counts, {
         replayed: 1,
         "other-command": 1,
-        "not-stated-interactive": 1,
+        "not-from-composer": 2,
         "wake-accepted": 0,
       });
-      assert.lengthOf((yield* read(source)).messages, 6);
+      const history = yield* read(source);
+      assert.notInclude(JSON.stringify(history), "sentFrom");
+      assert.lengthOf(history.messages, 7);
       assert.lengthOf((yield* read(recipient)).messages, 1);
     }).pipe(Effect.provide(makeLayer()));
   });
@@ -371,7 +373,6 @@ describe("a send through the real command handler", () => {
           },
         }),
         committed(),
-        "web",
       );
       const { counts } = signal;
       yield* until(() => counts["no-scope"] + counts["not-listed"] + counts["no-recipient"] === 1);

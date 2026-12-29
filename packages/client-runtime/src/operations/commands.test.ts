@@ -4,6 +4,7 @@ import {
   CheckpointScopeId,
   CommandId,
   EnvironmentId,
+  GuestMessageId,
   MessageId,
   NodeId,
   ProjectId,
@@ -55,6 +56,7 @@ import {
   interruptThreadTurn,
   promoteQueuedRun,
   revertThreadCheckpoint,
+  resolveGuestMessage,
   resumeThreadQueue,
   startThreadTurn,
   stopThreadSession,
@@ -341,6 +343,50 @@ describe("V2 environment commands", () => {
         });
       }
       expect(projectionRequests).toEqual([]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  // The fork's dissatisfaction signal trusts this marker, so nothing shared may add it.
+  it.effect("marks a send as the composer's only when the caller says so", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const send = (id: string, input: Partial<Parameters<typeof startThreadTurn>[0]>) =>
+        startThreadTurn({
+          commandId: CommandId.make(id),
+          threadId: v2ThreadId,
+          message: { messageId: MessageId.make(id), role: "user", text: id, attachments: [] },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          ...input,
+        });
+      const modes = ["start", "queue", "auto", "steer", "restart"] as const;
+      yield* Effect.gen(function* () {
+        for (const dispatchMode of modes) {
+          yield* send(`marked-${dispatchMode}`, { dispatchMode, sentFrom: "composer" });
+          yield* send(`plain-${dispatchMode}`, { dispatchMode });
+        }
+        yield* send("plain-mobile", { creationSource: "mobile" });
+        yield* send("plain-resume", {
+          dispatchMode: "start",
+          manualContinuationOfRunId: RunId.make("run-interrupted"),
+        });
+        yield* resolveGuestMessage({
+          commandId: CommandId.make("plain-guest"),
+          threadId: v2ThreadId,
+          guestMessageId: GuestMessageId.make("guest"),
+          decision: "send",
+        });
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+      expect(commands).toHaveLength(13);
+      for (const command of commands) {
+        if (command.commandId.startsWith("marked-")) {
+          expect(command).toHaveProperty("sentFrom", "composer");
+        } else {
+          expect(command).not.toHaveProperty("sentFrom");
+        }
+      }
     }).pipe(Effect.provide(layerTestRandom)),
   );
 
