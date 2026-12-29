@@ -1,16 +1,20 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork copy stays English, so the catalogs stay upstream's */
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   type AgentShellQuickView,
   type AgentShellQuickViewInput,
   selectAgentShellQuickView,
 } from "@t3tools/client-runtime/fork/agent-reentry";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { ReactNode } from "react";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { QuoteIcon } from "lucide-react";
+import { type ReactNode, useEffect } from "react";
 
 import { ThreadHoverCard } from "../components/ThreadHoverCard";
+import { Button } from "../components/ui/button";
 import { cn } from "../lib/utils";
-import { AgentCatchUpGlance, useAgentCatchUp } from "./AgentCatchUp";
+import { AgentCatchUpGlance, useHeldCatchUp } from "./AgentCatchUp";
+import { recordCatchUpOnCard, toggleAgentReentryPanel } from "./agentReentryPanel";
 import { ReentryTime } from "./ReentryTime";
 
 function Fact(props: { readonly className?: string; readonly children: ReactNode }) {
@@ -92,43 +96,75 @@ export function AgentReentryFacts(props: {
   );
 }
 
-/**
- * An agent row's hover and focus card. It reads the row's own shell and the catch-up the app
- * already holds, and fetches nothing.
- */
-export function AgentReentryQuickView(props: {
+/** Opens the details as the row's own button does, which anchors them and gets the focus back. */
+function openDetails(threadKey: string, threadRef: ScopedThreadRef) {
+  const button = document.querySelector<HTMLElement>(
+    `[data-sidebar-row="${CSS.escape(threadKey)}"] [data-agent-reentry]`,
+  );
+  if (button) toggleAgentReentryPanel(threadRef, button);
+}
+
+interface QuickViewProps {
   readonly thread: AgentShellQuickViewInput &
     Pick<EnvironmentThreadShell, "environmentId" | "id" | "title">;
   readonly projectName: string | null;
-}) {
-  const { thread } = props;
+}
+
+/**
+ * An agent row's hover and focus card. It reads the row's own shell and the catch-up the app
+ * already holds, and fetches nothing. One card serves every row, so each agent gets its own state.
+ */
+export function AgentReentryQuickView(props: QuickViewProps) {
+  const threadRef = scopeThreadRef(props.thread.environmentId, props.thread.id);
+  const threadKey = scopedThreadKey(threadRef);
+  return <QuickView key={threadKey} {...props} threadKey={threadKey} threadRef={threadRef} />;
+}
+
+function QuickView(
+  props: QuickViewProps & { readonly threadKey: string; readonly threadRef: ScopedThreadRef },
+) {
+  const { thread, threadKey, threadRef } = props;
   const view = selectAgentShellQuickView(thread);
-  const catchUp = useAgentCatchUp(scopeThreadRef(thread.environmentId, thread.id));
-  const writing = catchUp?.status === "generating";
+  const { held, live, stale } = useHeldCatchUp(threadRef);
+  const writing = live?.status === "generating";
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the panel's store which words are on screen, for the details to open on
+  useEffect(() => (held ? recordCatchUpOnCard(threadKey, held) : undefined), [held, threadKey]);
   return (
     <ThreadHoverCard
       title={thread.title}
       footer={
-        <p className="border-t border-border/60 pt-2 pl-0.5 text-2xs text-muted-foreground">
-          {catchUp?.brief && catchUp.throughAt ? (
+        <div className="flex flex-col items-start gap-2 border-t border-border/60 pt-2 pl-0.5 text-2xs text-muted-foreground">
+          {held?.throughAt ? (
             <>
-              Catch-up through <ReentryTime at={catchUp.throughAt} />
-              {writing ? ", updating now" : null}. Inspect the agent for its sources.
+              <p>
+                Catch-up by {held.model}, through <ReentryTime at={held.throughAt} />
+                {stale === "newer"
+                  ? ". A newer one is ready"
+                  : stale === "dropped"
+                    ? ". Now outdated"
+                    : writing
+                      ? ", updating now"
+                      : null}
+              </p>
+              <Button size="xs" variant="outline" onClick={() => openDetails(threadKey, threadRef)}>
+                <QuoteIcon aria-hidden />
+                Keep open to cite
+              </Button>
             </>
           ) : (
-            <>
+            <p>
               Status only. Inspect the agent for recent messages and background updates.
               {writing ? " A catch-up is being written." : null}
-            </>
+            </p>
           )}
-        </p>
+        </div>
       }
     >
       {props.projectName ? <p className="min-w-0 truncate">{props.projectName}</p> : null}
       {view ? (
         <AgentReentryFacts
           view={view}
-          glance={catchUp?.brief ? <AgentCatchUpGlance catchUp={catchUp} /> : null}
+          glance={held?.brief ? <AgentCatchUpGlance catchUp={held} /> : null}
         />
       ) : null}
     </ThreadHoverCard>

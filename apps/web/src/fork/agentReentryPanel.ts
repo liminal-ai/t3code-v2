@@ -1,5 +1,6 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { AgentCatchUp } from "@t3tools/contracts/fork/agentCatchUp";
 import { create } from "zustand";
 
 interface AgentReentryPanelState {
@@ -7,7 +8,14 @@ interface AgentReentryPanelState {
   /** Closed by opening the thread, which takes the focus that the button gets otherwise. */
   readonly toThread: boolean;
   /** Kept while the panel closes, so it does not empty out as it fades, and dropped after that. */
-  readonly target: { readonly threadRef: ScopedThreadRef; readonly button: HTMLElement } | null;
+  readonly target: {
+    readonly threadRef: ScopedThreadRef;
+    readonly button: HTMLElement;
+    /** The catch-up the hover card showed as the panel opened, so the panel starts on its words. */
+    readonly catchUp: AgentCatchUp | null;
+    /** Tells one opening from the next, which can come before the last one has faded. */
+    readonly opening: number;
+  } | null;
 }
 
 /**
@@ -19,6 +27,31 @@ export const useAgentReentryPanel = create<AgentReentryPanelState>()(() => ({
   toThread: false,
   target: null,
 }));
+
+let openings = 0;
+let onCard: { readonly threadKey: string; readonly catchUp: AgentCatchUp } | null = null;
+
+/** Records what the open hover card shows, until the returned function runs. */
+export function recordCatchUpOnCard(threadKey: string, catchUp: AgentCatchUp) {
+  const shown = { threadKey, catchUp };
+  onCard = shown;
+  return () => {
+    if (onCard === shown) onCard = null;
+  };
+}
+
+/** Settles a comment under way when something would close the panel. True keeps the panel open. */
+type SettleComment = (reason: string) => boolean;
+let settleComment: SettleComment | null = null;
+
+export function holdAgentReentryPanel(settle: SettleComment) {
+  settleComment = settle;
+  return () => {
+    if (settleComment === settle) settleComment = null;
+  };
+}
+
+export const agentReentryPanelStays = (reason: string) => settleComment?.(reason) === true;
 
 export function closeAgentReentryPanel(options?: { readonly toThread: true }) {
   useAgentReentryPanel.setState({ open: false, toThread: options?.toThread === true });
@@ -41,9 +74,16 @@ export function anchorAgentReentryPanel(button: HTMLElement | null) {
 }
 
 export function toggleAgentReentryPanel(threadRef: ScopedThreadRef, button: HTMLElement) {
+  if (agentReentryPanelStays("trigger-press")) return;
   const { open, target } = useAgentReentryPanel.getState();
   if (open && target?.button === button) return closeAgentReentryPanel();
-  useAgentReentryPanel.setState({ open: true, toThread: false, target: { threadRef, button } });
+  const catchUp = onCard?.threadKey === scopedThreadKey(threadRef) ? onCard.catchUp : null;
+  openings += 1;
+  useAgentReentryPanel.setState({
+    open: true,
+    toThread: false,
+    target: { threadRef, button, catchUp, opening: openings },
+  });
 }
 
 export function useAgentReentryPanelOpen(threadKey: string): boolean {

@@ -56,6 +56,7 @@ export function AssistantCitationCommentEditor({
   onDraftChange,
   onVoiceSetupOpenChange,
   editorRef,
+  keysDescription,
 }: {
   citation: AssistantCitation;
   inputRef?: RefObject<HTMLTextAreaElement | null>;
@@ -66,6 +67,8 @@ export function AssistantCitationCommentEditor({
   onDraftChange?: (comment: string) => void;
   onVoiceSetupOpenChange?: (open: boolean) => void;
   editorRef?: Ref<AssistantCitationCommentEditorHandle>;
+  /** What the keys do, where they differ from a citation in the composer. */
+  keysDescription?: string;
 }) {
   const gt = useGT();
   const locale = useFormattingLocale();
@@ -180,7 +183,10 @@ export function AssistantCitationCommentEditor({
           ref={textareaRef}
           readOnly={speech.freezesEditor}
           aria-label={gt`Comment on selected text`}
-          aria-description={gt`Enter to save the citation comment; Command/Ctrl+Enter to save and send; Shift+Enter for a new line.`}
+          aria-description={
+            keysDescription ??
+            gt`Enter to save the citation comment; Command/Ctrl+Enter to save and send; Shift+Enter for a new line.`
+          }
           aria-invalid={commentTooLong || undefined}
           placeholder={gt`Add an optional comment...`}
           rows={2}
