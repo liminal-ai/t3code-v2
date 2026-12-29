@@ -1,9 +1,9 @@
 import {
   CheckpointId,
   CheckpointScopeId,
+  CommandId,
   ProviderThreadId,
   ThreadId,
-  type CommandId,
 } from "@t3tools/contracts/baseSchemas";
 import {
   isIntermediateCheckpointBaseline,
@@ -35,6 +35,7 @@ import {
   SHARED_WORKSPACE_RESTORE_MESSAGE,
 } from "./CheckpointRestoreSafety.ts";
 import { CheckpointRestoreError, CheckpointServiceV2 } from "./CheckpointService.ts";
+import { CommandReceiptStoreV2 } from "./CommandReceiptStore.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
@@ -98,6 +99,10 @@ export function rollbackFailureClientMessage(error: CheckpointRollbackExecutionE
     : ROLLBACK_FAILED_MESSAGE;
 }
 
+/** The receipt of a rewind that committed, stored with its events. */
+const rewindCommitCommandId = (requestId: CommandId) =>
+  CommandId.make(`command:effect:provider-thread.rollback:${requestId}`);
+
 export interface CheckpointRollbackServiceV2Shape {
   readonly execute: (input: {
     readonly threadId: ThreadId;
@@ -105,7 +110,10 @@ export interface CheckpointRollbackServiceV2Shape {
     readonly checkpointId: CheckpointId;
     readonly scopeId: CheckpointScopeId;
     readonly restoreFiles?: boolean;
-    /** The rewind command: names the request when repositories are reported as left unrestored. */
+    /**
+     * The rewind command: names the request when repositories are reported as left unrestored, and
+     * keeps a request that already committed from restoring files again.
+     */
     readonly requestId?: CommandId;
   }) => Effect.Effect<void, CheckpointRollbackExecutionError>;
 }
@@ -119,6 +127,7 @@ export const layer: Layer.Layer<
   CheckpointRollbackServiceV2,
   never,
   | CheckpointServiceV2
+  | CommandReceiptStoreV2
   | GitWorkflowService.GitWorkflowService
   | EventSinkV2
   | IdAllocator.IdAllocatorV2
@@ -147,6 +156,7 @@ export const layer: Layer.Layer<
     const path = yield* Path.Path;
     const taskFolders = yield* TaskFolders.TaskFolders;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    const receipts = yield* CommandReceiptStoreV2;
     const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
 
     // Merges `from` into `to` by renaming; an entry `to` already has stays as it is there.
@@ -197,6 +207,11 @@ export const layer: Layer.Layer<
           ),
         );
       });
+      const commitId =
+        input.requestId === undefined ? undefined : rewindCommitCommandId(input.requestId);
+      // The effect settles after its rewind commits, so a restart between the two runs it again.
+      // The files may have changed since; only a new request may restore them.
+      if (commitId !== undefined && Option.isSome(yield* receipts.getByCommandId(commitId))) return;
       const context = yield* projections.getCheckpointRollbackContext(input.threadId, input);
       if (context.thread.deletedAt !== null) return;
       if (context.hasActiveRun === true) {
@@ -663,7 +678,18 @@ export const layer: Layer.Layer<
               );
             }
           }
-          yield* eventSink.write({ events });
+          if (commitId === undefined) {
+            yield* eventSink.write({ events });
+          } else {
+            yield* eventSink.commitCommand({
+              commandId: commitId,
+              threadId: input.threadId,
+              commandType: "checkpoint.rollback.commit",
+              acceptedAt: now,
+              events,
+              effects: [],
+            });
+          }
           return freshContext;
         }),
       );
