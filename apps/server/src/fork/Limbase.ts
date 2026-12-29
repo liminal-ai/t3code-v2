@@ -324,8 +324,15 @@ export const ensureThread = Effect.fn("Limbase.ensureThread")(function* (input: 
 }) {
   const home = yield* homeOf(input.settings);
   if (home === undefined) return {};
-  const kept = input.existing?.nativeMetadata?.limbaseThreadId;
-  if (kept !== undefined) return { nativeMetadata: { limbaseThreadId: kept } };
+  const { limbaseThreadId: kept, limbaseAlias } = input.existing?.nativeMetadata ?? {};
+  if (kept !== undefined) {
+    return {
+      nativeMetadata: {
+        limbaseThreadId: kept,
+        ...(limbaseAlias === undefined ? {} : { limbaseAlias }),
+      },
+    };
+  }
   const connection = yield* connect(home);
   const decision =
     input.compaction === undefined
@@ -399,7 +406,8 @@ const asFailedStep = (
 
 /**
  * The native metadata of the row an edit from the first message starts: a new Limbase thread when
- * the old row had one, so the history the edit removed is not served again.
+ * the old row had one, so the history the edit removed is not served again. The rollback keeps the
+ * row's id, and the alias of that id names the old Limbase thread for ever, so the new one gets its own.
  */
 export const threadAfterReset = Effect.fn("Limbase.threadAfterReset")(function* (input: {
   readonly settings: ClaudeSettings | undefined;
@@ -407,13 +415,18 @@ export const threadAfterReset = Effect.fn("Limbase.threadAfterReset")(function* 
   readonly cwd: string | null;
 }) {
   if (input.reset.nativeMetadata?.limbaseThreadId === undefined) return {};
-  return yield* ensureThread({
+  const { nativeMetadata } = yield* ensureThread({
     settings: input.settings,
     existing: undefined,
     title: undefined,
     cwd: input.cwd,
     compaction: undefined,
   });
+  if (nativeMetadata === undefined) return {};
+  const { limbaseThreadId } = nativeMetadata;
+  return {
+    nativeMetadata: { limbaseThreadId, limbaseAlias: `${input.reset.id}:${limbaseThreadId}` },
+  };
 });
 
 /**
@@ -449,7 +462,7 @@ export const queryFor = Effect.fn("Limbase.queryFor")(function* (
     const session = createAgentSdkHost({
       ...sdk,
       limbase: threadCalls(connection, limbaseThreadId),
-      alias: providerThread.id,
+      alias: providerThread.nativeMetadata?.limbaseAlias ?? providerThread.id,
       zod: zod.z,
       onEvent: (event) => {
         if (event.kind === "failOut") failedStep = { where: event.where, what: event.what };
