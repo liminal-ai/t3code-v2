@@ -528,13 +528,34 @@ export const layer: Layer.Layer<
       {
         readonly ordinal: number;
         readonly cleanHead: string | null;
+        /** The repository this was seen in, from `repositoryIn`. */
+        readonly repository: string | null;
         /** Epoch seconds. */
         readonly seenAt: number;
       }
     >();
+    // A copy or a clone can take a worktree's place at the same path, and nothing seen in the one
+    // holds for the other. Each has a `.git` of its own, so one stat tells them apart.
+    const repositoryIn = (cwd: string) =>
+      fileSystem.stat(path.join(cwd, ".git")).pipe(
+        Effect.map(
+          ({ type, dev, ino, birthtime }) =>
+            `${type}:${dev}:${Option.getOrNull(ino)}:${Option.getOrNull(birthtime)?.getTime()}`,
+        ),
+        Effect.orElseSucceed(() => null),
+      );
+    const knownRepositoryState = (scopeId: CheckpointScopeId, repository: string | null) => {
+      const state = repositoryStates.get(scopeId);
+      return state?.repository === repository ? state : undefined;
+    };
+    // `repository` is read before the folder is: one that changes hands in between never matches.
     const noteRepositoryState = Effect.fnUntraced(function* (
       scopeId: CheckpointScopeId,
-      state: { readonly ordinal: number; readonly cleanHead: string | null },
+      state: {
+        readonly ordinal: number;
+        readonly cleanHead: string | null;
+        readonly repository: string | null;
+      },
     ) {
       const seenAt = Math.floor((yield* Clock.currentTimeMillis) / 1000);
       repositoryStates.set(scopeId, { ...state, seenAt });
@@ -646,8 +667,9 @@ export const layer: Layer.Layer<
         input.scope.cwd,
         Effect.gen(function* () {
           const { cwd, id } = input.scope;
+          const repository = yield* repositoryIn(cwd);
           // Usually the state its last run ended with, so most turns start without asking Git.
-          if (repositoryStates.get(id)?.ordinal === input.ordinalWithinScope) return;
+          if (knownRepositoryState(id, repository)?.ordinal === input.ordinalWithinScope) return;
           const cleanHead = yield* checkpointStore.resolveCleanHead(cwd);
           if (cleanHead === null) {
             const checkpointRef = yield* checkpointRefFor({
@@ -664,7 +686,11 @@ export const layer: Layer.Layer<
               yield* Cache.invalidate(preparationAttempts, cwd);
             }
           }
-          yield* noteRepositoryState(id, { ordinal: input.ordinalWithinScope, cleanHead });
+          yield* noteRepositoryState(id, {
+            ordinal: input.ordinalWithinScope,
+            cleanHead,
+            repository,
+          });
         }),
       );
 
@@ -1187,13 +1213,14 @@ export const layer: Layer.Layer<
       const start = yield* withWorkspaceLock(
         cwd,
         Effect.gen(function* () {
+          const repository = yield* repositoryIn(cwd);
           const cleanHead = yield* checkpointStore
             .resolveCleanHead(cwd)
             .pipe(Effect.orElseSucceed(() => null));
-          const stored = repositoryStates.get(id);
+          const stored = knownRepositoryState(id, repository);
           const known = stored?.ordinal === baselineOrdinal ? stored : undefined;
           const cleanAtStart = known?.cleanHead ?? null;
-          const unchanged = { changed: false as const, cleanHead };
+          const unchanged = { changed: false as const, cleanHead, repository };
           if (cleanHead !== null && cleanAtStart === cleanHead) return unchanged;
           const baselineRef = yield* checkpointRefFor({
             scopeId: id,
@@ -1237,10 +1264,14 @@ export const layer: Layer.Layer<
               return unchanged;
             }
           }
-          return { changed: true as const, cleanHead };
+          return { changed: true as const, cleanHead, repository };
         }),
       );
-      const settled = { ordinal: input.ordinalWithinScope, cleanHead: start.cleanHead };
+      const settled = {
+        ordinal: input.ordinalWithinScope,
+        cleanHead: start.cleanHead,
+        repository: start.repository,
+      };
       if (!start.changed) {
         yield* noteRepositoryState(id, settled);
         return Option.none();

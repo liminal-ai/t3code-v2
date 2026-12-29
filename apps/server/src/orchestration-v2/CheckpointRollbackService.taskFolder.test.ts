@@ -1361,3 +1361,63 @@ it.live("rewinds a submodule, whose snapshots are in a repository of its own", (
     }),
   ),
 );
+
+it.live.each([{ by: "copy" as const }, { by: "clone" as const }])(
+  "a worktree seen clean says nothing of the $by that took its place before the next turn",
+  ({ by }) =>
+    withThread({ projectIsRepository: true }, (thread) =>
+      Effect.gen(function* () {
+        const { path, folders, taskFolder, read, write } = thread;
+        const api = path.join(folders.api, "a.txt");
+        const web = path.join(folders.web, "a.txt");
+        yield* thread.turn(1, write(web, "1"));
+        yield* thread.turn(2, write(web, "2"));
+        const source = path.join(taskFolder.projectRoot, "api");
+        yield* replaceWorktree(thread, { cwd: folders.api, source, by });
+        const own = (yield* repositoryState(thread, folders.api)).files;
+        yield* thread.turn(3, Effect.all([write(api, "3"), write(web, "3")]));
+
+        yield* thread.rewind(2);
+
+        assert.deepEqual((yield* repositoryState(thread, folders.api)).files, own);
+        assert.equal(yield* read(web), "2");
+      }),
+    ),
+);
+
+it.live.each([{ by: "copy" as const }, { by: "clone" as const }])(
+  "a worktree seen clean says nothing of the $by that took its place during the turn",
+  ({ by }) =>
+    withThread({ projectIsRepository: true }, (thread) =>
+      Effect.gen(function* () {
+        const { path, folders, taskFolder, read, write } = thread;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const web = path.join(folders.web, "a.txt");
+        yield* thread.turn(1, write(web, "1"));
+        const source = path.join(taskFolder.projectRoot, "api");
+        yield* thread.turn(
+          2,
+          Effect.all([
+            write(web, "2"),
+            replaceWorktree(thread, { cwd: folders.api, source, by }).pipe(Effect.orDie),
+          ]),
+        );
+        const own = yield* repositoryState(thread, folders.api);
+        const requestId = CommandId.make("command:rewind:mid-turn");
+
+        yield* thread.rewind(1, requestId);
+
+        // Nothing says how it was before the turn, so it is left as it is and named.
+        const { files, status, index } = yield* repositoryState(thread, folders.api);
+        assert.deepEqual(
+          { files, status, index },
+          { files: own.files, status: own.status, index: own.index },
+        );
+        assert.equal(yield* read(web), "1");
+        assert.deepEqual((yield* store.getThread(threadId)).rollbackUnrestored, {
+          requestId,
+          repositories: ["api"],
+        });
+      }),
+    ),
+);
