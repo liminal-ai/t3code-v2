@@ -233,7 +233,7 @@ type DispatchClient = Pick<
 >;
 
 /** The web and mobile clients' own send, over a connection of either kind. */
-export const sendsOver = Effect.fn(function* (client: DispatchClient) {
+const sendsOver = Effect.fn(function* (client: DispatchClient) {
   const session = { client } as unknown as RpcSession.RpcSession;
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
     target: new PrimaryConnectionTarget({
