@@ -54,7 +54,7 @@ Everything else is upstream. `git diff --stat v0.1.18-nightly.20261224.6746 main
 4. `AGENTS.md` is owned by the fork and points here. Upstream's agent rules do not apply to this repository. Keep conventional commit titles and focused tests, and run no repo-wide checks.
 5. Get an independent review from a model family other than the author's, and accept it yourself, before you merge. The pstack Shipping playbook covers how.
 6. The review drives the change through the verify skill, `.agents/skills/verify-t3code/`.
-7. Merge through the merge gate with `--method merge`. `.agents/merge-brief.md` lists this repository's gates, and the gate prints it on every run. A merge changes nothing in prod until a cutover, and only Lee runs or approves a cutover.
+7. Merge through the merge gate with `--method merge`. `.agents/merge-brief.md` lists this repository's gates, and the gate prints it on every run. A merge changes nothing in prod until a cutover, which is authorized separately under [Cut over](#cut-over).
 
 ## Sync from upstream
 
@@ -94,7 +94,7 @@ Everything else is upstream. `git diff --stat v0.1.18-nightly.20261224.6746 main
    - The deployment: build a release (see [Build a release](#build-a-release)) and run the verify skill's "Release check" (`node .agents/skills/verify-t3code/scripts/release-check.mjs pre --release <dir> --run <run folder>`). Every instance prod enables must pass. See [Test live without touching prod](#test-live-without-touching-prod).
 5. Open the PR against `main`. Set "Last synced" in this file to the new tag in the same PR.
 6. Have a reviewer from the other model family verify it, then merge with `--merge`. If the merge commit carries a test that the next commit fixes, that is fine. `main`'s first-parent history stays green because the PR lands as a merge commit.
-7. Stop. The cutover is a separate step that Lee runs or approves.
+7. Stop. The cutover is a separate step, authorized under [Cut over](#cut-over).
 
 Bugbot does not cover a sync: it refused PR #4 at 42,105 lines. Codex does, and the merge gate requires its review of the PR's current head, so comment `@codex review` after each push. On the 3766 sync (PR #39) it caught a regression three verifier rounds had missed.
 
@@ -108,7 +108,9 @@ The script never switches prod. It ends by printing the `t3-v2-cutover` command 
 
 ## Cut over
 
-Lee runs or approves every cutover. Pass the seam tests, the feature drives in `.agents/merge-brief.md`, and `release-check.mjs pre` in order first, and link the `pre` report in the cutover ask.
+Jeff, Lee's Principal Engineer agent, authorizes the cutover and fleet rollout of routine T3 changes under Lee's standing approval of 2026-12-28. Lee does not sign off on each demo or deployment. Bring a major change that needs Lee's judgment to him before it ships, and he decides. Jeff records an acceptance or authorization as Jeff's own, never as Lee's.
+
+Pass the seam tests, the feature drives in `.agents/merge-brief.md`, and `release-check.mjs pre` in order first, and link the `pre` report in the cutover ask.
 
 1. Run `~/lim-v2/bin/t3-v2-cutover <release-name> <sha256-of-t3>`. The restart ends every T3 thread on prod, including the one that starts it. So run it from a terminal, or from a T3 thread as a detached `systemd-run --user` job.
 2. The script never waits for prod to go idle, because it may never be idle. It lists the runs the restart interrupts, which T3 resumes after the update, and goes ahead. It backs up `statev2.sqlite` into `prod/data/backups/`, switches `prod/current`, restarts `t3code-v2-prod`, and checks that the new binary answers 200 on 13987. If the check fails, it switches back once.
@@ -116,7 +118,7 @@ Lee runs or approves every cutover. Pass the seam tests, the feature drives in `
 4. Read the report. Reload every open T3 browser tab. A tab keeps the web client it loaded before the restart, and an old client can reject values the new server sends. The report ends with that reminder.
 5. Keep the backup. A release can rewrite data on first start. 3238 compacted 54,269 events, so its backup is the only uncompacted copy.
 
-To roll back, run `t3-v2-cutover <previous release>`, and never point `prod/current` at it by hand. `facts.env` in the run folder names the previous release. A rollback runs the old binary on data the new one may have migrated or compacted. Nobody has tested that for 3238.
+To roll back, run `t3-v2-cutover <previous release name>`, and never point `prod/current` at it by hand. `previous_release` in the run folder's `facts.env` holds `releases/<name>`. Pass only `<name>`, without the leading `releases/`, or the script looks under `releases/releases/` and stops. A rollback runs the old binary on data the new one may have migrated or compacted. Nobody has tested that for 3238.
 
 ### Roll out to the fleet
 
