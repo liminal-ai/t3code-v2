@@ -212,6 +212,7 @@ export function createSidebarSortingStrategy(input: {
       pinned: [],
       active: [],
       agents: [],
+      "hidden-agents": [],
       working: [],
       snoozed: [],
       settled: [],

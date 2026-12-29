@@ -10,7 +10,7 @@ import { useEnvironmentScope } from "../state/session";
 import { THREAD_DETAILS_FOOT_ROW_CLASS } from "./threadDetailsFootStyles";
 import { useAgentPin } from "./useAgentPin";
 
-/** One foot row of the details card: the thread is an agent, and Unpin undoes it. */
+/** One foot row of the details card: the thread is an agent, and Move to Inbox ends that. */
 export function ThreadAgentRow(props: {
   environmentId: EnvironmentId;
   threadId: ThreadId;
@@ -26,7 +26,7 @@ export function ThreadAgentRow(props: {
       className={cn(THREAD_DETAILS_FOOT_ROW_CLASS, props.className)}
       data-testid="thread-details-agent-row"
     >
-      <span className="min-w-0 truncate text-muted-foreground">Pinned as agent</span>
+      <span className="min-w-0 truncate text-muted-foreground">Agent</span>
       {/* The block's one control: stronger than the values beside it, the row's full height,
           with the panel rows' hover fill and focus ring. */}
       <button
@@ -35,7 +35,7 @@ export function ThreadAgentRow(props: {
         disabled={!canOperate}
         onClick={() => void unpinAgent(ref)}
       >
-        Unpin
+        Move to Inbox
       </button>
     </div>
   );

@@ -17,7 +17,7 @@ import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { useThreadActions } from "../hooks/useThreadActions";
 import { threadEnvironment } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
-import { forgetAgentOrder } from "./sidebarMode";
+import { forgetAgentOrder, storeAgentHidden } from "./sidebarMode";
 
 function reportFailure(failureTitle: string, result: AtomCommandResult<unknown, unknown>) {
   if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
@@ -31,6 +31,9 @@ function reportFailure(failureTitle: string, result: AtomCommandResult<unknown, 
   );
 }
 
+const keyOf = (ref: ScopedThreadRef) =>
+  agentRosterKey({ environmentId: ref.environmentId, id: ref.threadId });
+
 export function useAgentPin() {
   const setTag = useOrchestrationCommand(threadEnvironment.setTag, { reportFailure: false });
   const { pinThread } = useThreadActions();
@@ -42,23 +45,35 @@ export function useAgentPin() {
     setTag: (ref, tag, tagged) =>
       setTag({ environmentId: ref.environmentId, input: { threadId: ref.threadId, tag, tagged } }),
   };
-  const pinAsAgent = async (ref: ScopedThreadRef) =>
-    reportFailure("Failed to pin as agent", await pinThreadAsAgent(ref, commands));
+  const pinAsAgent = async (ref: ScopedThreadRef) => {
+    // A promoted thread always shows, also one that was hidden as an agent before.
+    storeAgentHidden(keyOf(ref), false);
+    reportFailure("Failed to promote to agent", await pinThreadAsAgent(ref, commands));
+  };
   const unpinAgent = async (ref: ScopedThreadRef) => {
     const result = await unpinAgentThread(ref, commands);
-    // Promoting it again then places it last, as a new agent.
+    // Promoting it again, here or on another client, then shows it last, as a new agent.
     if (result._tag === "Success") {
-      forgetAgentOrder(agentRosterKey({ environmentId: ref.environmentId, id: ref.threadId }));
+      forgetAgentOrder(keyOf(ref));
+      storeAgentHidden(keyOf(ref), false);
     }
-    reportFailure("Failed to unpin agent", result);
+    reportFailure("Failed to move agent to Inbox", result);
   };
-  const handleAgentMenuAction = (action: ThreadActionMenuId, ref: ScopedThreadRef) => {
-    if (action === "agent-pin") {
-      void pinAsAgent(ref);
-    } else if (action === "agent-unpin") {
-      void unpinAgent(ref);
+  const handleAgentMenuAction = (action: ThreadActionMenuId, ref: ScopedThreadRef): boolean => {
+    switch (action) {
+      case "agent-pin":
+        void pinAsAgent(ref);
+        return true;
+      case "agent-unpin":
+        void unpinAgent(ref);
+        return true;
+      case "agent-hide":
+      case "agent-unhide":
+        storeAgentHidden(keyOf(ref), action === "agent-hide");
+        return true;
+      default:
+        return false;
     }
-    return action === "agent-pin" || action === "agent-unpin";
   };
   return { pinAsAgent, unpinAgent, handleAgentMenuAction };
 }

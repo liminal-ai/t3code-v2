@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 const state = vi.hoisted(() => ({
-  /** The thread runs on a Limbase instance and is pinned as an agent. */
+  /** The thread runs on a Limbase instance and is an agent. */
   limbaseAgent: false,
   showContext: false,
 }));
@@ -120,7 +120,7 @@ vi.mock(import("./threadSettings/LimbaseCompactionRow"), () => ({
 }));
 vi.mock(import("./ThreadAgentRow"), () => ({
   ThreadAgentRow: () =>
-    state.limbaseAgent ? <div style={{ height: 30 }}>Pinned as agent</div> : null,
+    state.limbaseAgent ? <div style={{ height: 30 }}>Agent, Move to Inbox</div> : null,
 }));
 
 import { render } from "../../test/render";
@@ -244,7 +244,7 @@ describe.each([
     state.limbaseAgent = true;
     await using _screen = await render(<Panel height={height} />);
     await expect.element(page.getByText("Limbase compaction")).toBeInTheDocument();
-    await expect.element(page.getByText("Pinned as agent")).toBeInTheDocument();
+    await expect.element(page.getByText("Agent, Move to Inbox")).toBeInTheDocument();
     await expect.element(card()).toHaveAttribute("data-density", "full");
     await expect.element(page.getByRole("region", { name: "Automations" })).toBeInTheDocument();
     await expect.element(page.getByText("Previous agents")).toBeInTheDocument();

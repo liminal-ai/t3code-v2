@@ -5,7 +5,7 @@ import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection
 import { agentRosterKey } from "@t3tools/client-runtime/fork/agent-roster";
 import { AGENT_THREAD_TAG } from "@t3tools/client-runtime/fork/thread-agents";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { useSyncExternalStore } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -37,7 +37,12 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Project } from "../types";
 import { createSearchHighlight } from "../components/sidebar/SidebarSearchResults";
-import { AGENT_ORDER_STORAGE_KEY, SIDEBAR_MODE_STORAGE_KEY } from "./sidebarMode";
+import {
+  AGENT_ORDER_STORAGE_KEY,
+  HIDDEN_AGENTS_EXPANDED_STORAGE_KEY,
+  HIDDEN_AGENTS_STORAGE_KEY,
+  SIDEBAR_MODE_STORAGE_KEY,
+} from "./sidebarMode";
 import { SidebarModeSwitch } from "./SidebarModeSwitch";
 import { resolveSidebarModeMinimumWidth } from "./sidebarModeWidth";
 import { ThreadAgentRow } from "./ThreadAgentRow";
@@ -215,13 +220,15 @@ const sidebar = (
   </SidebarProvider>
 );
 
-/** The sidebar's stored view and agent order, cleared when the test ends. */
+/** The sidebar's stored view, agent order and hidden agents, cleared when the test ends. */
 function sidebarStorage() {
   return {
     set: (key: string, value: string) => localStorage.setItem(key, value),
     [Symbol.dispose]: () => {
       localStorage.removeItem(SIDEBAR_MODE_STORAGE_KEY);
       localStorage.removeItem(AGENT_ORDER_STORAGE_KEY);
+      localStorage.removeItem(HIDDEN_AGENTS_STORAGE_KEY);
+      localStorage.removeItem(HIDDEN_AGENTS_EXPANDED_STORAGE_KEY);
     },
   };
 }
@@ -259,6 +266,32 @@ async function openMenu(container: HTMLElement, title: string) {
   await vi.waitFor(() => expect(showMenu).toHaveBeenCalled());
 }
 
+/** Presses a row, carries it past the middle of another in two moves, and lets go there. */
+async function dragRow(container: HTMLElement, title: string, overTitle: string) {
+  const row = rowOf(container, title)!;
+  const start = row.getBoundingClientRect();
+  const target = rowOf(container, overTitle)!.getBoundingClientRect();
+  const down = target.top > start.top;
+  const near = down ? target.top + 4 : target.bottom - 4;
+  const far = down ? target.bottom - 4 : target.top + 4;
+  const pointer = (type: string, y: number, buttons: number) =>
+    new PointerEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      isPrimary: true,
+      pointerId: 1,
+      button: 0,
+      buttons,
+      clientX: start.left + 20,
+      clientY: y,
+    });
+  await act(() => row.dispatchEvent(pointer("pointerdown", start.top + 18, 1)));
+  for (const y of [start.top + (down ? 30 : 6), near, far]) {
+    await act(() => document.dispatchEvent(pointer("pointermove", y, 1)));
+  }
+  await act(() => document.dispatchEvent(pointer("pointerup", far, 0)));
+}
+
 describe("Inbox", () => {
   it("starts in Inbox, and promoted agents leave every Inbox section", async () => {
     using _storage = sidebarStorage();
@@ -288,7 +321,7 @@ describe("Inbox", () => {
     expect(screen.container.textContent).not.toContain("No threads yet");
   });
 
-  it("Pin as agent pins, then tags, and moves the open thread to the end of Agents", async () => {
+  it("Promote to agent pins, then tags, and moves the open thread to the end of Agents", async () => {
     using _storage = sidebarStorage();
     const { sent } = mockApp([shell("earlier-agent", true), shell("plain-thread", false)], {
       routeThreadId: "plain-thread",
@@ -441,28 +474,7 @@ describe("Agents view", () => {
       shell("gamma", true, { pinnedAt: "2026-01-03T00:00:00.000Z" }),
     ]);
     await using screen = await render(sidebar, { router: "/" });
-    const alpha = rowOf(screen.container, "alpha")!;
-    const start = alpha.getBoundingClientRect();
-    const target = rowOf(screen.container, "gamma")!.getBoundingClientRect();
-    const x = start.left + 20;
-    const pointer = (type: string, y: number, buttons: number) =>
-      new PointerEvent(type, {
-        bubbles: true,
-        cancelable: true,
-        isPrimary: true,
-        pointerId: 1,
-        button: 0,
-        buttons,
-        clientX: x,
-        clientY: y,
-      });
-    await act(() => alpha.dispatchEvent(pointer("pointerdown", start.top + 8, 1)));
-    for (const y of [start.top + 20, target.top + 4, target.top + target.height - 4]) {
-      await act(() => document.dispatchEvent(pointer("pointermove", y, 1)));
-    }
-    await act(() =>
-      document.dispatchEvent(pointer("pointerup", target.top + target.height - 4, 0)),
-    );
+    await dragRow(screen.container, "alpha", "gamma");
     await vi.waitFor(() => expect(rowTitles(screen.container)).toEqual(["beta", "gamma", "alpha"]));
 
     await userEvent.click(rowOf(screen.container, "beta")!);
@@ -477,11 +489,11 @@ describe("Agents view", () => {
     mockApp([shell("plain-thread", false)]);
     await using screen = await render(sidebar);
     await expect.element(screen.getByText("No agents yet")).toBeInTheDocument();
-    await expect.element(screen.getByText("Pin as agent")).toBeInTheDocument();
+    await expect.element(screen.getByText("Promote to agent")).toBeInTheDocument();
     expect(rowOf(screen.container, "plain-thread")).toBeUndefined();
   });
 
-  it("offers Unpin agent, rename and delete on an agent row, and no pin, settle or snooze", async () => {
+  it("offers Hide, Move to Inbox, rename and delete on an agent row, and no pin, settle or snooze", async () => {
     using storage = sidebarStorage();
     storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
     mockApp([shell("lead-agent", true)]);
@@ -490,12 +502,348 @@ describe("Agents view", () => {
     const ids = (showMenu.mock.calls.at(-1)![0] as ReadonlyArray<{ id: string }>).map(
       (item) => item.id,
     );
+    expect(ids).toContain("agent-hide");
     expect(ids).toContain("agent-unpin");
     expect(ids).toContain("rename");
     expect(ids).toContain("delete");
     for (const id of ["pin", "unpin", "agent-pin", "settle", "unsettle", "snooze", "unsnooze"]) {
       expect(ids).not.toContain(id);
     }
+  });
+});
+
+const hiddenToggle = (container: HTMLElement) =>
+  container.querySelector<HTMLButtonElement>('[data-sidebar-row="shelf:hidden-agents"]');
+
+/** The rows above the Hidden header, those under it, and the header itself. */
+function agentSections(container: HTMLElement) {
+  const titles = (section: string) =>
+    [...container.querySelectorAll(`[data-sidebar-section="${section}"] [data-sidebar-row]`)].map(
+      (row) => row.getAttribute("aria-label")?.split(",")[0] ?? "",
+    );
+  return {
+    listed: titles("agents"),
+    hidden: titles("hidden-agents"),
+    header: hiddenToggle(container)?.textContent ?? null,
+  };
+}
+
+async function chooseFromMenu(container: HTMLElement, title: string, action: string) {
+  showMenu.mockReset().mockResolvedValueOnce(action);
+  await openMenu(container, title);
+}
+
+const pinnedInOrder = (titles: readonly string[]) =>
+  titles.map((title, index) =>
+    shell(title, true, { pinnedAt: `2026-01-0${index + 1}T00:00:00.000Z` }),
+  );
+
+const finishedRun = {
+  runId: RunId.make("run-1"),
+  status: "completed" as const,
+  requestedAt: "2026-01-05T10:00:00.000Z",
+  startedAt: "2026-01-05T10:00:00.000Z",
+  completedAt: "2026-01-05T11:00:00.000Z",
+  assistantMessageId: null,
+};
+
+describe("Hidden agents", () => {
+  it("moves a hidden agent under a closed Hidden header, and brings it back to its place", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    const { sent } = mockApp(pinnedInOrder(["alpha", "observer", "gamma"]));
+    {
+      await using screen = await render(sidebar);
+      expect(hiddenToggle(screen.container)).toBeNull();
+      await chooseFromMenu(screen.container, "observer", "agent-hide");
+      await vi.waitFor(() =>
+        expect(agentSections(screen.container)).toEqual({
+          listed: ["alpha", "gamma"],
+          hidden: [],
+          header: "Hidden1",
+        }),
+      );
+      expect(hiddenToggle(screen.container)!.getAttribute("aria-expanded")).toBe("false");
+      expect(JSON.parse(localStorage.getItem(HIDDEN_AGENTS_STORAGE_KEY)!)).toEqual([
+        keyOf("observer"),
+      ]);
+    }
+    // A reload keeps both the choice and the open header.
+    {
+      await using screen = await render(sidebar);
+      expect(agentSections(screen.container).listed).toEqual(["alpha", "gamma"]);
+      await userEvent.click(hiddenToggle(screen.container)!);
+      await vi.waitFor(() => expect(agentSections(screen.container).hidden).toEqual(["observer"]));
+    }
+    await using screen = await render(sidebar);
+    expect(agentSections(screen.container).hidden).toEqual(["observer"]);
+    await chooseFromMenu(screen.container, "observer", "agent-unhide");
+    await vi.waitFor(() =>
+      expect(agentSections(screen.container)).toEqual({
+        listed: ["alpha", "observer", "gamma"],
+        hidden: [],
+        header: null,
+      }),
+    );
+    // Hiding is this client's own choice: the thread itself never changes.
+    expect(sent).toEqual([]);
+  });
+
+  it("shows a hidden agent in its place while it asks, says so, and puts it back after", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("observer")]));
+    storage.set(HIDDEN_AGENTS_EXPANDED_STORAGE_KEY, "true");
+    const { update } = mockApp([
+      ...pinnedInOrder(["alpha", "observer", "gamma"]),
+      shell("plain-thread", false),
+    ]);
+    await using screen = await render(sidebar);
+    expect(agentSections(screen.container).hidden).toEqual(["observer"]);
+    expect(rowOf(screen.container, "observer")!.getAttribute("aria-label")).not.toContain(
+      "hidden agent",
+    );
+
+    await act(() => update("observer", (thread) => ({ ...thread, hasPendingUserInput: true })));
+    await vi.waitFor(() =>
+      expect(agentSections(screen.container)).toEqual({
+        listed: ["alpha", "observer", "gamma"],
+        hidden: [],
+        header: null,
+      }),
+    );
+    expect(rowOf(screen.container, "observer")!.getAttribute("aria-label")).toBe(
+      "observer, Input, hidden agent, project-a",
+    );
+    expect(
+      rowOf(screen.container, "observer")!.querySelector('[data-testid="surfaced-agent-mark"]')!
+        .textContent,
+    ).toBe("Input");
+    // The button of the other view counts it once.
+    await switchTo(screen.container, "inbox");
+    expect(segment(screen.container, "agents").getAttribute("aria-label")).toBe(
+      "Agents (1 need you)",
+    );
+    await switchTo(screen.container, "agents");
+
+    // Reading it answers nothing, so it stays.
+    await act(() =>
+      update("observer", (thread) => ({ ...thread, lastVisitedAt: "2026-02-01T00:00:00.000Z" })),
+    );
+    expect(agentSections(screen.container).listed).toEqual(["alpha", "observer", "gamma"]);
+
+    await act(() => update("observer", (thread) => ({ ...thread, hasPendingUserInput: false })));
+    await vi.waitFor(() =>
+      expect(agentSections(screen.container)).toEqual({
+        listed: ["alpha", "gamma"],
+        hidden: ["observer"],
+        header: "Hidden1",
+      }),
+    );
+    expect(JSON.parse(localStorage.getItem(HIDDEN_AGENTS_STORAGE_KEY)!)).toEqual([
+      keyOf("observer"),
+    ]);
+  });
+
+  it("names a failure and a usage limit as what they are, not as a question", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("broken"), keyOf("limited")]));
+    const failed = { ...running, status: "failed" as const, lastError: "Stopped" };
+    mockApp([
+      shell("broken", true, { runtime: failed }),
+      shell("limited", true, { runtime: { ...failed, lastErrorClass: "usage_limit" } }),
+    ]);
+    await using screen = await render(sidebar);
+    expect(rowOf(screen.container, "broken")!.getAttribute("aria-label")).toBe(
+      "broken, Failed, hidden agent, project-a",
+    );
+    expect(rowOf(screen.container, "limited")!.getAttribute("aria-label")).toBe(
+      "limited, Limited, hidden agent, project-a",
+    );
+  });
+
+  it("offers Unhide on a surfaced agent, which then stays when its question is answered", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("observer")]));
+    const { update } = mockApp([shell("observer", true, { hasPendingUserInput: true })]);
+    await using screen = await render(sidebar);
+    await chooseFromMenu(screen.container, "observer", "agent-unhide");
+    const ids = (showMenu.mock.calls.at(-1)![0] as ReadonlyArray<{ id: string }>).map(
+      (item) => item.id,
+    );
+    expect(ids).toContain("agent-unhide");
+    expect(ids).not.toContain("agent-hide");
+    await act(() => update("observer", (thread) => ({ ...thread, hasPendingUserInput: false })));
+    expect(agentSections(screen.container)).toEqual({
+      listed: ["observer"],
+      hidden: [],
+      header: null,
+    });
+  });
+
+  it("keeps routine work and unread turns under Hidden, with an unread count while closed", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    storage.set(
+      HIDDEN_AGENTS_STORAGE_KEY,
+      JSON.stringify([keyOf("busy"), keyOf("done"), keyOf("quiet")]),
+    );
+    mockApp([
+      shell("lead", true),
+      shell("busy", true, { runtime: running }),
+      shell("done", true, { latestRun: finishedRun, lastVisitedAt: "2026-01-05T10:30:00.000Z" }),
+      shell("quiet", true),
+    ]);
+    await using screen = await render(sidebar);
+    expect(agentSections(screen.container)).toEqual({
+      listed: ["lead"],
+      hidden: [],
+      header: "Hidden1 unread3",
+    });
+    await userEvent.click(hiddenToggle(screen.container)!);
+    // Open, each row shows its own dot instead.
+    await vi.waitFor(() =>
+      expect(agentSections(screen.container)).toEqual({
+        listed: ["lead"],
+        hidden: ["busy", "done", "quiet"],
+        header: "Hidden3",
+      }),
+    );
+    // From Inbox, hidden agents that need nothing light no dot on the Agents button.
+    await switchTo(screen.container, "inbox");
+    expect(segment(screen.container, "agents").querySelector("[data-mode-cue]")).toBeNull();
+  });
+
+  it("says where the agents are when all are hidden, and opens from the keyboard", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("alpha"), keyOf("beta")]));
+    const { update } = mockApp(pinnedInOrder(["alpha", "beta"]));
+    await using screen = await render(sidebar);
+    await expect.element(screen.getByText("All agents are hidden")).toBeInTheDocument();
+    expect(screen.container.textContent).not.toContain("No agents yet");
+
+    hiddenToggle(screen.container)!.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    await vi.waitFor(() =>
+      expect(agentSections(screen.container).hidden).toEqual(["alpha", "beta"]),
+    );
+    await userEvent.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(rowOf(screen.container, "alpha"));
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(document.activeElement).toBe(hiddenToggle(screen.container));
+
+    await act(() => update("beta", (thread) => ({ ...thread, hasPendingApprovals: true })));
+    await vi.waitFor(() => expect(agentSections(screen.container).listed).toEqual(["beta"]));
+    expect(screen.container.textContent).not.toContain("All agents are hidden");
+  });
+
+  it("keeps the open agent's row under a closed Hidden", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("alpha"), keyOf("beta")]));
+    mockApp(pinnedInOrder(["alpha", "beta", "gamma"]), { routeThreadId: "beta" });
+    await using screen = await render(sidebar);
+    expect(agentSections(screen.container)).toEqual({
+      listed: ["gamma"],
+      hidden: ["beta"],
+      header: "Hidden2",
+    });
+    expect(rowOf(screen.container, "beta")!.getAttribute("aria-current")).toBe("page");
+  });
+
+  it("moves an agent past hidden ones with Alt+Down, within its own section", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("h1"), keyOf("h2")]));
+    storage.set(HIDDEN_AGENTS_EXPANDED_STORAGE_KEY, "true");
+    const { update } = mockApp(pinnedInOrder(["alpha", "h1", "beta", "h2"]));
+    await using screen = await render(sidebar);
+    rowOf(screen.container, "alpha")!.focus();
+    await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    await vi.waitFor(() =>
+      expect(agentSections(screen.container)).toMatchObject({
+        listed: ["beta", "alpha"],
+        hidden: ["h1", "h2"],
+      }),
+    );
+    expect(screen.container.querySelector('p[role="status"].sr-only')?.textContent).toBe(
+      "alpha moved to 2 of 2",
+    );
+    // At the end of its section the row stays, and never enters Hidden.
+    await vi.waitFor(() => expect(document.activeElement).toBe(rowOf(screen.container, "alpha")));
+    await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    expect(agentSections(screen.container).listed).toEqual(["beta", "alpha"]);
+    expect(JSON.parse(localStorage.getItem(AGENT_ORDER_STORAGE_KEY)!)).toEqual(
+      ["h1", "beta", "alpha", "h2"].map(keyOf),
+    );
+
+    // A hidden agent that asks comes up in the place the order still holds for it.
+    await act(() => update("h1", (thread) => ({ ...thread, hasPendingApprovals: true })));
+    await vi.waitFor(() =>
+      expect(agentSections(screen.container).listed).toEqual(["h1", "beta", "alpha"]),
+    );
+  });
+
+  it("keeps a dragged agent in its section when it is dropped on a hidden one", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("h1"), keyOf("h2")]));
+    storage.set(HIDDEN_AGENTS_EXPANDED_STORAGE_KEY, "true");
+    mockApp(pinnedInOrder(["alpha", "beta", "gamma", "h1", "h2"]));
+    await using screen = await render(sidebar, { router: "/" });
+    await dragRow(screen.container, "alpha", "h2");
+    await vi.waitFor(() =>
+      expect(agentSections(screen.container)).toMatchObject({
+        listed: ["beta", "gamma", "alpha"],
+        hidden: ["h1", "h2"],
+      }),
+    );
+    await dragRow(screen.container, "h2", "h1");
+    await vi.waitFor(() =>
+      expect(agentSections(screen.container)).toMatchObject({
+        listed: ["beta", "gamma", "alpha"],
+        hidden: ["h2", "h1"],
+      }),
+    );
+  });
+
+  it("Move to Inbox takes a hidden agent out of Agents, where Unhide would keep it", async () => {
+    using storage = sidebarStorage();
+    storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
+    storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("observer")]));
+    storage.set(HIDDEN_AGENTS_EXPANDED_STORAGE_KEY, "true");
+    const { sent } = mockApp(pinnedInOrder(["alpha", "observer"]));
+    await using screen = await render(sidebar);
+    await chooseFromMenu(screen.container, "observer", "agent-unpin");
+    const labels = (showMenu.mock.calls.at(-1)![0] as ReadonlyArray<{ label: string }>)
+      .slice(0, 2)
+      .map((item) => item.label);
+    expect(labels).toEqual(["Unhide agent", "Move to Inbox"]);
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    await vi.waitFor(() =>
+      expect(agentSections(screen.container)).toEqual({
+        listed: ["alpha"],
+        hidden: [],
+        header: null,
+      }),
+    );
+    await switchTo(screen.container, "inbox");
+    expect(rowOf(screen.container, "observer")).toBeDefined();
+    expect(rowOf(screen.container, "alpha")).toBeUndefined();
+  });
+
+  it("shows a thread again when it is promoted after it was hidden", async () => {
+    using storage = sidebarStorage();
+    storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("plain-thread")]));
+    const { sent } = mockApp([shell("plain-thread", false)]);
+    await using screen = await render(sidebar);
+    await chooseFromMenu(screen.container, "plain-thread", "agent-pin");
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    await switchTo(screen.container, "agents");
+    expect(agentSections(screen.container).listed).toEqual(["plain-thread"]);
   });
 });
 
@@ -731,11 +1079,13 @@ describe("SidebarModeSwitch", () => {
 });
 
 describe("ThreadAgentRow", () => {
-  it("Unpin untags, then unpins, returns the thread to Inbox, and forgets its place", async () => {
+  it("Move to Inbox untags, then unpins, and forgets the agent's place and hiding", async () => {
     using storage = sidebarStorage();
     storage.set(SIDEBAR_MODE_STORAGE_KEY, '"agents"');
     const agent = shell("lead-agent", true);
     storage.set(AGENT_ORDER_STORAGE_KEY, JSON.stringify([keyOf("lead-agent"), keyOf("other")]));
+    storage.set(HIDDEN_AGENTS_STORAGE_KEY, JSON.stringify([keyOf("lead-agent"), keyOf("other")]));
+    storage.set(HIDDEN_AGENTS_EXPANDED_STORAGE_KEY, "true");
     const { sent } = mockApp([agent]);
     await using screen = await render(
       <>
@@ -744,8 +1094,8 @@ describe("ThreadAgentRow", () => {
       </>,
     );
     expect(rowOf(screen.container, "lead-agent")).toBeDefined();
-    await expect.element(screen.getByText("Pinned as agent")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Unpin", exact: true }));
+    await expect.element(screen.getByText("Agent", { exact: true })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Move to Inbox", exact: true }));
     await vi.waitFor(() => expect(sent).toHaveLength(2));
     expect(sent).toEqual([
       { command: "setTag", threadId: agent.id, tagged: false },
@@ -753,18 +1103,21 @@ describe("ThreadAgentRow", () => {
     ]);
     await vi.waitFor(() => expect(rowOf(screen.container, "lead-agent")).toBeUndefined());
     expect(JSON.parse(localStorage.getItem(AGENT_ORDER_STORAGE_KEY)!)).toEqual([keyOf("other")]);
+    expect(JSON.parse(localStorage.getItem(HIDDEN_AGENTS_STORAGE_KEY)!)).toEqual([keyOf("other")]);
     await switchTo(screen.container, "inbox");
     expect(rowOf(screen.container, "lead-agent")).toBeDefined();
   });
 
-  it("disables Unpin without operate access", async () => {
+  it("disables Move to Inbox without operate access", async () => {
     const agent = shell("lead-agent", true);
     vi.mocked(useThreadShell).mockReturnValue(agent);
     vi.mocked(useEnvironmentScope).mockReturnValue(false);
     await using screen = await render(
       <ThreadAgentRow environmentId={environmentId} threadId={agent.id} />,
     );
-    await expect.element(screen.getByRole("button", { name: "Unpin", exact: true })).toBeDisabled();
+    await expect
+      .element(screen.getByRole("button", { name: "Move to Inbox", exact: true }))
+      .toBeDisabled();
   });
 
   it("renders nothing for a plain thread", async () => {

@@ -5,7 +5,7 @@ import {
   useSetThreadGroups,
 } from "../components/ThreadGroupDialog";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { requestCustomSnooze } from "../components/customSnoozeDialogStore";
 import { openGuestShareDialog } from "../components/chat/guestShareDialogState";
 import {
@@ -66,6 +66,7 @@ import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
 import { canTurnThreadIntoProject, useThreadActions } from "./useThreadActions";
 import { isAgentThread } from "@t3tools/client-runtime/fork/thread-agents";
+import { readAgentHidden } from "../fork/sidebarMode";
 import { useAgentPin } from "../fork/useAgentPin";
 
 function failureToast(title: string, error: unknown, m: M) {
@@ -163,6 +164,7 @@ export function useThreadActionMenu(input: {
         branch: thread.branch ?? null,
         isPinned: thread.pinnedAt != null,
         isAgent: isAgentThread(thread),
+        isAgentHidden: readAgentHidden(scopedThreadKey(threadRef)),
         isSettled: supports.settlement && thread.settledOverride === "settled",
         autoSettleEnabled: thread.autoSettleDisabledAt == null,
         isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),

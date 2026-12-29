@@ -19,7 +19,6 @@ import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import * as Schema from "effect/Schema";
 import {
-  closestCenter,
   DndContext,
   useSensor,
   useSensors,
@@ -63,7 +62,9 @@ import {
   type SidebarMode,
   sidebarModeFollowsProjectScope,
 } from "@t3tools/client-runtime/fork/sidebar-mode";
+import { createAgentCollisionDetection } from "../fork/agentDrag";
 import { AgentsRosterNotes } from "../fork/AgentsRosterNotes";
+import { HiddenAgentsUnread } from "../fork/HiddenAgents";
 import { SidebarModeSwitch } from "../fork/SidebarModeSwitch";
 import { useAgentPin } from "../fork/useAgentPin";
 import { useSidebarAgents } from "../fork/useSidebarAgents";
@@ -565,8 +566,11 @@ function useSidebarThreads(input: {
   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
   // Keeps folders with no active threads, so a project the user filtered to or pinned can start one.
   readonly keepEmptyFolders: (group: SidebarProjectSnapshot) => boolean;
-  // The Agents view lists these instead of the Inbox sections.
-  readonly agentRoster: readonly EnvironmentThreadShell[] | null;
+  // The Agents view lists these rows instead of the Inbox sections.
+  readonly agentRows: {
+    readonly listed: readonly EnvironmentThreadShell[];
+    readonly hidden: readonly EnvironmentThreadShell[];
+  } | null;
 }) {
   const {
     projectScopeKey,
@@ -580,7 +584,7 @@ function useSidebarThreads(input: {
     departingThreadKey,
     folderGroups,
     keepEmptyFolders: keepEmpty,
-    agentRoster,
+    agentRows,
   } = input;
   const shelfRouteThreadKey = routeRowThreadKey === departingThreadKey ? null : routeRowThreadKey;
   // Folders already separate the work, so boring mode has no Working shelf.
@@ -697,20 +701,23 @@ function useSidebarThreads(input: {
             canShowLess: showAll && hidden.length > 0,
           };
         });
-  const orderedThreads = agentRoster ?? [
-    ...pinnedThreads,
-    ...(projectFolders === null
-      ? activeThreads
-      : projectFolders.flatMap((folder) => folder.threads)),
-    ...visibleWorkingThreads,
-    ...visibleSnoozedThreads,
-    ...renderedSettledThreads,
-  ];
+  const orderedThreads = agentRows
+    ? [...agentRows.listed, ...agentRows.hidden]
+    : [
+        ...pinnedThreads,
+        ...(projectFolders === null
+          ? activeThreads
+          : projectFolders.flatMap((folder) => folder.threads)),
+        ...visibleWorkingThreads,
+        ...visibleSnoozedThreads,
+        ...renderedSettledThreads,
+      ];
   const sectionByThreadKey = new Map<string, SidebarSection>();
   for (const [list, section] of [
     [pinnedThreads, "pinned"],
     [activeThreads, "active"],
-    [agentRoster ?? EMPTY_THREADS, "agents"],
+    [agentRows?.listed ?? EMPTY_THREADS, "agents"],
+    [agentRows?.hidden ?? EMPTY_THREADS, "hidden-agents"],
     [workingThreads, "working"],
     [snoozedThreads, "snoozed"],
     [settledThreads, "settled"],
@@ -1278,7 +1285,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeThreadRef === null
       ? null
       : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
-  const sidebarAgents = useSidebarAgents({ threads: listedThreads, delegatedUnderParent });
+  const sidebarAgents = useSidebarAgents({
+    threads: listedThreads,
+    delegatedUnderParent,
+    routeThreadKey: routeRowThreadKey,
+  });
   const agentsMode = sidebarAgents.mode === "agents";
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
@@ -1567,7 +1578,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : null,
     keepEmptyFolders: (group) =>
       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
-    agentRoster: agentsMode ? sidebarAgents.roster : null,
+    agentRows: agentsMode
+      ? { listed: sidebarAgents.listed, hidden: sidebarAgents.shownHidden }
+      : null,
   });
 
   const setThreadGroups = useSetThreadGroups();
@@ -2620,7 +2633,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           },
         ];
       });
-    if (agentsMode) return rowsOf(sidebarAgents.roster, "agents");
+    if (agentsMode) {
+      const items = rowsOf(sidebarAgents.listed, "agents");
+      if (sidebarAgents.hiddenCount === 0) return items;
+      return [
+        ...items,
+        { kind: "marker", marker: "hidden-agents-header" },
+        ...rowsOf(sidebarAgents.shownHidden, "hidden-agents"),
+      ];
+    }
     // Boring mode keeps a pinned open project or one the user filtered to, so it can start a thread.
     if (
       !hasProjectFolders &&
@@ -2703,6 +2724,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const listMotionPass = { layoutKey: listMotionLayoutKey, animate: listMotionAnimate };
   const shelfLayoutKey = [
     sidebarAgents.mode,
+    sidebarAgents.hiddenExpanded,
     workingShelfExpanded,
     snoozedShelfExpanded,
     settledShelfExpanded,
@@ -2850,6 +2872,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           items: sidebarListItems,
           activationY: dragActivationY ?? null,
         });
+  const agentCollisionDetection = createAgentCollisionDetection(
+    draggedKey === undefined ? null : sidebarAgents.listKeysOf(draggedKey),
+  );
   const handleThreadDragEnd = (event: DragEndEvent) => {
     if (projectFolders !== null) return;
     // dnd-kit publishes `over` in an effect, one commit behind the measured collisions.
@@ -3519,6 +3544,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 branch: thread.branch ?? null,
                 isPinned,
                 isAgent: isAgentThread(thread),
+                isAgentHidden: sidebarAgents.isHidden(threadKey),
                 isSettled,
                 isSnoozed,
                 canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
@@ -4111,6 +4137,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           {showThreadList && agentsMode ? (
             <AgentsRosterNotes
               count={sidebarAgents.roster.length}
+              listedCount={sidebarAgents.listed.length}
               announcement={sidebarAgents.announcement}
             />
           ) : null}
@@ -4118,7 +4145,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             <DndContext
               sensors={dndSensors}
               autoScroll={isContextDrag ? false : SIDEBAR_AUTO_SCROLL}
-              collisionDetection={agentsMode ? closestCenter : dndCollisionDetection}
+              collisionDetection={agentsMode ? agentCollisionDetection : dndCollisionDetection}
               modifiers={dndModifiers}
               onDragStart={agentsMode ? startAgentDrag : handleThreadDragStart}
               onDragOver={agentsMode ? ignoreAgentDragOver : handleThreadDragOver}
@@ -4176,7 +4203,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       const isCard =
                         section === "active" || section === "pinned" || section === "working";
                       const outline = outlines.get(threadKey);
-                      const isAgent = section === "agents";
+                      const isAgent = section === "agents" || section === "hidden-agents";
                       const rowVariant = outline
                         ? "outline"
                         : folderRow
@@ -4218,10 +4245,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           }
                           layout={rowLayout}
                           section={section}
+                          surfacedAgent={isAgent && sidebarAgents.surfacedKeys.has(threadKey)}
                           navigationParent={
                             outline?.id ??
                             folderRow ??
-                            (section === "working" || section === "snoozed" || section === "settled"
+                            (section === "working" ||
+                            section === "snoozed" ||
+                            section === "settled" ||
+                            section === "hidden-agents"
                               ? `shelf:${section}`
                               : undefined)
                           }
@@ -4550,6 +4581,27 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               toggle={{
                                 expanded: settledShelfExpanded,
                                 onToggle: toggleSettledShelf,
+                              }}
+                            />,
+                          );
+                          break;
+                        case "hidden-agents-header":
+                          items.push(
+                            <SidebarSectionHeader
+                              key="hidden-agents-shelf-header"
+                              marker="hidden-agents-header"
+                              className="mt-auto"
+                              // oxlint-disable-next-line t3code/no-untranslated-copy -- fork copy; its catalogs stay upstream's
+                              label="Hidden"
+                              note={
+                                sidebarAgents.hiddenExpanded ? null : (
+                                  <HiddenAgentsUnread count={sidebarAgents.hiddenUnread} />
+                                )
+                              }
+                              count={sidebarAgents.hiddenCount}
+                              toggle={{
+                                expanded: sidebarAgents.hiddenExpanded,
+                                onToggle: sidebarAgents.toggleHidden,
                               }}
                             />,
                           );

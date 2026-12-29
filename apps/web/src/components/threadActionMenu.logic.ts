@@ -1,6 +1,7 @@
 import type { ContextMenuItem } from "@t3tools/contracts/ipc";
 import type { KeybindingCommand } from "@t3tools/contracts/keybindings";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
+import { filterAgentHiddenActions } from "@t3tools/client-runtime/fork/agent-menu-rules";
 import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
 import { mSource, msg } from "gt-react";
 
@@ -17,6 +18,8 @@ export type ThreadActionMenuId =
   | "unpin"
   | "agent-pin"
   | "agent-unpin"
+  | "agent-hide"
+  | "agent-unhide"
   | "settle"
   | "unsettle"
   | "auto-settle"
@@ -122,6 +125,8 @@ export interface ThreadActionMenuState {
   readonly branch: string | null;
   readonly isPinned: boolean;
   readonly isAgent?: boolean;
+  /** The user hid this agent on this client. */
+  readonly isAgentHidden?: boolean;
   readonly isSettled: boolean;
   readonly autoSettleEnabled: boolean;
   readonly isSnoozed: boolean;
@@ -170,6 +175,8 @@ export type SidebarThreadMenuState = Omit<
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
   return ![
     "find",
+    "agent-hide",
+    "agent-unhide",
     "organize",
     "hand-off",
     "popout",
@@ -468,9 +475,8 @@ export function buildSidebarThreadMenuItems(
       ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest…")) }]
       : []),
   ];
-  const isAgent = state.isAgent === true;
   const groupedItems = joinMenuGroups([
-    withAgentMenuItems(status, isAgent),
+    withAgentMenuItems(status, state),
     [
       {
         id: "rename",
@@ -493,7 +499,7 @@ export function buildSidebarThreadMenuItems(
           id: "organize",
           label: resolve(msg({ context: "submenu, organize the thread" })`Organize`),
         },
-        withAgentMenuItems(organize, isAgent),
+        filterAgentHiddenActions(organize, state.isAgent === true),
       ),
     ],
     [
@@ -714,9 +720,6 @@ export function buildThreadActionMenuItems(
       icon: "trash",
     },
   ];
-  const items = withShortcutDetails(
-    withAgentMenuItems(menuItems, state.isAgent === true),
-    state.shortcutLabel,
-  );
+  const items = withShortcutDetails(withAgentMenuItems(menuItems, state), state.shortcutLabel);
   return state.canOperate ? items : lockForReadOnly(items, state.canTriage === true);
 }

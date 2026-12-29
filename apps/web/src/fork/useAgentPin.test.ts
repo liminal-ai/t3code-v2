@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { useThreadActions } from "../hooks/useThreadActions";
 import { useThreadUndoNotice } from "../hooks/showThreadUndoNotice";
 import { threadEnvironment } from "../state/threads";
+import { toastManager } from "../components/ui/toast";
 import { useAgentPin } from "./useAgentPin";
 
 const commands = vi.hoisted(() => ({
@@ -105,7 +106,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("Pin as agent", () => {
+describe("Promote to agent", () => {
   it.each([
     ["settled", (actions: ReturnType<typeof useThreadActions>) => actions.settleThread(target)],
     [
@@ -137,5 +138,28 @@ describe("Pin as agent", () => {
     commands.pin.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("down"))));
     await useAgentPin().pinAsAgent(target);
     expect(commands.setTag).not.toHaveBeenCalled();
+  });
+});
+
+describe("Move to Inbox", () => {
+  it("clears the tag, then unpins", async () => {
+    await useAgentPin().unpinAgent(target);
+    expect(commands.setTag).toHaveBeenCalledExactlyOnceWith({
+      environmentId: target.environmentId,
+      input: { threadId: target.threadId, tag: AGENT_THREAD_TAG, tagged: false },
+    });
+    expect(commands.setTag.mock.invocationCallOrder[0]).toBeLessThan(
+      commands.unpin.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("names the action the user chose when it fails", async () => {
+    const addToast = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+    commands.setTag.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("down"))));
+    await useAgentPin().unpinAgent(target);
+    expect(addToast).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Failed to move agent to Inbox", description: "down" }),
+    );
+    expect(commands.unpin).not.toHaveBeenCalled();
   });
 });

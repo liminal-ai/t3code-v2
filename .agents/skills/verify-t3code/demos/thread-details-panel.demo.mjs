@@ -130,8 +130,7 @@ export async function seed({ page, t3v, checkout }) {
   ]) {
     await sidebar.locator(sidebarRow(title)).first().click({ button: "right" });
     const item = page.getByRole("menuitem", {
-      name: agent ? "Pin as agent" : "Unpin agent",
-      exact: true,
+      name: agent ? /^(Promote to|Pin as) agent$/ : /^(Move to Inbox|Unpin agent)$/,
     });
     if ((await item.count()) > 0) await item.click();
     else await page.keyboard.press("Escape");
@@ -296,8 +295,8 @@ export default {
     },
     {
       id: "pinned",
-      say: "Pinned as agent sits last, so on a short panel it is the row that scrolls. Unpin is a click away.",
-      caption: "Pinned as agent, one row",
+      say: "The Agent row sits last, so on a short panel it is the row that scrolls. Move to Inbox is a click away.",
+      caption: "The Agent row, last",
       ready: CARD,
       highlight: [PINNED],
       steps: [

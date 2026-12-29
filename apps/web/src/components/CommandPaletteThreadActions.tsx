@@ -6,10 +6,13 @@ import {
   CircleCheckIcon,
   ClockIcon,
   CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
   FolderIcon,
   FolderPlusIcon,
   GitBranchIcon,
   HashIcon,
+  InboxIcon,
   type LucideIcon,
   ListTreeIcon,
   UngroupIcon,
@@ -42,10 +45,13 @@ const ICONS: Record<string, LucideIcon> = {
   "circle-check": CircleCheckIcon,
   clock: ClockIcon,
   copy: CopyIcon,
+  eye: EyeIcon,
+  "eye-off": EyeOffIcon,
   folder: FolderIcon,
   "folder-plus": FolderPlusIcon,
   "git-branch": GitBranchIcon,
   hash: HashIcon,
+  inbox: InboxIcon,
   "mail-open": MailOpenIcon,
   "message-square": MessageSquareIcon,
   "message-square-plus": MessageSquarePlusIcon,
@@ -68,6 +74,7 @@ const SKIPPED: ReadonlySet<ThreadActionMenuId> = new Set([
 
 const SEARCH_TERMS: Partial<Record<ThreadActionMenuId, ReadonlyArray<string>>> = {
   popout: ["popout", "pop out", "detach", "window", "new window", "main window"],
+  "agent-unpin": ["agent", "unpin"],
 };
 
 /** The open thread's menu actions (settle, pin, snooze, archive...) as palette rows. */
