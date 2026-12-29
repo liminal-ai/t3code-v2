@@ -154,7 +154,7 @@ node $DEMO publish $OUT --repo liminal-ai/t3code-v2 --pr <n> --dry-run
 node $DEMO publish $OUT --repo liminal-ai/t3code-v2 --pr <n>
 ```
 
-The first `mux` measures the probe's drift on the dry run. The second makes the video. `publish` keeps one PR comment that starts with `<!-- narrated-demo -->`. It rewrites an older `<!-- t3code-demo -->` comment to that marker. Lee accepts the video in a PR comment, and the merge waits for it.
+The first `mux` measures the probe's drift on the dry run. The second makes the video. `publish` keeps one PR comment that starts with `<!-- narrated-demo -->`. It rewrites an older `<!-- t3code-demo -->` comment to that marker. The merge waits for a PR comment that accepts the video, and `.agents/merge-brief.md` says who accepts it and what the comment names.
 
 To check the engine after a change, record the sample against one dev server. `demos/sample.demo.mjs` exports one `{ scenes }` list, so its `record` takes no `--side` and writes `$OUT/run/`:
 
@@ -178,7 +178,7 @@ An idle wait or a timing probe needs a server without the watcher. During one id
 
 ## Release check
 
-A dev server runs the worktree's source, so it cannot show a fault that only the packaged release has, such as a dependency the archive leaves out. Before anyone asks Lee for a cutover, run these three checks in order. Do not start step 3 until steps 1 and 2 pass. Link the `pre` report, which lists every checked instance, in the cutover ask.
+A dev server runs the worktree's source, so it cannot show a fault that only the packaged release has, such as a dependency the archive leaves out. Before anyone asks for or authorizes a cutover, run these three checks in order. Do not start step 3 until steps 1 and 2 pass. Link the `pre` report, which lists every checked instance, in the cutover ask.
 
 1. **Seam tests.** Run the seam tests in `FORK.md`.
 2. **Feature drives.** Run the feature drives `.agents/merge-brief.md` names.
