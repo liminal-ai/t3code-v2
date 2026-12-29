@@ -3705,7 +3705,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                   allowNonZeroExit: true,
                 }).pipe(
                   Effect.flatMap((deleted) =>
-                    deleted.exitCode === 0
+                    deleted.exitCode === 0 || input.markUndeleted !== true
                       ? Effect.void
                       : discardCheckpointRef(input.cwd, checkpointRef),
                   ),
@@ -3717,7 +3717,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         if (!(yield* hasGitlinks(input.cwd))) return;
         const submodules = yield* listSubmodules(input.cwd).pipe(Effect.orElseSucceed(() => []));
         for (const cwd of submodules) {
-          yield* checkpoints.deleteCheckpointRefs({ cwd, checkpointRefs: uniqueRefs });
+          yield* checkpoints.deleteCheckpointRefs({ ...input, cwd, checkpointRefs: uniqueRefs });
         }
       },
     ),

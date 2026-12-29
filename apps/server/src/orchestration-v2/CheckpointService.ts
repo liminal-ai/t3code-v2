@@ -1282,6 +1282,7 @@ export const layer: Layer.Layer<
                   checkpointRefs: yield* Effect.forEach(input.ordinals, (ordinalWithinScope) =>
                     checkpointRefFor({ scopeId: scope.id, ordinalWithinScope }),
                   ),
+                  markUndeleted: true,
                 });
               }),
             ).pipe(
@@ -1329,6 +1330,7 @@ export const layer: Layer.Layer<
         checkpointStore.deleteCheckpointRefs({
           cwd: input.scope.cwd,
           checkpointRefs: input.checkpoints.map((checkpoint) => checkpoint.ref),
+          markUndeleted: true,
         }),
       ).pipe(
         Effect.mapError(

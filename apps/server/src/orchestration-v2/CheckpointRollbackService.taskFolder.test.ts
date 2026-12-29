@@ -935,3 +935,37 @@ it.live.each([
     }),
   ),
 );
+
+it.live("a lock left on the recovery snapshot does not stop later rewinds", () =>
+  withThread({ projectIsRepository: true }, (thread) =>
+    Effect.gen(function* () {
+      const { path, folders, write, read } = thread;
+      const file = path.join(folders.shop, "a.txt");
+      yield* thread.turn(1, write(file, "1"));
+      yield* thread.turn(2, write(file, "2"));
+      const { checkpoints, checkpointScopes } = yield* thread.records;
+      const root = checkpointScopes.find((scope) => scope.label === undefined)!;
+      const { ref } = checkpoints.find((checkpoint) => checkpoint.scopeId === root.id)!;
+      const recovery = ref.replace(/ordinal\/\d+$/, "pre-rewind");
+      // What a server killed while it drops the snapshot of an earlier rewind leaves.
+      yield* thread.run(folders.shop, "update-ref", recovery, "HEAD");
+      yield* write(
+        path.resolve(
+          folders.shop,
+          yield* thread.run(folders.shop, "rev-parse", "--git-path", `${recovery}.lock`),
+        ),
+        "",
+      );
+
+      yield* thread.rewind(1, CommandId.make("command:rewind:locked-first"));
+      yield* thread.turn(3, write(file, "3"));
+      yield* thread.rewind(1, CommandId.make("command:rewind:locked-second"));
+
+      assert.equal(yield* read(file), "1");
+      assert.equal(
+        yield* thread.run(folders.shop, "for-each-ref", "--format=%(refname)", `${recovery}*`),
+        recovery,
+      );
+    }),
+  ),
+);

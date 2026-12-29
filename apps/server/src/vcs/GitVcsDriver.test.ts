@@ -2354,7 +2354,15 @@ it.effect("reads a checkpoint as deleted when a lock keeps Git from deleting it"
     const lock = path.join(cwd, ".git", `${ref(2)}.lock`);
     yield* fileSystem.writeFileString(lock, "");
 
-    yield* driver.checkpoints.deleteCheckpointRefs({ cwd, checkpointRefs: [ref(1), ref(2)] });
+    // A recovery copy is deleted without the mark, so one Git cannot delete still counts.
+    yield* driver.checkpoints.deleteCheckpointRefs({ cwd, checkpointRefs: [ref(2)] });
+    assert.isTrue(yield* has(2));
+
+    yield* driver.checkpoints.deleteCheckpointRefs({
+      cwd,
+      checkpointRefs: [ref(1), ref(2)],
+      markUndeleted: true,
+    });
 
     assert.deepStrictEqual([yield* has(1), yield* has(2), yield* has(3)], [false, false, true]);
     // The lock and the ref under it are left as they were.
