@@ -26,9 +26,14 @@ import * as Schema from "effect/Schema";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as ServerConfig from "../config.ts";
-import { refuseReplacedRepositories, ReplacedRepositoryError } from "../fork/ReplacedRepository.ts";
+import {
+  checkoutAround,
+  refuseReplacedRepositories,
+  ReplacedRepositoryError,
+} from "../fork/ReplacedRepository.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
+import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
   withCheckpointRestoreReservation,
@@ -420,20 +425,40 @@ export const layer: Layer.Layer<
       // The task folder can be recorded under another name than the thread's own, through a link.
       const realPath = (folder: string) =>
         fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => path.resolve(folder)));
-      /** What the thread's own folder stands for in the project, and whether T3 makes it. */
-      const readThreadFolder = Effect.gen(function* () {
+      /** The checkout the thread's own folder is in, and the project's checkout it stands for. */
+      const readThreadCheckout = Effect.gen(function* () {
+        const cwd = yield* realPath(scope.cwd);
+        const isManaged =
+          taskFolder === null &&
+          worktreePath !== null &&
+          (yield* isManagedWorktreePath(worktreePath));
+        const slots = yield* Effect.forEach(
+          taskFolder === null
+            ? isManaged
+              ? [cwd]
+              : []
+            : [taskFolder.projectPath, ...taskFolder.repositories.map((one) => one.worktreePath)],
+          realPath,
+        );
+        // T3 can put a slot's checkout back. Until then Git answers for a repository around it.
+        if (slots.includes(cwd) && !(yield* fileSystem.exists(path.join(cwd, ".git")))) return null;
+        const checkout = yield* checkoutAround(cwd);
+        if (checkout === null) return null;
         if (taskFolder === null) {
           const project = yield* projects.get(context.thread.projectId, { includeDeleted: true });
-          return {
-            projectCheckout: Option.getOrUndefined(project)?.workspaceRoot,
-            isWorktreeSlot: worktreePath !== null && (yield* isManagedWorktreePath(worktreePath)),
-          };
+          return Option.isNone(project)
+            ? null
+            : {
+                cwd: checkout,
+                projectCheckout: project.value.workspaceRoot,
+                isWorktreeSlot: isManaged,
+              };
         }
-        const cwd = yield* realPath(scope.cwd);
-        const fromRoot = path.relative(yield* realPath(taskFolder.root), cwd);
+        const root = yield* realPath(taskFolder.root);
+        if (!isWithinRoot(path, checkout, root)) return null;
         // The thread can work in one of the folder's repositories, or in a submodule of one.
         const repositories =
-          cwd === (yield* realPath(taskFolder.projectPath))
+          checkout === (yield* realPath(taskFolder.projectPath))
             ? []
             : yield* repositoriesFrom(taskFolder.projectPath);
         const submodules = yield* Effect.forEach(
@@ -441,10 +466,15 @@ export const layer: Layer.Layer<
           (repository) => realPath(repository.scope.cwd),
         );
         return {
-          projectCheckout: path.join(taskFolder.anchor, fromRoot),
-          isWorktreeSlot: !submodules.includes(cwd),
+          cwd: checkout,
+          projectCheckout: path.join(taskFolder.anchor, path.relative(root, checkout)),
+          isWorktreeSlot: !submodules.includes(checkout),
         };
-      });
+      }).pipe(
+        Effect.provideService(GitVcsDriver.GitVcsDriver, git),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
       // Only folders the rewind would restore. A submodule's Git directory is never the project's.
       const refuseReplaced = Effect.fnUntraced(function* (
         repositoryTargets: ReadonlyArray<{
@@ -453,11 +483,9 @@ export const layer: Layer.Layer<
           readonly checkpoint: Pick<OrchestrationV2Checkpoint, "ref">;
         }>,
       ) {
-        const { projectCheckout, isWorktreeSlot } = yield* readThreadFolder;
+        const own = checkpoint.status === "ready" ? yield* readThreadCheckout : null;
         yield* refuseReplacedRepositories([
-          ...(checkpoint.status === "ready" && projectCheckout !== undefined
-            ? [{ cwd: scope.cwd, projectCheckout, ref: checkpoint.ref, isWorktreeSlot }]
-            : []),
+          ...(own === null ? [] : [{ ...own, ref: checkpoint.ref }]),
           ...repositoryTargets.map((target) => ({
             cwd: target.scope.cwd,
             projectCheckout: target.scope.repositoryPath ?? target.scope.cwd,

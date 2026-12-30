@@ -11,7 +11,7 @@ import * as Schema from "effect/Schema";
 
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 
-/** A folder a file rewind would restore. */
+/** A checkout a file rewind would restore, in whole or in part. */
 export interface RewindFolder {
   readonly cwd: string;
   readonly projectCheckout: string;
@@ -33,41 +33,56 @@ export class ReplacedRepositoryError extends Schema.TaggedError<ReplacedReposito
   }
 }
 
+const operation = "fork.replacedRepository";
+
+const ask = Effect.fnUntraced(function* (cwd: string, ...args: ReadonlyArray<string>) {
+  const git = yield* GitVcsDriver.GitVcsDriver;
+  return yield* git.execute({
+    operation,
+    cwd,
+    args,
+    // A partial clone would ask its remote for a commit it does not have.
+    env: { LC_ALL: "C", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+    allowNonZeroExit: true,
+  });
+});
+
+/** A path of the repository Git works in from `cwd`; null when there is none. */
+const repositoryPath = Effect.fnUntraced(function* (
+  cwd: string,
+  which: "--git-common-dir" | "--show-toplevel",
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  if (!(yield* fileSystem.exists(cwd))) return null;
+  const { exitCode, stdout, stderr } = yield* ask(cwd, "rev-parse", which);
+  if (exitCode === 0)
+    return path.resolve(yield* fileSystem.realPath(cwd), stdout.replace(/\r?\n$/, ""));
+  if (stderr.includes("fatal: not a git repository")) return null;
+  // Any other answer is not "none".
+  return yield* new VcsProcessExitError({
+    operation,
+    command: "git rev-parse",
+    cwd,
+    exitCode,
+    detail: stderr.trim() || "git rev-parse failed",
+  });
+});
+
+/** The checkout Git works in from `cwd`, which can be a folder above it; null when there is none. */
+export const checkoutAround = (cwd: string) => repositoryPath(cwd, "--show-toplevel");
+
 /** Fails when a folder is in another repository than its project's and may not be the snapshot's. */
 export const refuseReplacedRepositories = Effect.fn("fork.refuseReplacedRepositories")(function* (
   folders: ReadonlyArray<RewindFolder>,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const git = yield* GitVcsDriver.GitVcsDriver;
 
-  const operation = "fork.replacedRepository";
-  const ask = (cwd: string, ...args: ReadonlyArray<string>) =>
-    git.execute({
-      operation,
-      cwd,
-      args,
-      // A partial clone would ask its remote for a commit it does not have.
-      env: { LC_ALL: "C", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
-      allowNonZeroExit: true,
-    });
-
-  /** The Git directory all of a repository's worktrees share, however it is spelled; null for none. */
+  /** All of a repository's worktrees share its Git directory, however it is spelled. */
   const repositoryAt = Effect.fnUntraced(function* (cwd: string) {
-    if (!(yield* fileSystem.exists(cwd))) return null;
-    const { exitCode, stdout, stderr } = yield* ask(cwd, "rev-parse", "--git-common-dir");
-    if (exitCode !== 0) {
-      if (stderr.includes("fatal: not a git repository")) return null;
-      // Any other answer is not "none".
-      return yield* new VcsProcessExitError({
-        operation,
-        command: "git rev-parse",
-        cwd,
-        exitCode,
-        detail: stderr.trim() || "git rev-parse failed",
-      });
-    }
-    const gitDir = path.resolve(yield* fileSystem.realPath(cwd), stdout.replace(/\r?\n$/, ""));
+    const gitDir = yield* repositoryPath(cwd, "--git-common-dir");
+    if (gitDir === null) return null;
     const { dev, ino } = yield* fileSystem.stat(gitDir);
     return `${dev}:${Option.getOrElse(ino, () => gitDir)}`;
   });

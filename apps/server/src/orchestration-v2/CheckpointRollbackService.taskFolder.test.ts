@@ -72,6 +72,8 @@ interface Options {
   readonly singleWorktree?: "made by T3" | "chosen";
   /** Change directory took the thread here, inside the project folder: such as `api`, or `.`. */
   readonly threadFolder?: string;
+  /** The thread was launched in `threadFolder` instead, so it has the branch checked out there. */
+  readonly launchedThere?: boolean;
   /** T3 knows the folder it keeps worktrees in by a symbolic link's name. */
   readonly linkedWorktrees?: boolean;
   /** Lays the task folder out without `api`, as when someone chose its repositories. */
@@ -374,7 +376,10 @@ const taskFolderThread = Effect.fn(function* (state: State, options: Options) {
       title: "Rewind",
       providerInstanceId,
       modelSelection,
-      branch: options.threadFolder === undefined ? worktreeBranch : null,
+      branch:
+        options.threadFolder === undefined || options.launchedThere === true
+          ? worktreeBranch
+          : null,
       worktreePath,
       activeProviderThreadId: providerThreadId,
     }),
@@ -1526,6 +1531,92 @@ it.live.each([
         assert.equal(yield* read(file), "1");
       }),
     ),
+);
+
+it.live.each([
+  { place: "a task folder", options: { threadFolder: "api/src" } },
+  { place: "a linked task folder", options: { threadFolder: "api/src", linkedWorktrees: true } },
+  { place: "a chosen folder", options: { threadFolder: "src", singleWorktree: "chosen" as const } },
+])(
+  "a file rewind refuses a copy around the plain folder a thread works in ($place)",
+  ({ options }) =>
+    withThread({ projectIsRepository: true, ...options }, (thread) =>
+      Effect.gen(function* () {
+        const { path, fileSystem, folders, taskFolder, write, state } = thread;
+        const folder = path.join(folders.shop, options.threadFolder);
+        const file = path.join(folder, "a.txt");
+        yield* thread.turn(1, write(file, "1"));
+        yield* thread.turn(2, write(file, "2"));
+        const [checkout, source] =
+          options.threadFolder === "src"
+            ? [folders.shop, taskFolder.projectRoot]
+            : [folders.api, path.join(taskFolder.projectRoot, "api")];
+        // Only the thread's own folder has work, so nothing else has a snapshot that is refused.
+        yield* fileSystem.remove(checkout, { recursive: true });
+        yield* fileSystem.copy(source, checkout);
+        yield* write(file, "its own");
+        yield* write(path.join(folder, "loose.txt"), "loose");
+        yield* thread.turn(3, write(file, "3"));
+
+        const before = yield* repositoryState(thread, checkout);
+        const failed = yield* thread.rewind(2).pipe(Effect.flip);
+        assert.include(
+          CheckpointRollbackService.rollbackFailureClientMessage(failed),
+          `Nothing was rewound. ${yield* fileSystem.realPath(checkout)} holds a separate`,
+        );
+        assert.deepEqual(yield* repositoryState(thread, checkout), before);
+        assert.deepEqual((yield* thread.recorded).runs, ["completed", "completed", "completed"]);
+        assert.deepEqual(state.provider, []);
+      }),
+    ),
+);
+
+it.live.each([
+  { place: "a task folder", options: { threadFolder: "api/src" } },
+  { place: "a submodule", options: { threadFolder: "api/lib/src" } },
+  { place: "a chosen folder", options: { threadFolder: "src", singleWorktree: "chosen" as const } },
+])("rewinds the plain folder a thread works in, and nothing around it ($place)", ({ options }) =>
+  withThread({ projectIsRepository: true, ...options }, (thread) =>
+    Effect.gen(function* () {
+      const { path, folders, taskFolder, run, write, read } = thread;
+      const folder = path.join(folders.shop, options.threadFolder);
+      if (options.threadFolder === "api/lib/src") {
+        const library = path.join(path.dirname(taskFolder.projectRoot), "web");
+        const add = ["submodule", "add", "--quiet", library, "lib"];
+        yield* run(folders.api, "-c", "protocol.file.allow=always", ...add);
+      }
+      const file = path.join(folder, "a.txt");
+      yield* thread.turn(1, write(file, "1"));
+      yield* thread.turn(2, write(file, "2"));
+      const beside = path.join(path.dirname(folder), "beside.txt");
+      yield* write(beside, "beside");
+      // Another repository with nothing to restore is no reason to refuse.
+      const source = path.join(path.dirname(taskFolder.projectRoot), "web");
+      yield* replaceWorktree(thread, { cwd: folders.web, source, by: "clone" });
+
+      yield* thread.rewind(1);
+
+      assert.deepEqual([yield* read(file), yield* read(beside)], ["1", "beside"]);
+    }),
+  ),
+);
+
+it.live("puts a thread's missing checkout back, though Git finds the project's around it", () =>
+  withThread({ projectIsRepository: true, threadFolder: "api", launchedThere: true }, (thread) =>
+    Effect.gen(function* () {
+      const { path, fileSystem, folders, write, read } = thread;
+      const file = path.join(folders.api, "a.txt");
+      yield* thread.turn(1, write(file, "1"));
+      yield* thread.turn(2, write(file, "2"));
+      yield* fileSystem.remove(folders.api, { recursive: true });
+      yield* fileSystem.makeDirectory(folders.api);
+
+      yield* thread.rewind(1);
+
+      assert.equal(yield* read(file), "1");
+      assert.isTrue(yield* fileSystem.exists(path.join(folders.api, ".git")));
+    }),
+  ),
 );
 
 it.live("rewinds the one worktree T3 made for a thread", () =>
