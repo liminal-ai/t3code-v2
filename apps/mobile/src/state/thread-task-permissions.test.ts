@@ -381,6 +381,9 @@ describe("mobile task permissions", () => {
     expect(unannounced.compactBeforeSend).toBeNull();
     await unannounced.onSendMessage();
     expect(state.enqueue).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sentFrom: "composer" }),
+    );
+    expect(state.enqueue).toHaveBeenLastCalledWith(
       expect.not.objectContaining({ compactBeforeSend: true }),
     );
     state.compactDueAt = "";
@@ -598,6 +601,9 @@ describe("mobile task permissions", () => {
     Object.assign(state.draft, { runtimeMode: "approval-required" });
     const composer = useThreadComposerState(NO_SIDE_CHATS);
     expect(await composer.onSendCommand("/goal clear")).toBe("message");
+    expect(state.enqueue).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ sentFrom: expect.anything() }),
+    );
     expect(state.enqueue).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         environmentId: "secondary",

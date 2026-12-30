@@ -1,16 +1,19 @@
 import { expect, it } from "@effect/vitest";
 import { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import * as DateTime from "effect/DateTime";
 
 import { normalizeAnswerKeys, queueEntry } from "./handlers.ts";
 
 it("queueEntry cuts queued text at a whole grapheme", () => {
   const runId = RunId.make("run-1");
+  const sent = DateTime.makeUnsafe("2026-12-29T20:00:00.000Z");
+  const edited = DateTime.makeUnsafe("2026-12-29T20:01:00.000Z");
   const entry = (text: string) =>
     queueEntry(
       {
         runs: [{ id: runId, status: "queued", userMessageId: MessageId.make("message-1") }],
-        messages: [{ id: MessageId.make("message-1"), text }],
+        messages: [{ id: MessageId.make("message-1"), text, createdAt: sent, updatedAt: edited }],
       } as unknown as Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
       runId,
       1000,
@@ -18,7 +21,14 @@ it("queueEntry cuts queued text at a whole grapheme", () => {
 
   expect(entry(`${"a".repeat(999)}🇺🇸`)).toMatchObject({ text: "a".repeat(999), truncated: true });
   expect(entry(`${"a".repeat(999)}ကါ`)).toMatchObject({ text: "a".repeat(999), truncated: true });
-  expect(entry("a".repeat(1000))).toMatchObject({ text: "a".repeat(1000), truncated: false });
+  expect(entry("a".repeat(1000))).toEqual({
+    queuedRunId: runId,
+    messageId: "message-1",
+    sentAt: "2026-12-29T20:00:00.000Z",
+    updatedAt: "2026-12-29T20:01:00.000Z",
+    text: "a".repeat(1000),
+    truncated: false,
+  });
 });
 
 it("normalizeAnswerKeys unwraps a quoted key only when it uniquely matches a question id", () => {

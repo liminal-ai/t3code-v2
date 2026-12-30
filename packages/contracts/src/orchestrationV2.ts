@@ -3985,6 +3985,11 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("message.dispatch"),
+    /**
+     * The client says its message composer sent this. Set only there, never by default, and not
+     * stored. It is no proof that a person typed the text.
+     */
+    sentFrom: Schema.optional(Schema.Literal("composer")),
     notification: Schema.optional(OrchestrationV2Notification),
     /** Sends this pending guest message; the server uses the guest's text, not `text`. */
     guestMessageId: Schema.optional(GuestMessageId),

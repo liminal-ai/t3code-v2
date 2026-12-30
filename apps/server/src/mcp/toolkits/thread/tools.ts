@@ -3,6 +3,7 @@ import {
   TrimmedNonEmptyString,
   RuntimeRequestId,
   IsoDateTime,
+  MessageId,
   ThreadId,
   RunId,
   NonNegativeInt,
@@ -109,6 +110,10 @@ const ThreadGroupTool = Tool.make("t3_thread_group", {
 
 const queueEntry = Schema.Struct({
   queuedRunId: RunId,
+  // Optional because a linked environment on an older version leaves them out.
+  messageId: Schema.optional(MessageId),
+  sentAt: Schema.optional(IsoDateTime),
+  updatedAt: Schema.optional(IsoDateTime),
   text: Schema.String,
   truncated: Schema.Boolean,
 });

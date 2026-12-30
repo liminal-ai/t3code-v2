@@ -1066,6 +1066,7 @@ export function createThreadOutboxDelivery(): {
       input: {
         commandId: queuedMessage.commandId,
         creationSource: "mobile",
+        ...(queuedMessage.sentFrom === undefined ? {} : { sentFrom: queuedMessage.sentFrom }),
         threadId: queuedMessage.threadId,
         message: {
           messageId: queuedMessage.messageId,

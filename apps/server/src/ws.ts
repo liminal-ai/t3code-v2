@@ -278,6 +278,7 @@ import * as ServerSettings from "./serverSettings.ts";
 import * as AgentCatchUpRpc from "./fork/AgentCatchUpRpc.ts";
 import * as ArtifactRpc from "./fork/artifacts/ArtifactRpc.ts";
 import * as BoatRpc from "./fork/boat/BoatRpc.ts";
+import * as DirectSendSignal from "./fork/DirectSendSignal.ts";
 import * as ForkSettingsRpc from "./fork/ForkSettingsRpc.ts";
 import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
@@ -3282,6 +3283,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
       const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const analytics = yield* AnalyticsService.AnalyticsService;
+      const observeDirectSend = yield* DirectSendSignal.DirectSendObserver;
       const recordClientCommandAnalytics = (command: OrchestrationV2Command) => {
         const usage = commandFeatureUsage(command);
         return Effect.all(
@@ -3344,6 +3346,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                   ),
                 )
                 .pipe(
+                  Effect.tap((result) => observeDirectSend(command, result)),
                   Effect.tap((result) =>
                     result.replayed ? Effect.void : recordClientCommandAnalytics(command),
                   ),
