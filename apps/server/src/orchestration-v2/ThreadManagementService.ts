@@ -830,9 +830,12 @@ const make = Effect.gen(function* () {
       Effect.andThen(orchestrator.getCheckpointContext(threadId)),
     );
 
-  const getThreadSnapshot: ThreadManagementServiceShape["getThreadSnapshot"] = (threadId) =>
+  const getThreadSnapshot: ThreadManagementServiceShape["getThreadSnapshot"] = (
+    threadId,
+    options,
+  ) =>
     ensureProjectionTranscript(threadId).pipe(
-      Effect.andThen(orchestrator.getThreadSnapshot(threadId)),
+      Effect.andThen(orchestrator.getThreadSnapshot(threadId, options)),
       Effect.map((snapshot) => {
         observe?.("snapshot", snapshot.projection.visibleTurnItems);
         return snapshot;

@@ -59,6 +59,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { WHOLE_THREAD_MAX_STORED_BYTES } from "./ThreadStream.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 
 const decodeBounded = Schema.decodeUnknownSync(
@@ -567,6 +568,37 @@ it.layer(TestLayer)("compact bounded snapshot transport", (it) => {
         assert.notProperty(encodeStreamItem(plain.raw), "ids");
         assert.property(encodeStreamItem(table.raw), "ids");
         assert.deepStrictEqual(table.decoded, plain.decoded);
+      }),
+    );
+
+    it.effect("WS: a client without bounded snapshots gets an error over the size limit", () =>
+      Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const limits: Array<number | undefined> = [];
+        const withLimit = (maxStoredBytes: number) =>
+          Effect.provideService(ThreadManagementService.ThreadManagementService, {
+            ...threads,
+            getThreadSnapshot: (id, options) => {
+              limits.push(options?.maxStoredBytes);
+              return threads.getThreadSnapshot(id, { maxStoredBytes });
+            },
+          });
+        const refused = yield* firstSnapshot({ threadId }).pipe(withLimit(256), Effect.flip);
+        assert.strictEqual(refused._tag, "OrchestrationV2GetThreadProjectionError");
+        // A client that accepts bounded snapshots opens the same thread.
+        yield* firstSnapshot({ threadId, acceptBoundedSnapshot: true }).pipe(withLimit(256));
+
+        const full = yield* firstSnapshot({ threadId }).pipe(
+          withLimit(WHOLE_THREAD_MAX_STORED_BYTES),
+        );
+        assert.deepStrictEqual(
+          itemIds(full.decoded.projection),
+          itemIds((yield* threads.getThreadSnapshot(threadId)).projection),
+        );
+        assert.deepStrictEqual(limits, [
+          WHOLE_THREAD_MAX_STORED_BYTES,
+          WHOLE_THREAD_MAX_STORED_BYTES,
+        ]);
       }),
     );
 

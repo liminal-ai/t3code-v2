@@ -71,6 +71,7 @@ import { EventSinkV2 } from "./EventSink.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { WHOLE_THREAD_MAX_STORED_BYTES } from "./ThreadStream.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import {
   encodeThreadHistoryCursor,
@@ -412,6 +413,62 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
 
 const decodeThreadSnapshot = Schema.decodeUnknownSync(
   Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot),
+);
+
+it.effect("refuses a full snapshot over the size limit and still serves the bounded one", () =>
+  Effect.gen(function* () {
+    const limits: Array<number | undefined> = [];
+    let maxStoredBytes = 1_024;
+    let stored: ThreadManagementService.ThreadManagementServiceShape["getThreadSnapshot"];
+    // The real read at a lower limit: the route's own limit would need a very large thread.
+    const { services, eventSink, handler } = yield* serveOrchestrationHttp(
+      () => true,
+      (threadId, options) => {
+        limits.push(options?.maxStoredBytes);
+        return stored(threadId, { maxStoredBytes });
+      },
+    );
+    stored = Context.get(
+      services,
+      ThreadManagementService.ThreadManagementService,
+    ).getThreadSnapshot;
+    yield* eventSink.write({
+      events: items.map((item) => ({
+        id: EventId.make(`create-${item.id}`),
+        type: "turn-item.updated" as const,
+        threadId: thread.id,
+        occurredAt: now,
+        payload: item,
+      })),
+    });
+    const read = (path: string) =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${path}`, {
+            headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+          }),
+        ),
+      );
+
+    const refused = yield* read(thread.id);
+    expect(refused.status).toBe(400);
+    expect(yield* Effect.promise(() => refused.json())).toMatchObject({
+      _tag: "EnvironmentRequestInvalidError",
+      reason: "thread_transcript_too_large",
+    });
+    expect((yield* read(`${thread.id}/bounded`)).status).toBe(200);
+    // The export keeps its own limit.
+    expect((yield* read(`${thread.id}/transcript`)).status).toBe(200);
+    expect((yield* read("missing")).status).toBe(404);
+
+    maxStoredBytes = WHOLE_THREAD_MAX_STORED_BYTES;
+    expect((yield* read(thread.id)).status).toBe(200);
+    expect(limits).toEqual([
+      WHOLE_THREAD_MAX_STORED_BYTES,
+      WHOLE_THREAD_MAX_STORED_BYTES,
+      WHOLE_THREAD_MAX_STORED_BYTES,
+    ]);
+  }),
 );
 
 it.effect("streams the full snapshot with the endpoint's errors", () =>

@@ -35,6 +35,12 @@ export const THREAD_RESUME_MAX_REPLAY_ENCODED_BYTES = 1_048_576;
 /** Decoded objects and temporary strings exceed stored JSON size, even before wire slimming. */
 const THREAD_RESUME_MAX_RAW_PAYLOAD_BYTES = 1_048_576;
 
+/**
+ * Stored bytes one whole-thread read may load. The records are decoded and encoded in memory, at
+ * several times this size, before any of them is sent; larger threads load in pages.
+ */
+export const WHOLE_THREAD_MAX_STORED_BYTES = 32 * 1_048_576;
+
 export function isThreadReplayRawPayloadSafe(rawPayloadBytes: number): boolean {
   return rawPayloadBytes <= THREAD_RESUME_MAX_RAW_PAYLOAD_BYTES;
 }

@@ -233,10 +233,23 @@ export class ProjectionStoreReadError extends Schema.TaggedError<ProjectionStore
   }
 }
 
+/** The thread, with the threads it was forked from, stores more than the caller agreed to load. */
+export class ProjectionStoreThreadTooLargeError extends Schema.TaggedError<ProjectionStoreThreadTooLargeError>()(
+  "ProjectionStoreThreadTooLargeError",
+  {
+    threadId: ThreadId,
+  },
+) {
+  override get message(): string {
+    return `Thread ${this.threadId} is too large to load whole.`;
+  }
+}
+
 export const ProjectionStoreV2Error = Schema.Union([
   ProjectionStoreSetupError,
   ProjectionStoreApplyEventError,
   ProjectionStoreThreadNotFoundError,
+  ProjectionStoreThreadTooLargeError,
   ProjectionStoreReadError,
 ]);
 export type ProjectionStoreV2Error = typeof ProjectionStoreV2Error.Type;
@@ -1371,7 +1384,15 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<ThreadId>,
     ProjectionStoreV2Error
   >;
-  readonly getThreadSnapshot: (threadId: ThreadId) => Effect.Effect<
+  /**
+   * The whole thread, with the history it inherited, held in memory at once. With
+   * `maxStoredBytes`, a thread that stores more fails with `ProjectionStoreThreadTooLargeError`
+   * before its records are read.
+   */
+  readonly getThreadSnapshot: (
+    threadId: ThreadId,
+    options?: { readonly maxStoredBytes: number },
+  ) => Effect.Effect<
     {
       readonly schemaVersion: number;
       readonly snapshotSequence: number;
@@ -2180,8 +2201,26 @@ const decodeContextTransferPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ContextTransferJsonSchema),
 );
 
+/** Tables whose rows for a thread a read without a window loads whole. */
+const WHOLE_THREAD_TABLES = [
+  "runs",
+  "run_attempts",
+  "nodes",
+  "subagents",
+  "provider_threads",
+  "provider_turns",
+  "runtime_requests",
+  "messages",
+  "plans",
+  "turn_items",
+  "checkpoint_scopes",
+  "checkpoints",
+  "context_handoffs",
+] as const;
+
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
 const isProjectionStoreReadError = Schema.is(ProjectionStoreReadError);
+const isProjectionStoreThreadTooLargeError = Schema.is(ProjectionStoreThreadTooLargeError);
 
 function parseEncodedPayload(json: string): Record<string, unknown> {
   return JSON.parse(json) as Record<string, unknown>;
@@ -7278,10 +7317,28 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ),
     );
 
+    // Sums sizes inside SQLite, so no payload reaches this process. Covers the per-thread tables
+    // that a read without a window loads whole.
+    const getStoredBytes = (threadId: ThreadId) => {
+      const total = (table: string, where: Statement.Fragment) =>
+        sql`(SELECT COALESCE(SUM(octet_length(payload_json)), 0) FROM ${sql.literal(`orchestration_v2_projection_${table}`)} WHERE ${where})`;
+      const totals = [
+        ...WHOLE_THREAD_TABLES.map((table) => total(table, sql`thread_id = ${threadId}`)),
+        total(
+          "context_transfers",
+          sql`source_thread_id = ${threadId} OR target_thread_id = ${threadId}`,
+        ),
+      ];
+      return sql<{ readonly bytes: number }>`
+        SELECT ${totals.reduce((sum, bytes) => sql`${sum} + ${bytes}`)} AS bytes
+      `.pipe(Effect.map((rows) => rows[0]?.bytes ?? 0));
+    };
+
     const readProjection: (
       threadId: ThreadId,
       seenThreadIds: ReadonlySet<ThreadId>,
       window?: ProjectionWindow,
+      maxStoredBytes?: number,
     ) => Effect.Effect<OrchestrationV2ThreadProjection, ProjectionStoreV2Error> = Effect.fn(
       "ProjectionStore.readProjection",
     )(
@@ -7289,7 +7346,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         threadId: ThreadId,
         seenThreadIds: ReadonlySet<ThreadId>,
         window?: ProjectionWindow,
+        maxStoredBytes?: number,
       ) {
+        let sourceMaxStoredBytes: number | undefined;
+        if (maxStoredBytes !== undefined) {
+          sourceMaxStoredBytes = maxStoredBytes - (yield* getStoredBytes(threadId));
+          if (sourceMaxStoredBytes < 0) {
+            return yield* new ProjectionStoreThreadTooLargeError({ threadId });
+          }
+        }
         const localWindow =
           window?.suppressLocal === true ||
           (window?.historyAnchor !== undefined && window.historyAnchor.threadId !== threadId)
@@ -7477,6 +7542,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ),
               }
             : sourceWindow,
+          sourceMaxStoredBytes,
         );
         return {
           ...projection,
@@ -7487,10 +7553,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           }),
         };
       },
-      (effect, threadId, _seenThreadIds, _window?) =>
+      (effect, threadId, _seenThreadIds, _window?, _maxStoredBytes?) =>
         effect.pipe(
           Effect.mapError((cause) =>
-            isProjectionStoreThreadNotFoundError(cause) || isProjectionStoreReadError(cause)
+            isProjectionStoreThreadNotFoundError(cause) ||
+            isProjectionStoreThreadTooLargeError(cause) ||
+            isProjectionStoreReadError(cause)
               ? cause
               : new ProjectionStoreReadError({ threadId, cause }),
           ),
@@ -10636,14 +10704,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
     );
 
-    const getThreadSnapshot: ProjectionStoreV2Shape["getThreadSnapshot"] = (threadId) =>
+    const getThreadSnapshot: ProjectionStoreV2Shape["getThreadSnapshot"] = (threadId, options) =>
       sql
         .withTransaction(
           Effect.gen(function* () {
-            const projection = yield* getThreadProjection(threadId);
-            // Deletion keeps the rows for surviving forks; a client reads the thread as gone.
-            if (projection.thread.deletedAt !== null)
+            // Deletion keeps the rows for surviving forks; a client reads the thread as gone,
+            // however large it is.
+            const deleted = yield* sql`
+              SELECT 1 FROM orchestration_v2_projection_threads
+              WHERE thread_id = ${threadId} AND deleted_at IS NOT NULL
+            `;
+            if (deleted.length > 0)
               return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+            const projection = yield* readProjection(
+              threadId,
+              new Set(),
+              undefined,
+              options?.maxStoredBytes,
+            );
             const rows = yield* sql<{ readonly snapshot_sequence: number | null }>`
             SELECT MAX(sequence) AS snapshot_sequence
             FROM orchestration_events
@@ -10660,7 +10738,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
         .pipe(
           Effect.mapError((cause) =>
-            isProjectionStoreThreadNotFoundError(cause) || isProjectionStoreReadError(cause)
+            isProjectionStoreThreadNotFoundError(cause) ||
+            isProjectionStoreThreadTooLargeError(cause) ||
+            isProjectionStoreReadError(cause)
               ? cause
               : new ProjectionStoreReadError({ threadId, cause }),
           ),

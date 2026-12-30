@@ -4135,6 +4135,176 @@ it.effect("SQL snapshot windows leave handoff bodies in SQLite without changing 
   }).pipe(Effect.provide(layerTest)),
 );
 
+// Adds up what a thread stores from the schema, not from the store's own list of tables, so a new
+// per-thread table that the limit misses fails here. Sessions belong to a provider, not a thread.
+const storedThreadBytes = Effect.fn(function* (threadId: ThreadId) {
+  const sql = yield* SqlClient.SqlClient;
+  const tables = yield* sql<{ readonly name: string; readonly columns: string }>`
+    SELECT m.name AS name, group_concat(c.name) AS columns
+    FROM sqlite_master AS m, pragma_table_info(m.name) AS c
+    WHERE m.type = 'table' AND m.name GLOB 'orchestration_v2_projection_*'
+      AND m.name NOT IN (
+        'orchestration_v2_projection_threads', 'orchestration_v2_projection_provider_sessions'
+      )
+    GROUP BY m.name
+  `;
+  let bytes = 0;
+  for (const table of tables) {
+    const columns = table.columns.split(",");
+    if (!columns.includes("payload_json")) continue;
+    const owner = columns.includes("thread_id")
+      ? sql`thread_id = ${threadId}`
+      : sql`${threadId} IN (source_thread_id, target_thread_id)`;
+    const rows = yield* sql<{ readonly payload_json: string }>`
+      SELECT payload_json FROM ${sql.literal(table.name)} WHERE ${owner}
+    `;
+    for (const row of rows) bytes += Buffer.byteLength(row.payload_json, "utf8");
+  }
+  return bytes;
+});
+
+const recordStatements = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
+  const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+  return effect.pipe(
+    Effect.provideService(Statement.CurrentTransformer, (statement) => {
+      statements.push(statement.compile());
+      return Effect.succeed(statement);
+    }),
+    Effect.map((value) => ({ value, statements })),
+  );
+};
+// Whether a statement hands a thread's stored records to the server, rather than their size.
+const readsRecordsOf =
+  (threadId: ThreadId) =>
+  ([text, params]: readonly [string, ReadonlyArray<unknown>]) =>
+    params.includes(threadId) &&
+    text.replaceAll("octet_length(payload_json)", "").includes("payload_json");
+
+it.effect("a whole-thread read refuses a thread over its limit before reading its records", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const at = DateTime.makeUnsafe(Date.UTC(2026, 11, 30, 12));
+    const id = ThreadId.make("thread:whole-read-limit");
+    const thread = makeThread(id, at);
+    yield* store.apply(threadCreatedEvent("event:whole-read-limit:created", thread));
+    // Many small rows, in more than one table, with text that takes several bytes a character.
+    for (let index = 0; index < 300; index++) {
+      yield* store.apply(
+        turnItemUpdatedEvent(
+          `event:whole-read-limit:item:${index}`,
+          makeDynamicToolItem(id, TurnItemId.make(`item:whole-read-limit:${index}`), at, {
+            ordinal: index + 1,
+            output: `界 ${index}`,
+          }),
+          at,
+        ),
+      );
+    }
+    for (let index = 0; index < 20; index++) {
+      yield* store.apply(
+        messageUpdatedEvent(
+          `event:whole-read-limit:message:${index}`,
+          makeMessage(id, MessageId.make(`message:whole-read-limit:${index}`), at, {
+            text: `Message ${index}`,
+          }),
+          at,
+        ),
+      );
+    }
+
+    const bytes = yield* storedThreadBytes(id);
+    const unlimited = yield* store.getThreadSnapshot(id);
+    assert.lengthOf(unlimited.projection.turnItems, 300);
+    assert.lengthOf(unlimited.projection.messages, 20);
+    assert.deepEqual(yield* store.getThreadSnapshot(id, { maxStoredBytes: bytes }), unlimited);
+
+    const refused = yield* store
+      .getThreadSnapshot(id, { maxStoredBytes: bytes - 1 })
+      .pipe(Effect.flip, recordStatements);
+    assert.strictEqual(refused.value._tag, "ProjectionStoreThreadTooLargeError");
+    assert.isAbove(refused.statements.length, 0);
+    assert.deepEqual(refused.statements.filter(readsRecordsOf(id)), []);
+
+    // The same thread still opens in pages.
+    const window = yield* store.getThreadSnapshotWindow(id, { rowLimit: 10 });
+    assert.lengthOf(window.projection.turnItems, 10);
+
+    // A deleted thread is gone, whatever its size.
+    yield* store.apply(
+      threadCreatedEvent("event:whole-read-limit:deleted", { ...thread, deletedAt: at }),
+    );
+    const deleted = yield* store
+      .getThreadSnapshot(id, { maxStoredBytes: bytes - 1 })
+      .pipe(Effect.flip);
+    assert.strictEqual(deleted._tag, "ProjectionStoreThreadNotFoundError");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a fork's whole-thread read counts the threads it inherits from", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const at = DateTime.makeUnsafe(Date.UTC(2026, 11, 30, 12));
+    const ids = ["root", "middle", "leaf"].map((name) =>
+      ThreadId.make(`thread:fork-limit:${name}`),
+    );
+    const runIds = ids.map((id) => RunId.make(`run:${id}`));
+    for (const [level, id] of ids.entries()) {
+      const parentThreadId = ids[level - 1];
+      yield* store.apply(
+        threadCreatedEvent(
+          `event:${id}:created`,
+          makeThread(id, at, {
+            lineage: {
+              parentThreadId: parentThreadId ?? null,
+              relationshipToParent: parentThreadId === undefined ? null : "fork",
+              rootThreadId: ids[0]!,
+            },
+            forkedFrom:
+              parentThreadId === undefined
+                ? null
+                : { type: "run", threadId: parentThreadId, runId: runIds[level - 1]! },
+          }),
+        ),
+      );
+      yield* store.apply(
+        runEvent(`event:${id}:run`, "run.updated", makeRun(id, runIds[level]!, at, { ordinal: 1 })),
+      );
+      for (let index = 0; index < 5; index++) {
+        yield* store.apply(
+          turnItemUpdatedEvent(
+            `event:${id}:item:${index}`,
+            makeDynamicToolItem(id, TurnItemId.make(`item:${id}:${index}`), at, {
+              runId: runIds[level]!,
+              ordinal: index + 1,
+              output: `${id} ${index}`,
+            }),
+            at,
+          ),
+        );
+      }
+    }
+    const [root, middle, leaf] = yield* Effect.forEach(ids, storedThreadBytes);
+    const total = root! + middle! + leaf!;
+    const leafId = ids[2]!;
+
+    const unlimited = yield* store.getThreadSnapshot(leafId);
+    assert.isTrue(
+      ids.every((id) =>
+        unlimited.projection.visibleTurnItems.some((row) => row.sourceThreadId === id),
+      ),
+    );
+    assert.deepEqual(yield* store.getThreadSnapshot(leafId, { maxStoredBytes: total }), unlimited);
+
+    // Every thread fits alone; together they do not, and the root's records stay unread.
+    const refused = yield* store
+      .getThreadSnapshot(leafId, { maxStoredBytes: total - 1 })
+      .pipe(Effect.flip, recordStatements);
+    assert.strictEqual(refused.value._tag, "ProjectionStoreThreadTooLargeError");
+    assert.isAbove(refused.statements.filter(readsRecordsOf(ids[1]!)).length, 0);
+    assert.deepEqual(refused.statements.filter(readsRecordsOf(ids[0]!)), []);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a fork's bounded snapshot pages into an inherited turn longer than a window", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
