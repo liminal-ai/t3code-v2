@@ -405,6 +405,13 @@ export const signedOut = (rows) =>
     .filter((r) => r.check === "pong" && r.signIn === "unauthenticated" && !untested(r))
     .map((r) => r.instance);
 
+export function signedOutLine(rows) {
+  const out = signedOut(rows);
+  const skipped = rows.filter(untested).map((r) => r.instance);
+  const scope = skipped.length > 0 ? ` (not counting untested ${skipped.join(", ")})` : "";
+  return `Signed out per server.getConfig auth${scope}: ${out.length > 0 ? out.join(", ") : "none"}`;
+}
+
 class UsageError extends Error {}
 
 const log = (message) => console.error(`release-check: ${message}`);
@@ -721,10 +728,9 @@ export async function runAndArchive(rows, facts, startTurn, archiveOptions) {
 function writeReport(file, title, facts, rows) {
   const table = renderTable(rows);
   const verdict = passed(rows) ? "PASS" : "FAIL";
-  const out = signedOut(rows);
   const summary = [
     ...facts,
-    `Signed out per server.getConfig auth: ${out.length > 0 ? out.join(", ") : "none"}`,
+    signedOutLine(rows),
     `Passed: ${tally(rows) || "nothing ran"}`,
     `Verdict: ${verdict}`,
   ];

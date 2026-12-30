@@ -29,6 +29,7 @@ import {
   serverEnv,
   settledProviders,
   signedOut,
+  signedOutLine,
   SKILL_PROBE,
   skillProbe,
   stageScratch,
@@ -221,6 +222,49 @@ NodeTest.test("only expected codex instances get a seeded home", async () => {
   for (const step of teardown.reverse()) await step();
   NodeFS.rmSync(dir, { recursive: true });
 });
+
+for (const [name, config] of Object.entries({
+  direct: { homePath: "~/reserved" },
+  shadow: { homePath: "~/reserved", shadowHomePath: "~/reserved-shadow" },
+})) {
+  NodeTest.test(`a reserved account's sign-in is never copied from a ${name} home`, () => {
+    const dir = tempDir();
+    const home = NodePath.join(dir, "home");
+    for (const folder of [".codex", "reserved", "reserved-shadow"]) {
+      NodeFS.mkdirSync(NodePath.join(home, folder), { recursive: true });
+      for (const file of ["auth.json", "config.toml"])
+        NodeFS.writeFileSync(NodePath.join(home, folder, file), "dummy");
+    }
+    const work = NodePath.join(dir, "work");
+    const userdata = NodePath.join(work, "base/userdata");
+    NodeFS.mkdirSync(userdata, { recursive: true });
+    const { unstaged } = stageScratch(
+      {
+        prod: {
+          providerInstances: {
+            codex: { driver: "codex", config: {} },
+            codexSecurity: { driver: "codex", config },
+          },
+        },
+        expected: [provider("codex", "codex"), provider("codexSecurity", "codex")],
+        work,
+        userdata,
+        prodUserdata: NodePath.join(dir, "prod-userdata"),
+        home,
+      },
+      [],
+    );
+    const copied = NodeFS.readdirSync(work, { recursive: true }).filter((f) =>
+      /auth\.json|config\.toml/.test(f),
+    );
+    NodeFS.rmSync(dir, { recursive: true });
+    NodeAssert.deepEqual(copied.sort(), [
+      "codex-home/codex/auth.json",
+      "codex-home/codex/config.toml",
+    ]);
+    NodeAssert.equal(unstaged.size, 0);
+  });
+}
 
 NodeTest.test("a t3 that cannot spawn rejects startup instead of crashing", async () => {
   const dir = tempDir();
@@ -571,6 +615,37 @@ NodeTest.test("a reserved account fails when prod and the release differ on enab
     NodeAssert.ok(!passed([{ pass: true, archived: true }, row]));
     NodeAssert.ok(renderTable([row]).includes(`| FAIL | ${reason} |`));
   }
+});
+
+NodeTest.test("an error added to a reserved row after planning fails it and the run", () => {
+  const both = [provider("claudeAgent", "claudeAgent"), provider("codexSecurity", "codex")];
+  const rows = planRows(both, both, prod);
+  Object.assign(rows[0], { pass: true, archived: true });
+  NodeAssert.ok(passed(rows));
+  rows[1].error = "Limbase lane failed";
+  NodeAssert.ok(!passed(rows));
+  NodeAssert.ok(renderTable(rows).includes("| FAIL | Limbase lane failed |"));
+  NodeAssert.equal(tally(rows), "pong 1/2 passed");
+});
+
+NodeTest.test("the signed-out line names the untested accounts it leaves out", () => {
+  const signedOutProvider = (id, driver) => ({
+    ...provider(id, driver),
+    auth: { status: "unauthenticated" },
+  });
+  const both = [
+    provider("claudeAgent", "claudeAgent"),
+    signedOutProvider("codexSecurity", "codex"),
+  ];
+  NodeAssert.equal(
+    signedOutLine(planRows(both, both, prod)),
+    "Signed out per server.getConfig auth (not counting untested codexSecurity): none",
+  );
+  const ordinary = [signedOutProvider("codex", "codex")];
+  NodeAssert.equal(
+    signedOutLine(planRows(ordinary, ordinary, prod)),
+    "Signed out per server.getConfig auth: codex",
+  );
 });
 
 NodeTest.test("an ordinary account only the release enables still gets a turn", () => {
