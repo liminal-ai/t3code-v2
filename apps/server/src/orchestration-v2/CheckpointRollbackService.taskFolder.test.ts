@@ -2057,11 +2057,11 @@ it.live("a clone in a folder someone chose goes back to its own snapshots", () =
   ),
 );
 
-/** The project's folder is still there, and its repository is not. */
+/** The project's folder is still there, and its repository is not: it is kept beside it. */
 const removeRepository = (
   { fileSystem, path }: Effect.Success<ReturnType<typeof taskFolderThread>>,
   source: string,
-) => fileSystem.remove(path.join(source, ".git"), { recursive: true });
+) => fileSystem.rename(path.join(source, ".git"), `${source}-kept.git`);
 
 it.live.each([
   { place: "the one worktree T3 made", slot: "shop", options: { singleWorktree: "made by T3" } },
@@ -2079,7 +2079,7 @@ it.live.each([
   ({ place, slot, options }) =>
     withThread({ projectIsRepository: true, ...options }, (thread) =>
       Effect.gen(function* () {
-        const { path, folders, taskFolder, run, write, state } = thread;
+        const { path, fileSystem, folders, taskFolder, run, write, read, state } = thread;
         const cwd = folders[slot];
         const folder = "threadFolder" in options && options.threadFolder === "src" ? "src" : "";
         const file = path.join(cwd, folder, "a.txt");
@@ -2108,10 +2108,26 @@ it.live.each([
         const failed = yield* Effect.flip(exit);
         const message = CheckpointRollbackService.rollbackFailureClientMessage(failed);
         assert.include(message, `Nothing was rewound. ${cwd} holds a separate Git repository`);
-        assert.include(message, "Rewind the conversation without restoring files instead.");
+        assert.include(message, `repository at ${source} cannot be found`);
+        assert.include(message, "reconnect the original project and its worktree");
+        assert.notInclude(message, "Rewind the conversation");
 
-        // On its branch, a task folder puts worktrees back first, and the copy stops that too.
-        if (place === "a task folder's project") return;
+        if (place === "a task folder's project") {
+          // On its branch, a task folder puts worktrees back first, and the copy stops that too.
+          yield* thread.rewind(1, undefined, false).pipe(Effect.flip);
+          assert.deepEqual(yield* repositoryState(thread, cwd), before);
+          assert.deepEqual(yield* thread.records, records);
+          assert.deepEqual(state.provider, []);
+
+          // What the message says to do works: T3 makes the worktree again once it has the project.
+          const kept = `${source}-copy`;
+          yield* fileSystem.rename(cwd, kept);
+          yield* fileSystem.rename(`${source}-kept.git`, path.join(source, ".git"));
+          yield* thread.rewind(1);
+          assert.equal(yield* read(file), "1");
+          assert.deepEqual((yield* repositoryState(thread, kept)).files, before.files);
+          return;
+        }
         yield* thread.rewind(1, undefined, false);
 
         const { files, status, index } = yield* repositoryState(thread, cwd);

@@ -31,9 +31,12 @@ export interface RewindFolder {
 
 export class ReplacedRepositoryError extends Schema.TaggedError<ReplacedRepositoryError>()(
   "ReplacedRepositoryError",
-  { cwd: Schema.String, projectCheckout: Schema.String },
+  { cwd: Schema.String, projectCheckout: Schema.String, projectIsMissing: Schema.Boolean },
 ) {
   override get message(): string {
+    // A task folder on its branch cannot rewind the conversation alone in this state either.
+    if (this.projectIsMissing)
+      return `Nothing was rewound. ${this.cwd} holds a separate Git repository, and the project's own repository at ${this.projectCheckout} cannot be found, so the saved files may be from another one. Restoring them could overwrite work there. Keep a copy of the files there, and reconnect the original project and its worktree before you try again.`;
     return `Nothing was rewound. ${this.cwd} holds a separate Git repository, not a worktree of ${this.projectCheckout}, and the saved files may be from another one. Restoring them could overwrite work there. Rewind the conversation without restoring files instead.`;
   }
 }
@@ -114,9 +117,9 @@ export const refuseReplacedRepositories = Effect.fn("fork.refuseReplacedReposito
     if (project === null) {
       // A linked worktree still has its repository, as when the project was moved and repaired.
       if (!folder.isOwnWorktree || (yield* gitDirAt(cwd, "--git-dir")) !== here) continue;
-      return yield* new ReplacedRepositoryError({ cwd, projectCheckout });
+      return yield* new ReplacedRepositoryError({ cwd, projectCheckout, projectIsMissing: true });
     }
     if (folder.isWorktreeSlot || (yield* isElsewhere(folder)))
-      return yield* new ReplacedRepositoryError({ cwd, projectCheckout });
+      return yield* new ReplacedRepositoryError({ cwd, projectCheckout, projectIsMissing: false });
   }
 });
