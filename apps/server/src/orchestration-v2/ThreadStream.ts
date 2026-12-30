@@ -36,8 +36,9 @@ export const THREAD_RESUME_MAX_REPLAY_ENCODED_BYTES = 1_048_576;
 const THREAD_RESUME_MAX_RAW_PAYLOAD_BYTES = 1_048_576;
 
 /**
- * Stored bytes one whole-thread read may load. The records are decoded and encoded in memory, at
- * several times this size, before any of them is sent; larger threads load in pages.
+ * Stored bytes one whole-thread read may load; larger threads load in pages. Not a heap limit: the
+ * records are decoded and encoded in memory, which can take several times this, before any is sent,
+ * and each read has its own allowance.
  */
 export const WHOLE_THREAD_MAX_STORED_BYTES = 32 * 1_048_576;
 

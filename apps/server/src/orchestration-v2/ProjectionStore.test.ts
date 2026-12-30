@@ -4135,36 +4135,9 @@ it.effect("SQL snapshot windows leave handoff bodies in SQLite without changing 
   }).pipe(Effect.provide(layerTest)),
 );
 
-// Adds up what a thread stores from the schema, not from the store's own list of tables, so a new
-// per-thread table that the limit misses fails here. Sessions belong to a provider, not a thread.
-const storedThreadBytes = Effect.fn(function* (threadId: ThreadId) {
-  const sql = yield* SqlClient.SqlClient;
-  const tables = yield* sql<{ readonly name: string; readonly columns: string }>`
-    SELECT m.name AS name, group_concat(c.name) AS columns
-    FROM sqlite_master AS m, pragma_table_info(m.name) AS c
-    WHERE m.type = 'table' AND m.name GLOB 'orchestration_v2_projection_*'
-      AND m.name NOT IN (
-        'orchestration_v2_projection_threads', 'orchestration_v2_projection_provider_sessions'
-      )
-    GROUP BY m.name
-  `;
-  let bytes = 0;
-  for (const table of tables) {
-    const columns = table.columns.split(",");
-    if (!columns.includes("payload_json")) continue;
-    const owner = columns.includes("thread_id")
-      ? sql`thread_id = ${threadId}`
-      : sql`${threadId} IN (source_thread_id, target_thread_id)`;
-    const rows = yield* sql<{ readonly payload_json: string }>`
-      SELECT payload_json FROM ${sql.literal(table.name)} WHERE ${owner}
-    `;
-    for (const row of rows) bytes += Buffer.byteLength(row.payload_json, "utf8");
-  }
-  return bytes;
-});
-
+type RecordedStatement = readonly [string, ReadonlyArray<unknown>];
 const recordStatements = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
-  const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+  const statements: Array<RecordedStatement> = [];
   return effect.pipe(
     Effect.provideService(Statement.CurrentTransformer, (statement) => {
       statements.push(statement.compile());
@@ -4173,12 +4146,42 @@ const recordStatements = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
     Effect.map((value) => ({ value, statements })),
   );
 };
-// Whether a statement hands a thread's stored records to the server, rather than their size.
-const readsRecordsOf =
-  (threadId: ThreadId) =>
-  ([text, params]: readonly [string, ReadonlyArray<unknown>]) =>
-    params.includes(threadId) &&
-    text.replaceAll("octet_length(payload_json)", "").includes("payload_json");
+
+// The stored bytes a read handed to the server, found by running its own statements again. It knows
+// nothing of how the size check picks rows, but sees only the kinds of record a test has stored.
+const loadedBytes = Effect.fn(function* (statements: ReadonlyArray<RecordedStatement>) {
+  const sql = yield* SqlClient.SqlClient;
+  let bytes = 0;
+  for (const [text, params] of statements) {
+    if (!text.includes("payload_json")) continue;
+    for (const row of yield* sql.unsafe<Record<string, unknown>>(text, params)) {
+      for (const value of [row.payload_json, row.run_ids]) {
+        if (typeof value === "string") bytes += Buffer.byteLength(value, "utf8");
+      }
+    }
+  }
+  return bytes;
+});
+
+// Reads the thread whole, then holds the size check to exactly what that read loaded: it passes at
+// that many bytes, and one byte under it is refused.
+const assertLimitIsExact = Effect.fn(function* (threadId: ThreadId) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const unlimited = yield* store.getThreadSnapshot(threadId).pipe(recordStatements);
+  const bytes = yield* loadedBytes(unlimited.statements);
+  const atLimit = yield* store.getThreadSnapshot(threadId, { maxStoredBytes: bytes });
+  assert.deepEqual(atLimit, unlimited.value);
+  const refused = yield* store
+    .getThreadSnapshot(threadId, { maxStoredBytes: bytes - 1 })
+    .pipe(Effect.flip, recordStatements);
+  assert.strictEqual(refused.value._tag, "ProjectionStoreThreadTooLargeError");
+  assert.isAbove(refused.statements.length, 0);
+  return {
+    bytes,
+    projection: unlimited.value.projection,
+    refusedAfter: yield* loadedBytes(refused.statements),
+  };
+});
 
 it.effect("a whole-thread read refuses a thread over its limit before reading its records", () =>
   Effect.gen(function* () {
@@ -4187,7 +4190,7 @@ it.effect("a whole-thread read refuses a thread over its limit before reading it
     const id = ThreadId.make("thread:whole-read-limit");
     const thread = makeThread(id, at);
     yield* store.apply(threadCreatedEvent("event:whole-read-limit:created", thread));
-    // Many small rows, in more than one table, with text that takes several bytes a character.
+    // Many small rows, with text that takes several bytes a character.
     for (let index = 0; index < 300; index++) {
       yield* store.apply(
         turnItemUpdatedEvent(
@@ -4200,30 +4203,10 @@ it.effect("a whole-thread read refuses a thread over its limit before reading it
         ),
       );
     }
-    for (let index = 0; index < 20; index++) {
-      yield* store.apply(
-        messageUpdatedEvent(
-          `event:whole-read-limit:message:${index}`,
-          makeMessage(id, MessageId.make(`message:whole-read-limit:${index}`), at, {
-            text: `Message ${index}`,
-          }),
-          at,
-        ),
-      );
-    }
 
-    const bytes = yield* storedThreadBytes(id);
-    const unlimited = yield* store.getThreadSnapshot(id);
-    assert.lengthOf(unlimited.projection.turnItems, 300);
-    assert.lengthOf(unlimited.projection.messages, 20);
-    assert.deepEqual(yield* store.getThreadSnapshot(id, { maxStoredBytes: bytes }), unlimited);
-
-    const refused = yield* store
-      .getThreadSnapshot(id, { maxStoredBytes: bytes - 1 })
-      .pipe(Effect.flip, recordStatements);
-    assert.strictEqual(refused.value._tag, "ProjectionStoreThreadTooLargeError");
-    assert.isAbove(refused.statements.length, 0);
-    assert.deepEqual(refused.statements.filter(readsRecordsOf(id)), []);
+    const { bytes, projection, refusedAfter } = yield* assertLimitIsExact(id);
+    assert.lengthOf(projection.turnItems, 300);
+    assert.strictEqual(refusedAfter, 0);
 
     // The same thread still opens in pages.
     const window = yield* store.getThreadSnapshotWindow(id, { rowLimit: 10 });
@@ -4240,68 +4223,307 @@ it.effect("a whole-thread read refuses a thread over its limit before reading it
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("a fork's whole-thread read counts the threads it inherits from", () =>
+it.effect("a whole-thread read counts each kind of record once, shared ones included", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const at = DateTime.makeUnsafe(Date.UTC(2026, 11, 30, 12));
-    const ids = ["root", "middle", "leaf"].map((name) =>
-      ThreadId.make(`thread:fork-limit:${name}`),
+    const id = ThreadId.make("thread:record-kinds");
+    const childId = ThreadId.make("thread:record-kinds:child");
+    const otherId = ThreadId.make("thread:record-kinds:other");
+    const runId = RunId.make("run:record-kinds");
+    const nodeId = NodeId.make("node:record-kinds");
+    const attemptId = RunAttemptId.make("attempt:record-kinds");
+    const scopeId = CheckpointScopeId.make("scope:record-kinds");
+    let events = 0;
+    const apply = (threadId: ThreadId, type: OrchestrationV2DomainEvent["type"], payload: object) =>
+      store.apply({
+        id: EventId.make(`event:record-kinds:${events++}`),
+        type,
+        threadId,
+        driver,
+        providerInstanceId,
+        occurredAt: at,
+        payload,
+      } as OrchestrationV2DomainEvent);
+    for (const threadId of [id, childId, otherId]) {
+      yield* apply(threadId, "thread.created", makeThread(threadId, at));
+    }
+
+    yield* apply(id, "run.created", makeRun(id, runId, at, { rootNodeId: nodeId }));
+    yield* apply(id, "node.updated", makeNode(id, nodeId, at, { runId, status: "completed" }));
+    yield* apply(id, "message.updated", makeMessage(id, MessageId.make("message:kinds"), at));
+    yield* apply(
+      id,
+      "turn-item.updated",
+      makeDynamicToolItem(id, TurnItemId.make("item:record-kinds"), at, { runId }),
     );
-    const runIds = ids.map((id) => RunId.make(`run:${id}`));
-    for (const [level, id] of ids.entries()) {
-      const parentThreadId = ids[level - 1];
-      yield* store.apply(
-        threadCreatedEvent(
-          `event:${id}:created`,
-          makeThread(id, at, {
-            lineage: {
-              parentThreadId: parentThreadId ?? null,
-              relationshipToParent: parentThreadId === undefined ? null : "fork",
-              rootThreadId: ids[0]!,
-            },
-            forkedFrom:
-              parentThreadId === undefined
-                ? null
-                : { type: "run", threadId: parentThreadId, runId: runIds[level - 1]! },
-          }),
-        ),
+
+    // Provider threads reached by the thread's id, by a node, by a task that ran in a child
+    // thread, and by all three at once. The last one belongs to another thread alone.
+    const providerThread = (name: string, appThreadId: ThreadId, ownerNodeId: NodeId | null) =>
+      apply(
+        id,
+        "provider-thread.updated",
+        makeProviderThread(appThreadId, ProviderThreadId.make(`provider:${name}`), at, {
+          ownerNodeId,
+        }),
       );
+    yield* providerThread("direct", id, null);
+    yield* providerThread("node", otherId, nodeId);
+    yield* providerThread("task", childId, null);
+    yield* providerThread("every-way", id, nodeId);
+    yield* providerThread("unrelated", otherId, null);
+    for (const name of ["task", "every-way"]) {
+      yield* apply(id, "subagent.updated", {
+        id: NodeId.make(`node:record-kinds:${name}`),
+        threadId: id,
+        runId,
+        parentNodeId: nodeId,
+        origin: "app_owned",
+        createdBy: "agent",
+        driver,
+        providerInstanceId,
+        providerThreadId: ProviderThreadId.make(`provider:${name}`),
+        childThreadId: childId,
+        nativeTaskRef: null,
+        prompt: "Do the work",
+        title: null,
+        model: null,
+        status: "completed",
+        result: null,
+        startedAt: at,
+        completedAt: at,
+        updatedAt: at,
+      });
+    }
+
+    // One session that two threads use, and one that only the other thread uses.
+    const shared = makeProviderSession(ProviderSessionId.make("session:shared"), at);
+    yield* apply(otherId, "provider-session.attached", shared);
+    yield* apply(id, "provider-session.attached", shared);
+    yield* apply(
+      otherId,
+      "provider-session.attached",
+      makeProviderSession(ProviderSessionId.make("session:unrelated"), at),
+    );
+
+    for (const [name, sourceThreadId, targetThreadId] of [
+      ["out", id, otherId],
+      ["in", otherId, id],
+      ["within", id, id],
+      ["unrelated", otherId, childId],
+    ] as const) {
+      yield* apply(targetThreadId, "context-transfer.created", {
+        id: ContextTransferId.make(`transfer:record-kinds:${name}`),
+        type: "merge_back",
+        sourceThreadId,
+        targetThreadId,
+        sourcePoint: { threadId: sourceThreadId },
+        basePoint: null,
+        sourceProviderInstanceId: providerInstanceId,
+        targetProviderInstanceId: providerInstanceId,
+        targetRunId: null,
+        status: "consumed",
+        resolution: null,
+        createdBy: "user",
+        error: null,
+        createdAt: at,
+        updatedAt: at,
+        consumedAt: at,
+      });
+    }
+
+    const providerThreadId = ProviderThreadId.make("provider:direct");
+    const providerTurnId = ProviderTurnId.make("turn:record-kinds");
+    yield* apply(id, "run-attempt.created", {
+      id: attemptId,
+      runId,
+      attemptOrdinal: 1,
+      rootNodeId: nodeId,
+      providerInstanceId,
+      providerThreadId,
+      providerTurnId,
+      reason: "initial",
+      status: "completed",
+      startedAt: at,
+      completedAt: at,
+    });
+    yield* apply(id, "provider-turn.updated", {
+      id: providerTurnId,
+      providerThreadId,
+      nodeId,
+      runAttemptId: attemptId,
+      nativeTurnRef: null,
+      ordinal: 1,
+      status: "completed",
+      startedAt: at,
+      completedAt: at,
+    });
+    yield* apply(id, "runtime-request.updated", {
+      id: RuntimeRequestId.make("request:record-kinds"),
+      nodeId,
+      providerTurnId,
+      nativeRequestRef: null,
+      kind: "user_input",
+      status: "resolved",
+      responseCapability: { type: "message" },
+      createdAt: at,
+      resolvedAt: at,
+    });
+    yield* apply(id, "plan.updated", {
+      id: PlanId.make("plan:record-kinds"),
+      threadId: id,
+      runId,
+      nodeId,
+      status: "active",
+      kind: "todo_list",
+      steps: [],
+    });
+    yield* apply(id, "checkpoint-scope.created", {
+      id: scopeId,
+      threadId: id,
+      runId,
+      nodeId,
+      parentScopeId: null,
+      providerThreadId: null,
+      kind: "root_run",
+      ordinalWithinParent: 0,
+      advancesAppRunCount: true,
+      cwd: "/repo/worktree",
+      createdAt: at,
+    });
+    yield* apply(id, "checkpoint.captured", {
+      id: CheckpointId.make("checkpoint:record-kinds"),
+      threadId: id,
+      scopeId,
+      runId,
+      nodeId,
+      parentCheckpointId: null,
+      ordinalWithinScope: 0,
+      appRunOrdinal: 1,
+      ref: CheckpointRef.make("refs/t3/record-kinds/0"),
+      status: "ready",
+      files: [],
+      capturedAt: at,
+    });
+    yield* apply(id, "context-handoff.updated", {
+      id: ContextHandoffId.make("handoff:record-kinds"),
+      transferId: null,
+      threadId: id,
+      targetRunId: runId,
+      fromProviderThreadIds: [providerThreadId],
+      toProviderThreadId: providerThreadId,
+      coveredRunOrdinals: { from: 1, to: 1 },
+      strategy: "full_thread_summary",
+      status: "ready",
+      summaryMessageId: null,
+      summaryText: "Summary",
+      createdByProviderInstanceId: providerInstanceId,
+      createdAt: at,
+      updatedAt: at,
+    });
+
+    const { projection, refusedAfter } = yield* assertLimitIsExact(id);
+    assert.strictEqual(refusedAfter, 0);
+    // The byte count covers only what is stored here, so every kind of record must be.
+    for (const [field, records] of Object.entries(projection)) {
+      if (Array.isArray(records)) assert.isAbove(records.length, 0, field);
+    }
+    assert.sameMembers(
+      projection.providerThreads.map((row) => String(row.id)),
+      ["provider:direct", "provider:node", "provider:task", "provider:every-way"],
+    );
+    assert.deepEqual(
+      projection.providerSessions.map((row) => String(row.id)),
+      ["session:shared"],
+    );
+    assert.lengthOf(projection.contextTransfers, 3);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a fork's whole-thread read measures each thread it inherits from in turn", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const at = DateTime.makeUnsafe(Date.UTC(2026, 11, 30, 12));
+    const [root, middle, leaf, sideChat] = ["root", "middle", "leaf", "side-chat"].map((name) =>
+      ThreadId.make(`thread:fork-limit:${name}`),
+    ) as [ThreadId, ThreadId, ThreadId, ThreadId];
+    const runOf = (id: ThreadId) => RunId.make(`run:${id}`);
+    const fork = (id: ThreadId, source: ThreadId | null, lineage: { sideChat?: true } = {}) =>
+      makeThread(id, at, {
+        lineage: {
+          parentThreadId: source,
+          relationshipToParent: source === null ? null : "fork",
+          rootThreadId: root,
+          ...lineage,
+        },
+        forkedFrom:
+          source === null ? null : { type: "run", threadId: source, runId: runOf(source) },
+      });
+    const addThread = Effect.fn(function* (thread: ReturnType<typeof makeThread>) {
+      yield* store.apply(threadCreatedEvent(`event:${thread.id}:created`, thread));
       yield* store.apply(
-        runEvent(`event:${id}:run`, "run.updated", makeRun(id, runIds[level]!, at, { ordinal: 1 })),
+        runEvent(`event:${thread.id}:run`, "run.updated", makeRun(thread.id, runOf(thread.id), at)),
       );
       for (let index = 0; index < 5; index++) {
         yield* store.apply(
           turnItemUpdatedEvent(
-            `event:${id}:item:${index}`,
-            makeDynamicToolItem(id, TurnItemId.make(`item:${id}:${index}`), at, {
-              runId: runIds[level]!,
+            `event:${thread.id}:item:${index}`,
+            makeDynamicToolItem(thread.id, TurnItemId.make(`item:${thread.id}:${index}`), at, {
+              runId: runOf(thread.id),
               ordinal: index + 1,
-              output: `${id} ${index}`,
+              output: `${thread.id} ${index}`,
             }),
             at,
           ),
         );
       }
-    }
-    const [root, middle, leaf] = yield* Effect.forEach(ids, storedThreadBytes);
-    const total = root! + middle! + leaf!;
-    const leafId = ids[2]!;
+    });
+    yield* addThread(fork(root, null));
+    yield* addThread(fork(middle, root));
+    yield* addThread(fork(leaf, middle));
+    yield* addThread(fork(sideChat, root, { sideChat: true }));
+    // The leaf keeps its stored list of inherited runs. An old fork has none and works it out.
+    yield* sql`UPDATE orchestration_v2_projection_threads SET fork_run_ids_json = NULL WHERE thread_id = ${middle}`;
+    // Forks outlive their source.
+    yield* store.apply(
+      threadCreatedEvent("event:fork-limit:deleted", { ...fork(root, null), deletedAt: at }),
+    );
 
-    const unlimited = yield* store.getThreadSnapshot(leafId);
+    const rootBytes = yield* store.getThreadProjection(root).pipe(
+      recordStatements,
+      Effect.flatMap((read) => loadedBytes(read.statements)),
+    );
+    const middleRead = yield* assertLimitIsExact(middle);
+    const leafRead = yield* assertLimitIsExact(leaf);
     assert.isTrue(
-      ids.every((id) =>
-        unlimited.projection.visibleTurnItems.some((row) => row.sourceThreadId === id),
+      [root, middle, leaf].every((id) =>
+        leafRead.projection.visibleTurnItems.some((row) => row.sourceThreadId === id),
       ),
     );
-    assert.deepEqual(yield* store.getThreadSnapshot(leafId, { maxStoredBytes: total }), unlimited);
+    // One byte short, a read stops before the root and has loaded only what came before it.
+    assert.strictEqual(middleRead.refusedAfter, middleRead.bytes - rootBytes);
+    assert.strictEqual(leafRead.refusedAfter, leafRead.bytes - rootBytes);
 
-    // Every thread fits alone; together they do not, and the root's records stay unread.
-    const refused = yield* store
-      .getThreadSnapshot(leafId, { maxStoredBytes: total - 1 })
-      .pipe(Effect.flip, recordStatements);
-    assert.strictEqual(refused.value._tag, "ProjectionStoreThreadTooLargeError");
-    assert.isAbove(refused.statements.filter(readsRecordsOf(ids[1]!)).length, 0);
-    assert.deepEqual(refused.statements.filter(readsRecordsOf(ids[0]!)), []);
+    // With room for the leaf alone it stops before the middle, and with less, before the leaf.
+    const leafBytes = leafRead.bytes - middleRead.bytes;
+    for (const [maxStoredBytes, loaded] of [
+      [leafBytes, leafBytes],
+      [leafBytes - 1, 0],
+    ] as const) {
+      const refused = yield* store
+        .getThreadSnapshot(leaf, { maxStoredBytes })
+        .pipe(Effect.flip, recordStatements);
+      assert.strictEqual(refused.value._tag, "ProjectionStoreThreadTooLargeError");
+      assert.strictEqual(yield* loadedBytes(refused.statements), loaded);
+    }
+
+    // A side chat stores the runs it came from but inherits none, so neither counts.
+    const sideChatRead = yield* assertLimitIsExact(sideChat);
+    assert.isTrue(
+      sideChatRead.projection.visibleTurnItems.every((row) => row.sourceThreadId === sideChat),
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 

@@ -1385,9 +1385,10 @@ export interface ProjectionStoreV2Shape {
     ProjectionStoreV2Error
   >;
   /**
-   * The whole thread, with the history it inherited, held in memory at once. With
-   * `maxStoredBytes`, a thread that stores more fails with `ProjectionStoreThreadTooLargeError`
-   * before its records are read.
+   * The whole thread, with the history it inherited, held in memory at once. `maxStoredBytes`
+   * limits the stored bytes it loads. Each thread in the fork chain is measured before its own
+   * records are read, and fails with `ProjectionStoreThreadTooLargeError` if it does not fit in
+   * what the threads before it left.
    */
   readonly getThreadSnapshot: (
     threadId: ThreadId,
@@ -2201,13 +2202,13 @@ const decodeContextTransferPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ContextTransferJsonSchema),
 );
 
-/** Tables whose rows for a thread a read without a window loads whole. */
+/** Tables where a read without a window loads every row with the thread's id. */
 const WHOLE_THREAD_TABLES = [
+  "threads",
   "runs",
   "run_attempts",
   "nodes",
   "subagents",
-  "provider_threads",
   "provider_turns",
   "runtime_requests",
   "messages",
@@ -3279,6 +3280,37 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ON owner.node_id = owned.owner_node_id
       WHERE owned.owner_node_id IS NOT NULL AND owner.thread_id = ${threadId}
     `;
+
+    // Which rows a whole-thread read takes from the tables where `thread_id` alone does not say.
+    // The read and its size check share these, so both see the same rows.
+    const providerThreadsOf = (threadId: ThreadId) => sql`(thread_id = ${threadId}
+      OR owner_node_id IN (${nodesOwningProviderThreads(threadId)})
+      OR provider_thread_id IN (
+        SELECT provider_thread_id
+        FROM orchestration_v2_projection_subagents
+        WHERE thread_id = ${threadId}
+          AND provider_thread_id IS NOT NULL
+      ))`;
+    const providerSessionsOf = (threadId: ThreadId) => sql`
+      orchestration_v2_projection_provider_sessions AS sessions
+      INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings
+        ON bindings.provider_session_id = sessions.provider_session_id
+      WHERE bindings.thread_id = ${threadId}`;
+    const contextTransfersOf = (threadId: ThreadId) =>
+      sql`(source_thread_id = ${threadId} OR target_thread_id = ${threadId})`;
+    // The source runs that `fork`, a thread row, inherited.
+    const inheritedRunIdsJson = sql`COALESCE(fork.fork_run_ids_json, (
+      SELECT json_group_array(run.run_id)
+      FROM orchestration_v2_projection_runs AS run
+      WHERE run.thread_id = json_extract(fork.payload_json, '$.forkedFrom.threadId')
+        AND run.ordinal <= (
+          SELECT ordinal FROM orchestration_v2_projection_runs
+          WHERE run_id = json_extract(fork.payload_json, '$.forkedFrom.runId')
+        )
+        AND NOT COALESCE(
+          run.status = 'rolled_back' AND julianday(run.completed_at) < julianday(fork.created_at), 0
+        )
+    ))`;
 
     const keepRecordedRunField = (payload: Statement.Fragment, path: string) => sql`
       CASE
@@ -6576,10 +6608,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ? Effect.succeed([])
             : sql<PayloadRow>`
             SELECT sessions.payload_json
-            FROM orchestration_v2_projection_provider_sessions AS sessions
-            INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings
-              ON bindings.provider_session_id = sessions.provider_session_id
-            WHERE bindings.thread_id = ${threadId}
+            FROM ${providerSessionsOf(threadId)}
             ${
               window === undefined
                 ? forkSource === undefined
@@ -6696,14 +6725,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     AND owner.thread_id = ${threadId}
                 )
             )`
-                : sql`(thread_id = ${threadId}
-               OR owner_node_id IN (${nodesOwningProviderThreads(threadId)})
-               OR provider_thread_id IN (
-                 SELECT provider_thread_id
-                 FROM orchestration_v2_projection_subagents
-                 WHERE thread_id = ${threadId}
-                   AND provider_thread_id IS NOT NULL
-               ))`
+                : providerThreadsOf(threadId)
             }
               ${filter?.providerThreadIds === undefined ? sql`` : sql`AND provider_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.providerThreadIds)}))`}
               ${forkSource === undefined ? sql`` : sql`AND provider_thread_id = ${sourceRun("provider_thread_id")}`}
@@ -7026,7 +7048,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             FROM orchestration_v2_projection_context_transfers
             WHERE ${
               filter?.contextTransferStatuses === undefined
-                ? sql`(source_thread_id = ${threadId} OR target_thread_id = ${threadId})`
+                ? contextTransfersOf(threadId)
                 : // Each side seeks its (thread, status) index. One OR over both sides checks the
                   // status on every row the thread ever sent or received.
                   sql`rowid IN (
@@ -7317,17 +7339,35 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ),
     );
 
-    // Sums sizes inside SQLite, so no payload reaches this process. Covers the per-thread tables
-    // that a read without a window loads whole.
+    // The stored bytes `readProjection` would load for this thread, not for its fork ancestors:
+    // each record's payload once, and the inherited run ids when the thread is a run fork (see
+    // `inheritedRunFork`). SQLite adds them up, so no payload reaches this process.
     const getStoredBytes = (threadId: ThreadId) => {
-      const total = (table: string, where: Statement.Fragment) =>
-        sql`(SELECT COALESCE(SUM(octet_length(payload_json)), 0) FROM ${sql.literal(`orchestration_v2_projection_${table}`)} WHERE ${where})`;
+      const total = (payload: string, rows: Statement.Fragment) =>
+        sql`(SELECT COALESCE(SUM(octet_length(${sql.literal(payload)})), 0) FROM ${rows})`;
       const totals = [
-        ...WHOLE_THREAD_TABLES.map((table) => total(table, sql`thread_id = ${threadId}`)),
-        total(
-          "context_transfers",
-          sql`source_thread_id = ${threadId} OR target_thread_id = ${threadId}`,
+        ...WHOLE_THREAD_TABLES.map((table) =>
+          total(
+            "payload_json",
+            sql`${sql.literal(`orchestration_v2_projection_${table}`)} WHERE thread_id = ${threadId}`,
+          ),
         ),
+        total("sessions.payload_json", providerSessionsOf(threadId)),
+        total(
+          "payload_json",
+          sql`orchestration_v2_projection_provider_threads WHERE ${providerThreadsOf(threadId)}`,
+        ),
+        total(
+          "payload_json",
+          sql`orchestration_v2_projection_context_transfers WHERE ${contextTransfersOf(threadId)}`,
+        ),
+        sql`COALESCE((
+          SELECT octet_length(${inheritedRunIdsJson})
+          FROM orchestration_v2_projection_threads AS fork
+          WHERE fork.thread_id = ${threadId}
+            AND json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
+            AND json_extract(fork.payload_json, '$.lineage.sideChat') IS NOT 1
+        ), 0)`,
       ];
       return sql<{ readonly bytes: number }>`
         SELECT ${totals.reduce((sum, bytes) => sql`${sum} + ${bytes}`)} AS bytes
@@ -10623,18 +10663,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const getForkSourceRunIds = Effect.fn("ProjectionStore.getForkSourceRunIds")(
       function* (threadId: ThreadId) {
         const rows = yield* sql<{ readonly run_ids: string }>`
-          SELECT COALESCE(fork.fork_run_ids_json, (
-            SELECT json_group_array(run.run_id)
-            FROM orchestration_v2_projection_runs AS run
-            WHERE run.thread_id = json_extract(fork.payload_json, '$.forkedFrom.threadId')
-              AND run.ordinal <= (
-                SELECT ordinal FROM orchestration_v2_projection_runs
-                WHERE run_id = json_extract(fork.payload_json, '$.forkedFrom.runId')
-              )
-              AND NOT COALESCE(
-                run.status = 'rolled_back' AND julianday(run.completed_at) < julianday(fork.created_at), 0
-              )
-          )) AS run_ids
+          SELECT ${inheritedRunIdsJson} AS run_ids
           FROM orchestration_v2_projection_threads AS fork WHERE fork.thread_id = ${threadId}
         `;
         return yield* decodeForkRunIds(rows[0]?.run_ids ?? "[]");
