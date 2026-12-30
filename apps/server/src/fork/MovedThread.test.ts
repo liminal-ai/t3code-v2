@@ -252,6 +252,13 @@ const threadOf = (world: World, name: string) => {
               checkpoints.some((checkpoint) => checkpoint.runId === run.id),
           ),
       );
+      // The capture settles after it stores its checkpoint, and until then T3 refuses a move.
+      const { runs } = yield* projection;
+      const run = runs.find(({ ordinal }) => ordinal === before + 1)!;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      yield* outbox
+        .awaitSettled(`effect:checkpoint.capture:${run.id}`)
+        .pipe(Effect.timeout("10 seconds"));
     }),
     /** Asks for a rewind to the end of turn `ordinal`. Answers with the failure shown, if any. */
     rewind: Effect.fnUntraced(function* (ordinal: number, restoreFiles = true) {
