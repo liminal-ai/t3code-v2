@@ -5140,15 +5140,18 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
                 }
               }
               if (isCompaction) {
-                yield* sdkCall(
-                  "session.summarize",
-                  { sessionID: sessionId, ...parsedModel, auto: false },
-                  (signal) =>
-                    client.session.summarize(
+                yield* (turnInput.onPromptOffer ?? Effect.void).pipe(
+                  Effect.andThen(
+                    sdkCall(
+                      "session.summarize",
                       { sessionID: sessionId, ...parsedModel, auto: false },
-                      { signal: AbortSignal.any([signal, admissionAbortController!.signal]) },
+                      (signal) =>
+                        client.session.summarize(
+                          { sessionID: sessionId, ...parsedModel, auto: false },
+                          { signal: AbortSignal.any([signal, admissionAbortController!.signal]) },
+                        ),
                     ),
-                ).pipe(
+                  ),
                   Effect.tap(() =>
                     turn.interrupted ||
                     turn.finalized ||

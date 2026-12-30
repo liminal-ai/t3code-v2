@@ -41,6 +41,7 @@ import {
   isUnreadSteer,
 } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { isOfferedMessage, joinedSteerEvents, type OfferedMessage } from "./restartSteerPrompt.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -211,8 +212,9 @@ export const make = Effect.gen(function* () {
   };
 
   /**
-   * A run is marked running before its provider accepts the prompt, so only a provider turn of
-   * one of its attempts proves the prompt arrived. Recovery treats the others as never started.
+   * A provider can take a prompt before its turn is stored. So a run without one goes back to never
+   * started only when every started attempt says it offered nothing. The rest stay running for
+   * recovery to stop, since sending again could do the work twice.
    */
   const rewindUnacceptedRuns = Effect.fn("ProviderRuntimeRecoveryService.rewindUnacceptedRuns")(
     function* (projection: ProjectionStore.ProjectionRuntimeRecoveryState) {
@@ -224,17 +226,27 @@ export const make = Effect.gen(function* () {
             : [],
         ),
       );
-      if (runIdByAttempt.size === 0) return projection;
+      const uncertainOffers = new Map<RunId, ReadonlyArray<OfferedMessage>>();
+      if (runIdByAttempt.size === 0) return { projection, uncertainOffers };
+      const activeAttempts = new Map(runIdByAttempt);
       const unaccepted = new Set(runIdByAttempt.values());
+      const acceptedAttempts = new Set<RunAttemptId | null>();
       const accept = (turns: ReadonlyArray<{ readonly runAttemptId: RunAttemptId | null }>) => {
         for (const turn of turns) {
+          acceptedAttempts.add(turn.runAttemptId);
           const runId =
             turn.runAttemptId === null ? undefined : runIdByAttempt.get(turn.runAttemptId);
           if (runId !== undefined) unaccepted.delete(runId);
         }
       };
       accept(projection.providerTurns);
-      if (unaccepted.size === 0) return projection;
+      const offered = projection.attempts.filter(
+        (attempt) =>
+          activeAttempts.has(attempt.id) &&
+          attempt.promptOffer != null &&
+          !acceptedAttempts.has(attempt.id),
+      );
+      if (unaccepted.size === 0 && offered.length === 0) return { projection, uncertainOffers };
       for (const attempt of projection.attempts) {
         if (unaccepted.has(attempt.runId)) runIdByAttempt.set(attempt.id, attempt.runId);
       }
@@ -242,9 +254,14 @@ export const make = Effect.gen(function* () {
       accept(
         (yield* projections
           .getThreadRecords(projection.thread.id, ["providerTurns"], {
-            providerTurnAttemptIds: [...runIdByAttempt].flatMap(([attemptId, runId]) =>
-              unaccepted.has(runId) ? [attemptId] : [],
-            ),
+            providerTurnAttemptIds: [
+              ...new Set([
+                ...[...runIdByAttempt].flatMap(([attemptId, runId]) =>
+                  unaccepted.has(runId) ? [attemptId] : [],
+                ),
+                ...offered.map((attempt) => attempt.id),
+              ]),
+            ],
           })
           .pipe(
             Effect.mapError(
@@ -257,11 +274,23 @@ export const make = Effect.gen(function* () {
             ),
           )).providerTurns,
       );
+      for (const attempt of projection.attempts) {
+        // An attempt from a server that kept no such record says nothing either way.
+        if (attempt.startedAt !== null && attempt.promptOffer !== null)
+          unaccepted.delete(attempt.runId);
+      }
+      for (const { id, runId, promptOffer } of offered) {
+        if (promptOffer != null && !acceptedAttempts.has(id))
+          uncertainOffers.set(runId, promptOffer.messages);
+      }
       return {
-        ...projection,
-        runs: projection.runs.map((run) =>
-          unaccepted.has(run.id) ? { ...run, status: "starting" as const, startedAt: null } : run,
-        ),
+        projection: {
+          ...projection,
+          runs: projection.runs.map((run) =>
+            unaccepted.has(run.id) ? { ...run, status: "starting" as const, startedAt: null } : run,
+          ),
+        },
+        uncertainOffers,
       };
     },
   );
@@ -274,7 +303,7 @@ export const make = Effect.gen(function* () {
       stoppedThisPass: ReadonlyMap<string, RecoverySession> = new Map(),
     ) {
       const now = yield* DateTime.now;
-      const projection = yield* rewindUnacceptedRuns(stored);
+      const { projection, uncertainOffers } = yield* rewindUnacceptedRuns(stored);
       let runs = [] as Array<OrchestrationV2ThreadProjection["runs"][number]>;
       for (const run of nonterminalRuns(projection)) {
         if (run.status === "waiting") {
@@ -440,6 +469,42 @@ export const make = Effect.gen(function* () {
                   ),
                 )).values(),
             ];
+      // Follow-ups folded into a prompt that may have arrived are as uncertain as the prompt. One
+      // edited since, or sent later, is still only in the queue.
+      const settledSteerRunIds = new Set<RunId>();
+      for (const queued of queuedRuns) {
+        const host = projection.runs.find((run) => run.id === queued.steerWhenReadyRunId);
+        const offered = host === undefined ? undefined : uncertainOffers.get(host.id);
+        const message = queuedMessages.find((candidate) => candidate.id === queued.userMessageId);
+        const attempt = projection.attempts.find((row) => row.id === queued.activeAttemptId);
+        const node = projection.nodes.find((row) => row.id === queued.rootNodeId);
+        if (
+          host === undefined ||
+          offered === undefined ||
+          message === undefined ||
+          attempt === undefined ||
+          node === undefined ||
+          !isOfferedMessage(offered, message)
+        )
+          continue;
+        settledSteerRunIds.add(queued.id);
+        for (const update of joinedSteerEvents({
+          run: host,
+          queued,
+          attempt,
+          node,
+          message,
+          delivery: "cancelled",
+          now,
+        }))
+          events.push({
+            ...update,
+            id: yield* allocateEventId(),
+            threadId: projection.thread.id,
+            providerInstanceId: host.providerInstanceId,
+            occurredAt: now,
+          });
+      }
       const bufferedMessageIds = new Set(
         queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
       );
@@ -650,7 +715,10 @@ export const make = Effect.gen(function* () {
       runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
       const heldRuns = [
         ...retryableRuns,
-        ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
+        ...queuedRunsInDeliveryOrder({
+          runs: queuedRuns.filter((run) => !settledSteerRunIds.has(run.id)),
+          messages: queuedMessages,
+        }),
       ];
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
@@ -876,6 +944,10 @@ export const make = Effect.gen(function* () {
             payload: { ...message, streaming: false, updatedAt: now },
           });
         }
+        const offered = uncertainOffers.get(run.id) ?? [];
+        const isUncertainSteer = (item: OrchestrationV2ThreadProjection["turnItems"][number]) =>
+          item.type === "user_message" &&
+          isOfferedMessage(offered, { id: item.messageId, updatedAt: item.updatedAt });
         for (const item of projection.turnItems.filter(
           (candidate) =>
             candidate.runId === run.id &&
@@ -887,8 +959,9 @@ export const make = Effect.gen(function* () {
             // So does a feedback card, answered from what it recorded.
             candidate.type !== "feedback_request" &&
             candidate.type !== "handoff_request" &&
-            // The orchestrator sends a steer or result the provider never reported reading again.
-            !isUnreadSteer(candidate) &&
+            // The orchestrator sends a steer or result the provider never reported reading again,
+            // except a steer in a prompt that may have arrived.
+            (!isUnreadSteer(candidate) || isUncertainSteer(candidate)) &&
             !isDelegatedResultItem(candidate) &&
             (candidate.status === "pending" ||
               candidate.status === "running" ||
@@ -1276,7 +1349,9 @@ export const make = Effect.gen(function* () {
     let retiredEffects = 0;
     const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
     const stoppedThisPass = new Map<string, RecoverySession>();
-    const grouped = trigger === "shutdown" && threadIds.length > 1;
+    // Shutdown can race a prompt still going out. One transaction for each group's reads and writes
+    // puts that prompt's offer wholly before the read or, refused, after the run is put back.
+    const grouped = trigger === "shutdown";
     const groupSize = grouped ? 32 : 1;
     for (let offset = 0; offset < threadIds.length; offset += groupSize) {
       const cancelledEffectIds: string[] = [];
@@ -1380,7 +1455,7 @@ export const make = Effect.gen(function* () {
           )
             return;
           const run = restartContinuationRun(
-            yield* rewindUnacceptedRuns(projection),
+            (yield* rewindUnacceptedRuns(projection)).projection,
             yield* DateTime.now,
           );
           if (!run) return;

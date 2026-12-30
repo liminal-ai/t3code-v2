@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 
 describe("Spec: Server Restart Continuation & Recovery", () => {
@@ -389,4 +390,214 @@ describe("Regressions: Restart Continuation", () => {
       );
     },
   );
+});
+
+describe("Restart while a prompt is being sent", () => {
+  const story = Story.make({
+    name: "restart-prompt-offer",
+    continueThreadsAfterServerUpdate: true,
+    providers: { codex: { driver: "codex", scriptEnsureThread: true } },
+  });
+  const fromAgent = { createdBy: "agent", creationSource: "mcp" } as const;
+  const opens = (threadId: ThreadId) => [
+    Story.call(Provider.ensureThread, { threadId }),
+    Story.succeed(Provider.ensureThread),
+  ];
+  /** The provider takes the prompt, and the server stops before it stores the provider's turn. */
+  const takesPrompt = (threadId: ThreadId, text: string | RegExp) => [
+    Story.call(Provider.startTurn, { threadId, text }),
+    Story.succeed(Provider.startTurn),
+  ];
+  const stops = {
+    crash: [Story.reconcile("startup")],
+    "planned restart": [
+      Story.reconcile("shutdown"),
+      Story.advance("1 second"),
+      Story.reconcile("startup"),
+    ],
+  } as const;
+
+  it.effect.each([
+    { from: "user", stop: "crash" },
+    { from: "user", stop: "planned restart" },
+    { from: "agent", stop: "crash" },
+    { from: "agent", stop: "planned restart" },
+  ] as const)("does not send the $from's prompt again after a $stop", ({ from, stop }) => {
+    const t1 = Thread.ref(`offered-${from}-${stop.replaceAll(" ", "-")}`);
+    return story(
+      Story.when(Thread.create(t1)),
+      Story.when(Thread.send(t1, "deploy it", from === "agent" ? fromAgent : {})),
+      opens(t1),
+      takesPrompt(t1, /deploy it$/),
+      stops[stop],
+      Story.runs(t1, ["cancelled"]),
+      Story.projection(t1, (p) => {
+        assert.isTrue(
+          p.turnItems.some((item) => item.type === "system_notice" && item.runId === p.runs[0]?.id),
+          "the thread says why the turn stopped",
+        );
+      }),
+      // The next prompt does not carry it either.
+      Story.when(Thread.send(t1, "what is the state?")),
+      Story.turnStarts(t1, /^(?![\s\S]*deploy it)[\s\S]*what is the state\?$/),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["cancelled", "completed"]),
+    );
+  });
+
+  it.effect("still sends a prompt the provider was never offered", () => {
+    const person = Thread.ref("unoffered-user");
+    const agent = Thread.ref("unoffered-agent");
+    return story(
+      Story.when(Thread.create(person)),
+      Story.when(Thread.send(person, "deploy it")),
+      opens(person),
+      Story.call(Provider.startTurn, { threadId: person }),
+      Story.when(Thread.create(agent)),
+      Story.when(Thread.send(agent, "review it", fromAgent)),
+      opens(agent),
+      Story.call(Provider.startTurn, { threadId: agent }),
+      Story.reconcile("startup", { abortInFlightCalls: true }),
+
+      Story.turnStarts(agent, /review it$/),
+      Story.emit(Provider.turnCompleted(agent)),
+      Story.runs(agent, ["completed"]),
+
+      Story.runs(person, ["queued:held"]),
+      Story.when(Thread.resumeQueue(person)),
+      Story.turnStarts(person, "deploy it"),
+      Story.emit(Provider.turnCompleted(person)),
+      Story.runs(person, ["completed"]),
+    );
+  });
+
+  it.effect("sends nothing when the offer comes after shutdown put the run back", () => {
+    const lateStory = Story.make({
+      name: "restart-late-offer",
+      continueThreadsAfterServerUpdate: true,
+      providers: { codex: { driver: "codex", sendOutlivesStart: true } },
+    });
+    const t1 = Thread.ref("late-offer");
+    return lateStory(
+      Story.runningTurn(t1, "earlier"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.when(Thread.send(t1, "deploy it")),
+      Story.call(Story.tag("late", Provider.startTurn), { threadId: t1, text: "deploy it" }),
+      Story.reconcile("shutdown"),
+      Story.runs(t1, ["completed", "queued:held"]),
+      Story.succeed(Story.tag("late", Provider.startTurn)),
+      Story.projection(t1, (p) => {
+        const attempt = p.attempts.find((row) => row.id === p.runs[1]?.activeAttemptId);
+        assert.isNull(attempt?.promptOffer);
+      }),
+
+      Story.when(Thread.resumeQueue(t1)),
+      Story.turnStarts(t1, "deploy it"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["completed", "completed"]),
+    );
+  });
+
+  it.effect("settles only the follow-ups the prompt carried, as they were sent", () => {
+    const t1 = Thread.ref("offered-with-follow-ups");
+    return story(
+      Story.when(Thread.create(t1)),
+      Story.when(Thread.send(t1, "deploy it")),
+      Story.call(Provider.ensureThread, { threadId: t1 }),
+      Story.when(Thread.steer(t1, "joined from a person")),
+      Story.when(Thread.steer(t1, "joined from an agent", fromAgent)),
+      Story.when(Thread.steer(t1, "joined then edited")),
+      Story.succeed(Provider.ensureThread),
+      Story.call(Provider.startTurn, {
+        threadId: t1,
+        text: /deploy it[\s\S]*joined from a person[\s\S]*joined from an agent[\s\S]*joined then edited/,
+      }),
+      Story.when(Thread.steer(t1, "later from a person")),
+      Story.when(Thread.steer(t1, "later from an agent", fromAgent)),
+      Story.succeed(Provider.startTurn),
+      Story.advance("1 second"),
+      Story.when(Thread.editQueued(t1, 2, { text: "the edited version" })),
+
+      Story.reconcile("startup"),
+      Story.runs(t1, [
+        "cancelled",
+        "cancelled",
+        "cancelled",
+        "queued:held",
+        "queued:held",
+        "queued:held",
+      ]),
+      Story.projection(t1, (p) => {
+        assert.deepEqual(
+          p.turnItems.flatMap((item) =>
+            item.type === "user_message" && item.inputIntent === "promoted_queued_to_steer"
+              ? [[item.text, item.status, item.runId === p.runs[0]?.id]]
+              : [],
+          ),
+          [
+            ["joined from a person", "cancelled", true],
+            ["joined from an agent", "cancelled", true],
+          ],
+        );
+      }),
+
+      Story.when(Thread.resumeQueue(t1)),
+      Story.turnStarts(t1, "the edited version"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, "later from a person"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, /later from an agent$/),
+      Story.emit(Provider.turnCompleted(t1)),
+    );
+  });
+
+  it.effect("does not send an unread steer again once a restarted turn's prompt carried it", () => {
+    const carrying = Story.make({
+      name: "restart-carried-steer",
+      continueThreadsAfterServerUpdate: true,
+      providers: { codex: { driver: "codex", reportsSteerAcceptance: true } },
+    });
+    const t1 = Thread.ref("offered-carried-steer");
+    return carrying(
+      Story.runningTurn(t1, "first"),
+      Story.when(Thread.steer(t1, "unread steer")),
+      Story.call(Provider.steerTurn, { threadId: t1 }),
+      Story.succeed(Provider.steerTurn),
+      Story.when(Thread.restart(t1, "replacement")),
+      Story.turnInterrupts(t1),
+      takesPrompt(t1, /unread steer[\s\S]*replacement/),
+      Story.reconcile("startup"),
+      Story.runs(t1, ["cancelled"]),
+      Story.projection(t1, (p) => {
+        const steer = p.turnItems.find(
+          (item) => item.type === "user_message" && item.text === "unread steer",
+        );
+        assert.equal(steer?.status, "cancelled");
+      }),
+    );
+  });
+
+  it.effect("tells a waiting parent that the task stopped", () => {
+    const parent = Thread.ref("offered-parent");
+    const child = Thread.ref("offered-child");
+    return story(
+      Story.when(Thread.create(parent)),
+      Story.when(Thread.send(parent, "coordinate")),
+      opens(parent),
+      Story.turnStarts(parent, "coordinate"),
+      Story.when(Thread.delegate(parent, "child job", { as: child })),
+      opens(child),
+      takesPrompt(child, /child job/),
+      Story.emit(Provider.turnCompleted(parent)),
+
+      Story.reconcile("startup"),
+      Story.runs(child, ["cancelled"]),
+      Story.projection(parent, (p) => {
+        assert.equal(p.subagents[0]?.status, "cancelled");
+      }),
+      Story.turnStarts(parent),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.runs(parent, ["completed", "completed"]),
+    );
+  });
 });

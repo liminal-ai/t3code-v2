@@ -9977,6 +9977,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 current === null ? "No goal is set." : describeCodexGoal(current),
               );
             }
+            // A goal change acts on the session before any turn exists, so it is offered like a prompt.
+            yield* turnInput.onPromptOffer ?? Effect.void;
             goalsPausedForWake.delete(threadId);
             restartLoads.delete(threadId);
             if (command.type === "clear") {
@@ -10477,7 +10479,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 new Map(current).set(threadId, { turnInput }),
               );
               // Clear on interruption; a late turn/started must not be adopted after an interrupted start.
-              yield* client.request("thread/compact/start", { threadId }).pipe(
+              yield* (turnInput.onPromptOffer ?? Effect.void).pipe(
+                Effect.andThen(client.request("thread/compact/start", { threadId })),
                 Effect.onError(() =>
                   Ref.update(pendingRootTurns, (current) => {
                     const next = new Map(current);

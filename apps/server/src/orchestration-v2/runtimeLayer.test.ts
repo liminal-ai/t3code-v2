@@ -4723,6 +4723,44 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("stops a started run an older server left without a prompt offer record", () =>
+    Effect.gen(function* () {
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("restart-no-offer-record");
+      const thread = yield* queueTestThread(threadId);
+      yield* thread.send("prompt", "user", true);
+      const run = yield* thread.runFor("prompt");
+      const { attempts } = yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(
+        threadId,
+      );
+      const now = yield* DateTime.now;
+      const event = { threadId, runId: run.id, occurredAt: now };
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          {
+            ...event,
+            id: EventId.make(`${threadId}:run`),
+            type: "run.updated",
+            payload: { ...run, status: "running", startedAt: now },
+          },
+          {
+            ...event,
+            id: EventId.make(`${threadId}:attempt`),
+            type: "run-attempt.updated",
+            payload: { ...attempts[0]!, status: "running", startedAt: now },
+          },
+        ],
+      });
+      yield* recovery.recover;
+      assert.equal((yield* thread.runFor("prompt")).status, "cancelled");
+      const resends = yield* outbox.listByCommandId(
+        CommandId.make(`command:restart-resend:${run.id}`),
+      );
+      assert.deepEqual(resends, []);
+    }),
+  );
+
   it.effect.each(["startup"] as const)(
     "sends a delegated task's prompt again after a %s cut it before the provider accepted it",
     (trigger) =>
@@ -4797,7 +4835,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               runId: run.id,
               nodeId: rootNode.id,
               occurredAt: startedAt,
-              payload: { ...attempt, status: "running", startedAt },
+              payload: { ...attempt, status: "running", startedAt, promptOffer: null },
             },
             {
               id: EventId.make(`${threadId}:running:node`),

@@ -5,15 +5,20 @@ import {
 } from "@t3tools/contracts/chatAttachment";
 import {
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ExecutionNode,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
+  type OrchestrationV2TurnItem,
   withMessageSenderNote,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderAdapterSessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Struct from "effect/Struct";
 
 import { hasClaudeSkillMention } from "../provider/Drivers/ClaudeSkillDispatch.ts";
 import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
@@ -110,6 +115,76 @@ export const joinWaitingSteers = Effect.fn("ProviderTurnStartService.joinWaiting
   },
 );
 
+export type OfferedMessage = NonNullable<
+  OrchestrationV2RunAttempt["promptOffer"]
+>["messages"][number];
+
+/** The version of a message a prompt carries. An edit since then makes it another one. */
+export const offeredMessage = (
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "updatedAt">,
+): OfferedMessage => ({
+  messageId: message.id,
+  updatedAt: DateTime.formatIso(message.updatedAt),
+});
+
+export const isOfferedMessage = (
+  offered: ReadonlyArray<OfferedMessage>,
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "updatedAt">,
+) => {
+  const { messageId, updatedAt } = offeredMessage(message);
+  return offered.some((entry) => entry.messageId === messageId && entry.updatedAt === updatedAt);
+};
+
+/** Moves a queued steer that `run`'s first prompt carried out of the queue and into the run. */
+export const joinedSteerEvents = (input: {
+  readonly run: OrchestrationV2Run;
+  readonly queued: OrchestrationV2Run;
+  readonly attempt: OrchestrationV2RunAttempt;
+  readonly node: OrchestrationV2ExecutionNode;
+  readonly message: OrchestrationV2ConversationMessage;
+  /** Cancelled when nobody knows whether the prompt arrived. */
+  readonly delivery: "completed" | "cancelled";
+  readonly now: DateTime.Utc;
+}) => {
+  const { run, queued, attempt, node, message, delivery, now } = input;
+  const settled = { status: "cancelled" as const, completedAt: now };
+  const delivered: OrchestrationV2ConversationMessage = {
+    ...Struct.omit(message, ["followsThreadSelection"]),
+    runId: run.id,
+    nodeId: run.rootNodeId,
+    updatedAt: now,
+  };
+  const item: OrchestrationV2TurnItem = {
+    ...Struct.omit(delivered, ["role", "streaming", "createdAt"]),
+    id: IdAllocator.derive.userTurnItem({ messageId: message.id }),
+    providerThreadId: run.providerThreadId,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    // The write places it after the run's other items.
+    ordinal: 0,
+    status: delivery,
+    title: null,
+    startedAt: now,
+    completedAt: now,
+    type: "user_message",
+    messageId: message.id,
+    inputIntent: "promoted_queued_to_steer",
+  };
+  const cancelled: OrchestrationV2Run = {
+    ...Struct.omit(queued, ["steerWhenReadyRunId"]),
+    ...settled,
+    queuePosition: null,
+  };
+  return [
+    { type: "run.updated", runId: queued.id, payload: cancelled },
+    { type: "run-attempt.updated", runId: queued.id, payload: { ...attempt, ...settled } },
+    { type: "node.updated", runId: queued.id, payload: { ...node, ...settled } },
+    { type: "message.updated", runId: run.id, payload: delivered },
+    { type: "turn-item.updated", runId: run.id, payload: item },
+  ] as const;
+};
+
 export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSteerPrompt")(
   function* (input: {
     readonly attempt: OrchestrationV2RunAttempt;
@@ -160,6 +235,12 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
       promptText,
       promptAttachments,
       carriedSteerMessageIds: carriedSteers.map((steer) => steer.messageId),
+      promptMessageVersions: [
+        ...carriedSteers.map(({ messageId, updatedAt }) =>
+          offeredMessage({ id: messageId, updatedAt }),
+        ),
+        offeredMessage(providerMessage),
+      ],
     };
   },
 );

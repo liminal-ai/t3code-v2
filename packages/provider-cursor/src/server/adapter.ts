@@ -3274,6 +3274,8 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                 ...mcpServers,
               };
               for (const name of blocked) delete turnMcpServers[name];
+              // The SDK reports a prepared prompt, which a compaction does not have.
+              if (compacted) yield* turnInput.onPromptOffer ?? Effect.void;
               const sdkRun = yield* agent.session
                 .send({
                   message,

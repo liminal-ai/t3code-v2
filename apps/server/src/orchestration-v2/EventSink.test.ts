@@ -25,6 +25,7 @@ import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2ExecutionNode,
   OrchestrationV2ProviderThread,
+  OrchestrationV2RunAttempt,
   OrchestrationV2RuntimeRequest,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
@@ -1624,6 +1625,72 @@ it.layer(layerTest)("EventSinkV2 streaming, guards, and atomicity", (it) => {
         (yield* projectionStore.getThreadProjection(threadId)).runs[0]?.status,
         "cancelled",
       );
+    }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
+  it.effect("records a prompt offer only for the attempt's latest start, once", () =>
+    Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:prompt-offer");
+      const runId = RunId.make("run:prompt-offer");
+      const attemptId = RunAttemptId.make("run-attempt:prompt-offer");
+      const run = makeRun(threadId, runId, now, { activeAttemptId: attemptId, status: "running" });
+      let sequence = 0;
+      const attemptEvent = (
+        startedAt: DateTime.Utc,
+        promptOffer?: OrchestrationV2RunAttempt["promptOffer"],
+      ): OrchestrationV2DomainEvent => ({
+        id: EventId.make(`event:prompt-offer:${(sequence += 1)}`),
+        type: "run-attempt.updated",
+        threadId,
+        runId,
+        occurredAt: now,
+        payload: {
+          id: attemptId,
+          runId,
+          attemptOrdinal: 1,
+          rootNodeId: NodeId.make("node:prompt-offer"),
+          providerInstanceId: run.providerInstanceId,
+          providerThreadId: ProviderThreadId.make("provider-thread:prompt-offer"),
+          providerTurnId: null,
+          reason: "initial",
+          status: "running",
+          startedAt,
+          completedAt: null,
+          ...(promptOffer === undefined ? {} : { promptOffer }),
+        },
+      });
+      const offerFrom = (startedAt: DateTime.Utc) =>
+        eventSink
+          .writeIfRunCurrent({
+            threadId,
+            runId,
+            activeAttemptId: attemptId,
+            expectedStatus: "running",
+            unofferedAttemptStartedAt: startedAt,
+            events: [attemptEvent(startedAt, { messages: [] })],
+          })
+          .pipe(Effect.map(({ committed }) => committed));
+
+      yield* eventSink.write({
+        events: [
+          threadCreatedEvent("event:prompt-offer:thread", makeThread(threadId, now)),
+          runEvent("event:prompt-offer:run", "run.created", run),
+          attemptEvent(now),
+        ],
+      });
+      assert.isFalse(yield* offerFrom(now), "a start that keeps no record cannot offer");
+
+      const restarted = DateTime.add(now, { seconds: 1 });
+      yield* eventSink.write({ events: [attemptEvent(restarted, null)] });
+      assert.isFalse(yield* offerFrom(now), "an older start of the same attempt");
+      assert.isTrue(yield* offerFrom(restarted));
+      assert.isFalse(yield* offerFrom(restarted), "a second offer");
+      assert.deepEqual((yield* store.getThreadProjection(threadId)).attempts[0]?.promptOffer, {
+        messages: [],
+      });
     }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 

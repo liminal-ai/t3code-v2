@@ -1,3 +1,4 @@
+import { assert } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -1041,7 +1042,15 @@ export const open = Effect.fn("AdapterHarness.open")(function* (
             });
           }
           const built = buildTurnInput(text, compactOptions);
-          yield* session.compactThread(built.input);
+          let offered = false;
+          yield* session.compactThread({
+            ...built.input,
+            onPromptOffer: Effect.sync(() => {
+              offered = true;
+            }).pipe(Effect.andThen(built.input.onPromptOffer ?? Effect.void)),
+          });
+          // Restart recovery repeats a request that was never offered.
+          assert.isTrue(offered, "compactThread runs onPromptOffer before it asks to compact");
           return makeTurnHandle(built.input, built.runOrdinal, built.providerTurnOrdinal);
         }),
         readSnapshot: () => session.readThreadSnapshot({ providerThread: refreshProviderThread() }),

@@ -106,7 +106,12 @@ import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import { canSuggestPrompt } from "@t3tools/provider-core/server/promptSuggestion";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { joinWaitingSteers, restartSteerPrompt } from "./restartSteerPrompt.ts";
+import {
+  joinedSteerEvents,
+  joinWaitingSteers,
+  offeredMessage,
+  restartSteerPrompt,
+} from "./restartSteerPrompt.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
@@ -848,7 +853,6 @@ export const layer: Layer.Layer<
         },
       );
       const now = yield* DateTime.now;
-      const settled = { status: "cancelled" as const, completedAt: now };
       const events: Array<OrchestrationV2DomainEvent> = [];
       for (const steer of steers) {
         const queued = runs.find(
@@ -864,41 +868,16 @@ export const layer: Layer.Layer<
             DateTime.Equivalence(candidate.updatedAt, steer.message.updatedAt),
         );
         if (!queued || !attempt || !node || !message) continue;
-        const delivered = {
-          ...Struct.omit(message, ["followsThreadSelection"]),
-          runId: run.id,
-          nodeId: run.rootNodeId,
-          updatedAt: now,
-        };
-        const item: OrchestrationV2TurnItem = {
-          ...Struct.omit(delivered, ["role", "streaming", "createdAt"]),
-          id: idAllocator.derive.userTurnItem({ messageId: message.id }),
-          providerThreadId: run.providerThreadId,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          // The write places it after the run's other items.
-          ordinal: 0,
-          status: "completed",
-          title: null,
-          startedAt: now,
-          completedAt: now,
-          type: "user_message",
-          messageId: message.id,
-          inputIntent: "promoted_queued_to_steer",
-        };
-        const cancelled = {
-          ...Struct.omit(queued, ["steerWhenReadyRunId"]),
-          ...settled,
-          queuePosition: null,
-        };
-        for (const update of [
-          { type: "run.updated", runId: queued.id, payload: cancelled },
-          { type: "run-attempt.updated", runId: queued.id, payload: { ...attempt, ...settled } },
-          { type: "node.updated", runId: queued.id, payload: { ...node, ...settled } },
-          { type: "message.updated", runId: run.id, payload: delivered },
-          { type: "turn-item.updated", runId: run.id, payload: item },
-        ] as const)
+        const updates = joinedSteerEvents({
+          run,
+          queued,
+          attempt,
+          node,
+          message,
+          delivery: "completed",
+          now,
+        });
+        for (const update of updates)
           events.push({
             ...update,
             id: yield* idAllocator.allocate.event({ threadId }),
@@ -2025,13 +2004,14 @@ export const layer: Layer.Layer<
                 ? { ...item, text: promptMessage.text }
                 : item,
             );
-      const { promptText, promptAttachments, carriedSteerMessageIds } = yield* restartSteerPrompt({
-        attempt,
-        attempts: projection.attempts,
-        providerMessage: promptMessage,
-        manualResume,
-        session,
-      }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
+      const { promptText, promptAttachments, carriedSteerMessageIds, promptMessageVersions } =
+        yield* restartSteerPrompt({
+          attempt,
+          attempts: projection.attempts,
+          providerMessage: promptMessage,
+          manualResume,
+          session,
+        }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
       const userText =
         run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)
@@ -3299,6 +3279,7 @@ export const layer: Layer.Layer<
           runtimeMode: projection.thread.runtimeMode,
           interactionMode: projection.thread.interactionMode,
         },
+        promptOffer: null,
       };
       const runningRootNode: OrchestrationV2ExecutionNode = {
         ...rootNode,
@@ -3490,6 +3471,63 @@ export const layer: Layer.Layer<
       });
       let inlineDeliveredHandoffs: ReadonlyArray<OrchestrationV2ContextHandoff> = [];
       let promptDroppedOnTerminal = false;
+      // As this start last stored it.
+      let startedAttempt = runningAttempt;
+      // The one durable record that the prompt may have gone out. Restart recovery sends a prompt
+      // again only without it, so a prompt whose record did not commit must not be sent.
+      const offerPrompt = Effect.suspend(() => {
+        // An adapter can send the same prompt again within one start.
+        if (startedAttempt.promptOffer != null) return Effect.void;
+        const offered: OrchestrationV2RunAttempt = {
+          ...startedAttempt,
+          promptOffer: {
+            messages: [
+              ...promptMessageVersions,
+              ...prompt.steers.map(({ message }) => offeredMessage(message)),
+            ],
+          },
+        };
+        return Effect.gen(function* () {
+          const { committed } = yield* eventSink.writeIfRunCurrent({
+            threadId: projection.thread.id,
+            runId: run.id,
+            activeAttemptId: attempt.id,
+            expectedStatus: "running",
+            unofferedAttemptStartedAt: now,
+            events: [
+              {
+                id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                type: "run-attempt.updated",
+                threadId: projection.thread.id,
+                runId: run.id,
+                nodeId: rootNode.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: yield* DateTime.now,
+                payload: offered,
+              },
+            ],
+          });
+          if (!committed) {
+            return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+              driver: session.driver,
+              detail: "The run ended or was put back before its prompt could be sent.",
+            });
+          }
+          startedAttempt = offered;
+        });
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderAdapter.ProviderAdapterTurnStartError({
+              driver: session.driver,
+              threadId: projection.thread.id,
+              providerThreadId: runningProviderThread.id,
+              runId: run.id,
+              cause,
+              refusedBeforePrompt: true,
+            }),
+        ),
+      );
       const inlineDeliveryLock = yield* Semaphore.make(1);
       // A turn recovered in a fresh native session delivers to that session instead.
       let deliveryTarget = {
@@ -3600,6 +3638,8 @@ export const layer: Layer.Layer<
                       refusedBeforePrompt: true,
                     }),
                 ),
+                // Last, so an offer is recorded only once nothing else can stop the prompt.
+                Effect.andThen(offerPrompt),
               ),
             );
           });
@@ -3624,7 +3664,7 @@ export const layer: Layer.Layer<
                   ...(text === ownText
                     ? {}
                     : { inlineContextLength: text.length - ownText.length }),
-                  ...(delivery.inlineHandoffs.length === 0 ? {} : { onPromptOffer }),
+                  onPromptOffer,
                 });
           yield* operation.pipe(
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.
@@ -3753,6 +3793,11 @@ export const layer: Layer.Layer<
             updatedAt: yield* DateTime.now,
           };
           const { handoff, turnItem, events: recoveryEventList } = yield* recoveryRecords();
+          // Nothing was prompted, so the attempt goes back to having offered nothing.
+          const recoveredAttempt: OrchestrationV2RunAttempt = {
+            ...runningAttempt,
+            nativeThreadId: replacement.nativeThreadRef.nativeId,
+          };
           const recoveryWrite = yield* eventSink.writeIfRunCurrent({
             threadId: projection.thread.id,
             runId: run.id,
@@ -3766,13 +3811,7 @@ export const layer: Layer.Layer<
                     ? []
                     : [{ type: "turn-item.updated" as const, payload: turnItem }]),
                   { type: "provider-thread.updated" as const, payload: recoveredThread },
-                  {
-                    type: "run-attempt.updated" as const,
-                    payload: {
-                      ...runningAttempt,
-                      nativeThreadId: replacement.nativeThreadRef.nativeId,
-                    },
-                  },
+                  { type: "run-attempt.updated" as const, payload: recoveredAttempt },
                 ],
                 (event) =>
                   Effect.map(
@@ -3792,6 +3831,7 @@ export const layer: Layer.Layer<
             ],
           });
           if (!recoveryWrite.committed) return undefined;
+          startedAttempt = recoveredAttempt;
           resumeFellBack = true;
           effectiveHandoffs = withRecoveryHandoff(handoff);
           deliveryTarget = {
@@ -3896,6 +3936,7 @@ export const layer: Layer.Layer<
             }),
           ),
         loadUnsettledWork: runControls.loadUnsettledWork,
+        onPromptOffer: offerPrompt,
         ...(prompt.steers.length === 0
           ? {}
           : { onPromptAccepted: settleJoinedSteers(run, prompt.steers) }),
