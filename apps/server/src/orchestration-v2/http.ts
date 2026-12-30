@@ -42,7 +42,7 @@ import {
   projectIdentitiesDigest,
 } from "./ShellStream.ts";
 import { encodeThreadSnapshotBody } from "./threadSnapshotBody.ts";
-import { boundedSnapshotResponseFields } from "./ThreadStream.ts";
+import { boundedSnapshotResponseFields, WHOLE_THREAD_MAX_STORED_BYTES } from "./ThreadStream.ts";
 import { compactHistoryPageForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
 
 const isInvalidThreadHistoryCursorError = Schema.is(InvalidThreadHistoryCursorError);
@@ -55,13 +55,16 @@ const encodeBoundedThreadSnapshotJson = Schema.encodeEffect(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot)),
 );
 
-function isThreadNotFound(error: unknown): boolean {
-  return (
-    Predicate.hasProperty(error, "cause") &&
-    Predicate.hasProperty(error.cause, "_tag") &&
-    error.cause._tag === "ProjectionStoreThreadNotFoundError"
-  );
-}
+const hasCauseTag = (error: unknown, tag: string) =>
+  Predicate.hasProperty(error, "cause") &&
+  Predicate.hasProperty(error.cause, "_tag") &&
+  error.cause._tag === tag;
+
+const isThreadNotFound = (error: unknown) =>
+  hasCauseTag(error, "ProjectionStoreThreadNotFoundError");
+
+const isThreadTooLarge = (error: unknown) =>
+  hasCauseTag(error, "ProjectionStoreThreadTooLargeError");
 
 export const layer = HttpApiBuilder.group(
   EnvironmentHttpApi,
@@ -152,20 +155,25 @@ export const layer = HttpApiBuilder.group(
         | "orchestration_thread_bounded_snapshot_failed"
         | "orchestration_thread_history_failed",
     ) {
-      return yield* threadManagement.getThreadSnapshot(threadId).pipe(
-        Effect.map((snapshot) => ({
-          ...snapshot,
-          projection: projectThreadProjectionForWire(snapshot.projection),
-        })),
-        Effect.catch(
-          Effect.fnUntraced(function* (error) {
-            if (isThreadNotFound(error)) {
-              return yield* failEnvironmentNotFound("thread_not_found");
-            }
-            return yield* failEnvironmentInternal(failureReason, error);
-          }),
-        ),
-      );
+      return yield* threadManagement
+        .getThreadSnapshot(threadId, { maxStoredBytes: WHOLE_THREAD_MAX_STORED_BYTES })
+        .pipe(
+          Effect.map((snapshot) => ({
+            ...snapshot,
+            projection: projectThreadProjectionForWire(snapshot.projection),
+          })),
+          Effect.catch(
+            Effect.fnUntraced(function* (error) {
+              if (isThreadTooLarge(error)) {
+                return yield* failEnvironmentInvalidRequest("thread_transcript_too_large");
+              }
+              if (isThreadNotFound(error)) {
+                return yield* failEnvironmentNotFound("thread_not_found");
+              }
+              return yield* failEnvironmentInternal(failureReason, error);
+            }),
+          ),
+        );
     });
 
     const loadThreadSnapshotWindow = Effect.fn("http.orchestration.loadThreadSnapshotWindow")(

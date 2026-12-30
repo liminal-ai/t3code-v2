@@ -233,10 +233,23 @@ export class ProjectionStoreReadError extends Schema.TaggedError<ProjectionStore
   }
 }
 
+/** The thread, with the threads it was forked from, stores more than the caller agreed to load. */
+export class ProjectionStoreThreadTooLargeError extends Schema.TaggedError<ProjectionStoreThreadTooLargeError>()(
+  "ProjectionStoreThreadTooLargeError",
+  {
+    threadId: ThreadId,
+  },
+) {
+  override get message(): string {
+    return `Thread ${this.threadId} is too large to load whole.`;
+  }
+}
+
 export const ProjectionStoreV2Error = Schema.Union([
   ProjectionStoreSetupError,
   ProjectionStoreApplyEventError,
   ProjectionStoreThreadNotFoundError,
+  ProjectionStoreThreadTooLargeError,
   ProjectionStoreReadError,
 ]);
 export type ProjectionStoreV2Error = typeof ProjectionStoreV2Error.Type;
@@ -1371,7 +1384,16 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<ThreadId>,
     ProjectionStoreV2Error
   >;
-  readonly getThreadSnapshot: (threadId: ThreadId) => Effect.Effect<
+  /**
+   * The whole thread, with the history it inherited, held in memory at once. `maxStoredBytes`
+   * limits the stored bytes it loads. Each thread in the fork chain is measured before its own
+   * records are read, and fails with `ProjectionStoreThreadTooLargeError` if it does not fit in
+   * what the threads before it left.
+   */
+  readonly getThreadSnapshot: (
+    threadId: ThreadId,
+    options?: { readonly maxStoredBytes: number },
+  ) => Effect.Effect<
     {
       readonly schemaVersion: number;
       readonly snapshotSequence: number;
@@ -2180,8 +2202,26 @@ const decodeContextTransferPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ContextTransferJsonSchema),
 );
 
+/** Tables where a read without a window loads every row with the thread's id. */
+const WHOLE_THREAD_TABLES = [
+  "threads",
+  "runs",
+  "run_attempts",
+  "nodes",
+  "subagents",
+  "provider_turns",
+  "runtime_requests",
+  "messages",
+  "plans",
+  "turn_items",
+  "checkpoint_scopes",
+  "checkpoints",
+  "context_handoffs",
+] as const;
+
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
 const isProjectionStoreReadError = Schema.is(ProjectionStoreReadError);
+const isProjectionStoreThreadTooLargeError = Schema.is(ProjectionStoreThreadTooLargeError);
 
 function parseEncodedPayload(json: string): Record<string, unknown> {
   return JSON.parse(json) as Record<string, unknown>;
@@ -3240,6 +3280,37 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ON owner.node_id = owned.owner_node_id
       WHERE owned.owner_node_id IS NOT NULL AND owner.thread_id = ${threadId}
     `;
+
+    // Which rows a whole-thread read takes from the tables where `thread_id` alone does not say.
+    // The read and its size check share these, so both see the same rows.
+    const providerThreadsOf = (threadId: ThreadId) => sql`(thread_id = ${threadId}
+      OR owner_node_id IN (${nodesOwningProviderThreads(threadId)})
+      OR provider_thread_id IN (
+        SELECT provider_thread_id
+        FROM orchestration_v2_projection_subagents
+        WHERE thread_id = ${threadId}
+          AND provider_thread_id IS NOT NULL
+      ))`;
+    const providerSessionsOf = (threadId: ThreadId) => sql`
+      orchestration_v2_projection_provider_sessions AS sessions
+      INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings
+        ON bindings.provider_session_id = sessions.provider_session_id
+      WHERE bindings.thread_id = ${threadId}`;
+    const contextTransfersOf = (threadId: ThreadId) =>
+      sql`(source_thread_id = ${threadId} OR target_thread_id = ${threadId})`;
+    // The source runs that `fork`, a thread row, inherited.
+    const inheritedRunIdsJson = sql`COALESCE(fork.fork_run_ids_json, (
+      SELECT json_group_array(run.run_id)
+      FROM orchestration_v2_projection_runs AS run
+      WHERE run.thread_id = json_extract(fork.payload_json, '$.forkedFrom.threadId')
+        AND run.ordinal <= (
+          SELECT ordinal FROM orchestration_v2_projection_runs
+          WHERE run_id = json_extract(fork.payload_json, '$.forkedFrom.runId')
+        )
+        AND NOT COALESCE(
+          run.status = 'rolled_back' AND julianday(run.completed_at) < julianday(fork.created_at), 0
+        )
+    ))`;
 
     const keepRecordedRunField = (payload: Statement.Fragment, path: string) => sql`
       CASE
@@ -6537,10 +6608,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ? Effect.succeed([])
             : sql<PayloadRow>`
             SELECT sessions.payload_json
-            FROM orchestration_v2_projection_provider_sessions AS sessions
-            INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings
-              ON bindings.provider_session_id = sessions.provider_session_id
-            WHERE bindings.thread_id = ${threadId}
+            FROM ${providerSessionsOf(threadId)}
             ${
               window === undefined
                 ? forkSource === undefined
@@ -6657,14 +6725,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     AND owner.thread_id = ${threadId}
                 )
             )`
-                : sql`(thread_id = ${threadId}
-               OR owner_node_id IN (${nodesOwningProviderThreads(threadId)})
-               OR provider_thread_id IN (
-                 SELECT provider_thread_id
-                 FROM orchestration_v2_projection_subagents
-                 WHERE thread_id = ${threadId}
-                   AND provider_thread_id IS NOT NULL
-               ))`
+                : providerThreadsOf(threadId)
             }
               ${filter?.providerThreadIds === undefined ? sql`` : sql`AND provider_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.providerThreadIds)}))`}
               ${forkSource === undefined ? sql`` : sql`AND provider_thread_id = ${sourceRun("provider_thread_id")}`}
@@ -6987,7 +7048,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             FROM orchestration_v2_projection_context_transfers
             WHERE ${
               filter?.contextTransferStatuses === undefined
-                ? sql`(source_thread_id = ${threadId} OR target_thread_id = ${threadId})`
+                ? contextTransfersOf(threadId)
                 : // Each side seeks its (thread, status) index. One OR over both sides checks the
                   // status on every row the thread ever sent or received.
                   sql`rowid IN (
@@ -7278,10 +7339,46 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ),
     );
 
+    // The stored bytes `readProjection` would load for this thread, not for its fork ancestors:
+    // each record's payload once, and the inherited run ids when the thread is a run fork (see
+    // `inheritedRunFork`). SQLite adds them up, so no payload reaches this process.
+    const getStoredBytes = (threadId: ThreadId) => {
+      const total = (payload: string, rows: Statement.Fragment) =>
+        sql`(SELECT COALESCE(SUM(octet_length(${sql.literal(payload)})), 0) FROM ${rows})`;
+      const totals = [
+        ...WHOLE_THREAD_TABLES.map((table) =>
+          total(
+            "payload_json",
+            sql`${sql.literal(`orchestration_v2_projection_${table}`)} WHERE thread_id = ${threadId}`,
+          ),
+        ),
+        total("sessions.payload_json", providerSessionsOf(threadId)),
+        total(
+          "payload_json",
+          sql`orchestration_v2_projection_provider_threads WHERE ${providerThreadsOf(threadId)}`,
+        ),
+        total(
+          "payload_json",
+          sql`orchestration_v2_projection_context_transfers WHERE ${contextTransfersOf(threadId)}`,
+        ),
+        sql`COALESCE((
+          SELECT octet_length(${inheritedRunIdsJson})
+          FROM orchestration_v2_projection_threads AS fork
+          WHERE fork.thread_id = ${threadId}
+            AND json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
+            AND json_extract(fork.payload_json, '$.lineage.sideChat') IS NOT 1
+        ), 0)`,
+      ];
+      return sql<{ readonly bytes: number }>`
+        SELECT ${totals.reduce((sum, bytes) => sql`${sum} + ${bytes}`)} AS bytes
+      `.pipe(Effect.map((rows) => rows[0]?.bytes ?? 0));
+    };
+
     const readProjection: (
       threadId: ThreadId,
       seenThreadIds: ReadonlySet<ThreadId>,
       window?: ProjectionWindow,
+      maxStoredBytes?: number,
     ) => Effect.Effect<OrchestrationV2ThreadProjection, ProjectionStoreV2Error> = Effect.fn(
       "ProjectionStore.readProjection",
     )(
@@ -7289,7 +7386,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         threadId: ThreadId,
         seenThreadIds: ReadonlySet<ThreadId>,
         window?: ProjectionWindow,
+        maxStoredBytes?: number,
       ) {
+        let sourceMaxStoredBytes: number | undefined;
+        if (maxStoredBytes !== undefined) {
+          sourceMaxStoredBytes = maxStoredBytes - (yield* getStoredBytes(threadId));
+          if (sourceMaxStoredBytes < 0) {
+            return yield* new ProjectionStoreThreadTooLargeError({ threadId });
+          }
+        }
         const localWindow =
           window?.suppressLocal === true ||
           (window?.historyAnchor !== undefined && window.historyAnchor.threadId !== threadId)
@@ -7477,6 +7582,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ),
               }
             : sourceWindow,
+          sourceMaxStoredBytes,
         );
         return {
           ...projection,
@@ -7487,10 +7593,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           }),
         };
       },
-      (effect, threadId, _seenThreadIds, _window?) =>
+      (effect, threadId, _seenThreadIds, _window?, _maxStoredBytes?) =>
         effect.pipe(
           Effect.mapError((cause) =>
-            isProjectionStoreThreadNotFoundError(cause) || isProjectionStoreReadError(cause)
+            isProjectionStoreThreadNotFoundError(cause) ||
+            isProjectionStoreThreadTooLargeError(cause) ||
+            isProjectionStoreReadError(cause)
               ? cause
               : new ProjectionStoreReadError({ threadId, cause }),
           ),
@@ -10555,18 +10663,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const getForkSourceRunIds = Effect.fn("ProjectionStore.getForkSourceRunIds")(
       function* (threadId: ThreadId) {
         const rows = yield* sql<{ readonly run_ids: string }>`
-          SELECT COALESCE(fork.fork_run_ids_json, (
-            SELECT json_group_array(run.run_id)
-            FROM orchestration_v2_projection_runs AS run
-            WHERE run.thread_id = json_extract(fork.payload_json, '$.forkedFrom.threadId')
-              AND run.ordinal <= (
-                SELECT ordinal FROM orchestration_v2_projection_runs
-                WHERE run_id = json_extract(fork.payload_json, '$.forkedFrom.runId')
-              )
-              AND NOT COALESCE(
-                run.status = 'rolled_back' AND julianday(run.completed_at) < julianday(fork.created_at), 0
-              )
-          )) AS run_ids
+          SELECT ${inheritedRunIdsJson} AS run_ids
           FROM orchestration_v2_projection_threads AS fork WHERE fork.thread_id = ${threadId}
         `;
         return yield* decodeForkRunIds(rows[0]?.run_ids ?? "[]");
@@ -10636,14 +10733,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
     );
 
-    const getThreadSnapshot: ProjectionStoreV2Shape["getThreadSnapshot"] = (threadId) =>
+    const getThreadSnapshot: ProjectionStoreV2Shape["getThreadSnapshot"] = (threadId, options) =>
       sql
         .withTransaction(
           Effect.gen(function* () {
-            const projection = yield* getThreadProjection(threadId);
-            // Deletion keeps the rows for surviving forks; a client reads the thread as gone.
-            if (projection.thread.deletedAt !== null)
+            // Deletion keeps the rows for surviving forks; a client reads the thread as gone,
+            // however large it is.
+            const deleted = yield* sql`
+              SELECT 1 FROM orchestration_v2_projection_threads
+              WHERE thread_id = ${threadId} AND deleted_at IS NOT NULL
+            `;
+            if (deleted.length > 0)
               return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+            const projection = yield* readProjection(
+              threadId,
+              new Set(),
+              undefined,
+              options?.maxStoredBytes,
+            );
             const rows = yield* sql<{ readonly snapshot_sequence: number | null }>`
             SELECT MAX(sequence) AS snapshot_sequence
             FROM orchestration_events
@@ -10660,7 +10767,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         )
         .pipe(
           Effect.mapError((cause) =>
-            isProjectionStoreThreadNotFoundError(cause) || isProjectionStoreReadError(cause)
+            isProjectionStoreThreadNotFoundError(cause) ||
+            isProjectionStoreThreadTooLargeError(cause) ||
+            isProjectionStoreReadError(cause)
               ? cause
               : new ProjectionStoreReadError({ threadId, cause }),
           ),

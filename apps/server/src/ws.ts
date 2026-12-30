@@ -234,6 +234,7 @@ import {
   isThreadReplayRawPayloadSafe,
   threadReplayEncodedBytes,
   THREAD_RESUME_MAX_REPLAY_EVENTS,
+  WHOLE_THREAD_MAX_STORED_BYTES,
   withLiveTextDeltas,
 } from "./orchestration-v2/ThreadStream.ts";
 import {
@@ -1683,7 +1684,9 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               detachPrompt: input.acceptHistoryGap === true,
               userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
             })
-          : threadManagement.getThreadSnapshot(input.threadId)
+          : threadManagement.getThreadSnapshot(input.threadId, {
+              maxStoredBytes: WHOLE_THREAD_MAX_STORED_BYTES,
+            })
       ).pipe(
         Effect.mapError(
           (cause) =>
