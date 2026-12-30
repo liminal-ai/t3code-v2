@@ -97,7 +97,7 @@ Everything else is upstream. `git diff --stat v0.1.18-nightly.20261224.6746 main
 4. Verify three things. Upstream owns testing upstream, so do not re-test upstream features.
    - Our code: the fork's tests, with the commands in [Seams to re-check](#seams-to-re-check).
    - The seams: the tests in [Seams to re-check](#seams-to-re-check), and the content check that the merged tree is upstream plus our diff and nothing else. Compare `git diff $NEW <merge>` with `git diff $OLD origin/main`. The only differences should be the conflict resolutions you made.
-   - The deployment: build a release (see [Build a release](#build-a-release)) and run the verify skill's "Release check" (`node .agents/skills/verify-t3code/scripts/release-check.mjs pre --release <dir> --run <run folder>`). Every instance prod enables must pass. See [Test live without touching prod](#test-live-without-touching-prod).
+   - The deployment: build a release (see [Build a release](#build-a-release)) and run the verify skill's "Release check" (`node .agents/skills/verify-t3code/scripts/release-check.mjs pre --release <dir> --run <run folder>`). Every instance prod enables must pass, except one in the script's `RESERVED` list, which must match prod's enabled state and shows `NOT TESTED`. See [Test live without touching prod](#test-live-without-touching-prod).
 5. Open the PR against `main`. Set "Last synced" in this file to the new tag in the same PR.
 6. Have a reviewer from the other model family verify it, then merge with `--merge`. If the merge commit carries a test that the next commit fixes, that is fine. `main`'s first-parent history stays green because the PR lands as a merge commit.
 7. Stop. The cutover is a separate step, authorized under [Cut over](#cut-over).
