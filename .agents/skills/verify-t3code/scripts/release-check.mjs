@@ -54,6 +54,10 @@ export const SAFETY_SETTINGS = {
 
 const sha256 = (text) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 
+// Accounts a release check never signs in as or sends a prompt to. Their settings are still compared with
+// prod's, and the report lists them as not tested. Every other enabled account must pass.
+export const RESERVED = { codexSecurity: "not tested: Lee keeps this account for Daybreak only" };
+
 export const DRIVERS = {
   claudeAgent: { model: "claude-haiku-5-5" },
   codex: { model: "gpt-6-astra" },
@@ -194,6 +198,12 @@ export function planRows(expected, candidate, settings, models = {}) {
     if (!provider) return { ...row, error: "prod enables it, the release does not list it" };
     if (!provider.enabled)
       return { ...row, error: "prod enables it, the release reports it disabled" };
+    if (Object.hasOwn(RESERVED, instance)) {
+      // No turn will show a difference here, so the enabled state must match prod's in both directions.
+      if (!expected.some((p) => p.instanceId === instance && p.enabled))
+        return { ...row, error: "the release enables it, prod does not" };
+      return { ...row, model: "", reserved: RESERVED[instance] };
+    }
     if (!row.model)
       return {
         ...row,
@@ -334,6 +344,8 @@ const cell = (value) =>
 
 export const passedRow = (row) => Boolean(row.pass && row.archived && !row.error);
 
+const untested = (row) => Boolean(row.reserved && !row.error);
+
 export function renderTable(rows) {
   const head =
     "instance|driver|check|binaryPath|model|sign-in|status|result|reply or error|thread|archived".split(
@@ -348,8 +360,8 @@ export function renderTable(rows) {
       r.model,
       r.signIn,
       r.status,
-      passedRow(r) ? "PASS" : "FAIL",
-      r.error ?? r.reply,
+      untested(r) ? "NOT TESTED" : passedRow(r) ? "PASS" : "FAIL",
+      r.error ?? r.reserved ?? r.reply,
       r.threadId,
       r.archived ? "yes" : "no",
     ]
@@ -369,11 +381,12 @@ const enabledIds = (providers) =>
     .map((p) => p.instanceId)
     .join(", ");
 
-export const passed = (rows) => rows.length > 0 && rows.every(passedRow);
+export const passed = (rows) =>
+  rows.some(passedRow) && rows.every((row) => passedRow(row) || untested(row));
 
 export function tally(rows) {
   const counts = new Map();
-  for (const row of rows.filter((r) => r.check)) {
+  for (const row of rows.filter((r) => r.check && !untested(r))) {
     const count = counts.get(row.check) ?? { passed: 0, total: 0 };
     count.total++;
     if (passedRow(row)) count.passed++;
@@ -383,11 +396,21 @@ export function tally(rows) {
   return [
     ...[...counts].map(([check, { passed, total }]) => `${check} ${passed}/${total} passed`),
     ...(other > 0 ? [`${other} setup or teardown failures`] : []),
+    ...rows.filter(untested).map((r) => `${r.instance} not tested`),
   ].join(", ");
 }
 
 export const signedOut = (rows) =>
-  rows.filter((r) => r.check === "pong" && r.signIn === "unauthenticated").map((r) => r.instance);
+  rows
+    .filter((r) => r.check === "pong" && r.signIn === "unauthenticated" && !untested(r))
+    .map((r) => r.instance);
+
+export function signedOutLine(rows) {
+  const out = signedOut(rows);
+  const skipped = rows.filter(untested).map((r) => r.instance);
+  const scope = skipped.length > 0 ? ` (not counting untested ${skipped.join(", ")})` : "";
+  return `Signed out per server.getConfig auth${scope}: ${out.length > 0 ? out.join(", ") : "none"}`;
+}
 
 class UsageError extends Error {}
 
@@ -504,7 +527,9 @@ export async function runTurns(rows, startTurn) {
   };
   const thrown = [];
   await Promise.all(
-    rows.filter((r) => !r.error).map((row) => turnOn(row).catch((error) => thrown.push(error))),
+    rows
+      .filter((r) => !r.error && !r.reserved)
+      .map((row) => turnOn(row).catch((error) => thrown.push(error))),
   );
   if (thrown.length > 0) throw thrown[0];
 }
@@ -703,10 +728,9 @@ export async function runAndArchive(rows, facts, startTurn, archiveOptions) {
 function writeReport(file, title, facts, rows) {
   const table = renderTable(rows);
   const verdict = passed(rows) ? "PASS" : "FAIL";
-  const out = signedOut(rows);
   const summary = [
     ...facts,
-    `Signed out per server.getConfig auth: ${out.length > 0 ? out.join(", ") : "none"}`,
+    signedOutLine(rows),
     `Passed: ${tally(rows) || "nothing ran"}`,
     `Verdict: ${verdict}`,
   ];
@@ -775,6 +799,7 @@ export function stageScratch(
   );
   const unstaged = new Map();
   for (const { instanceId: id, driver } of expected) {
+    if (Object.hasOwn(RESERVED, id)) continue;
     try {
       if (driver === "codex") {
         const scratch = { home: codexHome(id), shadowHome: codexShadowHome(id) };
