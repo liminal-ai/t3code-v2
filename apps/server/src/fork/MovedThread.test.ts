@@ -1,4 +1,4 @@
-/** File rewinds of threads that Change directory moved, over real turns, captures and Git. */
+/** File rewinds of threads whose folder changed, over real turns, captures and Git. */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -25,6 +26,7 @@ import * as Stream from "effect/Stream";
 import { makeRollbackAdapter } from "../../testkit/CheckpointFixtures.ts";
 import { makeProviderThread } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -38,7 +40,7 @@ const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "test" };
 const projectId = ProjectId.make("project:moved-thread");
-const REFUSED = "Nothing was rewound. This thread changed directory";
+const REFUSED = "Nothing was rewound. This thread changed folder";
 
 interface World {
   /** Holds the project `shop`, its worktrees `one` and `two`, and the database. */
@@ -183,7 +185,7 @@ const threadOf = (world: World, name: string) => {
   return {
     threadId,
     projection,
-    create: (place: string) =>
+    create: (place: string | null) =>
       dispatch({
         type: "thread.create",
         commandId: commandId(),
@@ -194,7 +196,7 @@ const threadOf = (world: World, name: string) => {
         runtimeMode: "full-access",
         interactionMode: "default",
         branch: null,
-        worktreePath: folder(place),
+        worktreePath: place === null ? null : folder(place),
         createdBy: "user",
         creationSource: "web",
       }),
@@ -211,6 +213,23 @@ const threadOf = (world: World, name: string) => {
         expectedWorktreePath: thread.worktreePath,
       });
     }),
+    /** What the app sends for a rename, a new branch name, and a pick in the branch picker. */
+    update: (
+      fields: { readonly title?: string; readonly branch?: string; readonly place?: string },
+      options: { readonly id?: CommandId; readonly expectedPlace?: string } = {},
+    ) => {
+      const { place, ...rest } = fields;
+      return dispatch({
+        type: "thread.metadata.update",
+        commandId: options.id ?? commandId(),
+        threadId,
+        ...rest,
+        ...(place === undefined ? {} : { worktreePath: folder(place) }),
+        ...(options.expectedPlace === undefined
+          ? {}
+          : { expectedWorktreePath: folder(options.expectedPlace) }),
+      });
+    },
     turn: Effect.fnUntraced(function* (text: string) {
       const before = (yield* projection).runs.length;
       yield* dispatchUntil(
@@ -339,6 +358,15 @@ const assertRefused = Effect.fnUntraced(function* (
   assert.deepEqual(yield* everything(world, thread), before);
 });
 
+/** The changes of folder T3 marked itself for a thread. */
+const folderChanges = Effect.fnUntraced(function* (threadId: ThreadId) {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql<{ readonly result_sequence: number }>`
+    SELECT result_sequence FROM orchestration_command_receipts
+    WHERE aggregate_id = ${threadId} AND command_type = 'thread.workspace.changed'
+  `;
+});
+
 const read = (world: World, file: string) =>
   Effect.flatMap(FileSystem.FileSystem, (fileSystem) =>
     fileSystem.readFileString(`${world.tmp}/${file}`).pipe(Effect.orElseSucceed(() => null)),
@@ -366,6 +394,81 @@ it.live("a file rewind stops at the last change of directory, and no later", () 
       assert.isNull(yield* thread.rewind(1, false));
       assert.equal(yield* read(world, "two/a.txt"), "2");
       assert.equal(yield* read(world, "one/a.txt"), "1");
+    }),
+  ),
+);
+
+it.live("a file rewind stops where the branch picker changed the folder, and no later", () =>
+  withServer((world) =>
+    Effect.gen(function* () {
+      const thread = threadOf(world, "picked");
+      yield* thread.create("one");
+      yield* thread.turn("a.txt=1");
+      yield* thread.update({ branch: "two", place: "two" });
+      yield* thread.turn("a.txt=2");
+      yield* thread.turn("a.txt=3");
+
+      yield* assertRefused(world, thread, 1);
+      yield* assertRefused(world, thread, 0);
+
+      assert.isNull(yield* thread.rewind(2));
+      assert.equal(yield* read(world, "two/a.txt"), "2");
+      assert.equal(yield* read(world, "two/loose.txt"), "two");
+      assert.isNull(yield* thread.rewind(1, false));
+      assert.equal(yield* read(world, "two/a.txt"), "2");
+    }),
+  ),
+);
+
+it.live("an update that leaves the thread in its folder, or is refused, marks no change", () =>
+  withServer((world) =>
+    Effect.gen(function* () {
+      const thread = threadOf(world, "renamed");
+      // A launch gives a thread its worktree this way, before the first turn.
+      yield* thread.create(null);
+      yield* thread.update({ branch: "one", place: "one" });
+      yield* thread.turn("a.txt=1");
+      yield* thread.turn("a.txt=2");
+      yield* thread.update({ title: "Renamed" });
+      yield* thread.update({ branch: "refreshed" });
+      yield* thread.update({ branch: "one", place: "one" });
+      const refused = thread.update({ branch: "two", place: "two" }, { expectedPlace: "two" });
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(refused)));
+
+      assert.lengthOf(yield* folderChanges(thread.threadId), 1);
+      assert.isNull(yield* thread.rewind(1));
+      assert.equal(yield* read(world, "one/a.txt"), "1");
+      assert.isNull(yield* thread.rewind(0));
+      assert.isNull(yield* read(world, "one/a.txt"));
+    }),
+  ),
+);
+
+it.live("a change of folder is marked once, beside the receipt of the command that made it", () =>
+  withServer((world) =>
+    Effect.gen(function* () {
+      const thread = threadOf(world, "once");
+      yield* thread.create("one");
+      yield* thread.turn("a.txt=1");
+      const id = commandId();
+      const first = yield* thread.update({ branch: "two", place: "two" }, { id });
+      const again = yield* thread.update({ branch: "two", place: "two" }, { id });
+      assert.isTrue(again.replayed);
+      assert.equal(again.sequence, first.sequence);
+
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const own = Option.getOrThrow(yield* receipts.getByCommandId(id));
+      assert.deepEqual(
+        [own.commandType, own.status, own.resultSequence],
+        ["thread.metadata.update", "accepted", first.sequence],
+      );
+      assert.deepEqual(
+        (yield* folderChanges(thread.threadId)).map((change) => change.result_sequence),
+        [first.sequence],
+      );
+      // Change directory's own receipt says it already.
+      yield* thread.move("one");
+      assert.lengthOf(yield* folderChanges(thread.threadId), 1);
     }),
   ),
 );
@@ -437,7 +540,10 @@ it.live("a move before the first turn, a refused one and another thread's change
   ),
 );
 
-it.live("a pruned log and a restart keep the last change of directory", () =>
+it.live.each([
+  { by: "Change directory", change: "move" as const },
+  { by: "the branch picker", change: "update" as const },
+])("a pruned log and a restart keep the last change of folder, by $by", ({ change }) =>
   withWorld((world) =>
     Effect.gen(function* () {
       const thread = threadOf(world, "pruned");
@@ -445,7 +551,9 @@ it.live("a pruned log and a restart keep the last change of directory", () =>
         yield* addProject(world);
         yield* thread.create("one");
         yield* thread.turn("a.txt=1");
-        yield* thread.move("two");
+        yield* change === "move"
+          ? thread.move("two")
+          : thread.update({ branch: "two", place: "two" });
         yield* thread.turn("a.txt=2");
         yield* thread.turn("a.txt=3");
         const sql = yield* SqlClient.SqlClient;
