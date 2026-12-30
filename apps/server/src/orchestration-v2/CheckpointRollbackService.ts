@@ -23,11 +23,19 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as ServerConfig from "../config.ts";
+import { MovedThreadError, refuseRewindPastFolderChange } from "../fork/MovedThread.ts";
+import {
+  checkoutAround,
+  refuseReplacedRepositories,
+  ReplacedRepositoryError,
+} from "../fork/ReplacedRepository.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
+import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
   withCheckpointRestoreReservation,
@@ -42,6 +50,7 @@ import { CommandReceiptStoreV2 } from "./CommandReceiptStore.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { GIT_INDEX_LOCKED_DETAIL } from "../vcs/VcsProcess.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -88,14 +97,19 @@ const isCheckpointRollbackExecutionError = Schema.is(CheckpointRollbackExecution
 const isVcsProcessExitError = Schema.is(VcsProcessExitError);
 const isCheckpointRestoreError = Schema.is(CheckpointRestoreError);
 const isRuntimePolicyAboveCeilingError = Schema.is(RuntimePolicyAboveCeilingError);
+const isReplacedRepositoryError = Schema.is(ReplacedRepositoryError);
+const isMovedThreadError = Schema.is(MovedThreadError);
 
 /**
- * The message clients see when a rollback fails. Only a held Git index lock
- * gets its own explanation; other reasons carry internal ids or raw Git
- * output, so they fall back to the generic message.
+ * The message clients see when a rollback fails. Only a held Git index lock,
+ * a replaced repository and a moved thread get their own explanation; other
+ * reasons carry internal ids or raw Git output, so they fall back to the
+ * generic message.
  */
 export function rollbackFailureClientMessage(error: CheckpointRollbackExecutionError): string {
   if (isRuntimePolicyAboveCeilingError(error.cause)) return error.cause.message;
+  if (isReplacedRepositoryError(error.cause)) return error.cause.message;
+  if (isMovedThreadError(error.cause)) return error.cause.message;
   const restoreCause = isCheckpointRestoreError(error.cause) ? error.cause.cause : undefined;
   return isVcsProcessExitError(restoreCause) && restoreCause.detail === GIT_INDEX_LOCKED_DETAIL
     ? GIT_INDEX_LOCKED_DETAIL
@@ -131,6 +145,7 @@ export const layer: Layer.Layer<
   never,
   | CheckpointServiceV2
   | CommandReceiptStoreV2
+  | GitVcsDriver.GitVcsDriver
   | GitWorkflowService.GitWorkflowService
   | EventSinkV2
   | IdAllocator.IdAllocatorV2
@@ -142,12 +157,15 @@ export const layer: Layer.Layer<
   | ProjectStore.ProjectStoreV2
   | ServerConfig.ServerConfig
   | ServerSettings.ServerSettingsService
+  | SqlClient.SqlClient
   | TaskFolders.TaskFolders
   | ThreadCommandExecutor.ThreadCommandExecutor
 > = Layer.effect(
   CheckpointRollbackServiceV2,
   Effect.gen(function* () {
     const checkpoints = yield* CheckpointServiceV2;
+    const git = yield* GitVcsDriver.GitVcsDriver;
+    const sql = yield* SqlClient.SqlClient;
     const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
     const eventSink = yield* EventSinkV2;
     const ids = yield* IdAllocator.IdAllocatorV2;
@@ -395,6 +413,174 @@ export const layer: Layer.Layer<
         expectedDriver,
       });
 
+      const repositoriesFrom = Effect.fnUntraced(function* (folder: string | null) {
+        const found = yield* checkpoints.repositoryScopesIfReadable({
+          rootScope: scope,
+          projectId: context.thread.projectId,
+          worktreePath: folder,
+        });
+        // Unknown repositories are not "none": the rewind would leave their changes unmentioned.
+        if (found !== null) return found;
+        return yield* new CheckpointRollbackExecutionError({
+          reason: "unexpected-failure",
+          threadId: input.threadId,
+          providerThreadId: input.providerThreadId,
+          checkpointId: input.checkpointId,
+          cause: new Error("The thread's repositories could not be read."),
+        });
+      });
+      // The task folder can be recorded under another name than the thread's own, through a link.
+      const realPath = (folder: string) =>
+        fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => path.resolve(folder)));
+      /** The place of a worktree T3 made that a folder is at or below, by name. */
+      const managedPlaceAround = Effect.fnUntraced(function* (folder: string) {
+        let place = folder;
+        while (!(yield* isManagedWorktreePath(place, { followLink: false }))) {
+          const parent = path.dirname(place);
+          if (parent === place) return null;
+          place = parent;
+        }
+        return place;
+      });
+      /** The checkout the thread's own folder is in, and the project's checkout it stands for. */
+      const readThreadCheckout = Effect.fnUntraced(function* (mayPutBack: boolean) {
+        const named = path.resolve(scope.cwd);
+        const cwd = yield* realPath(named);
+        const managedPlace =
+          taskFolder === null && worktreePath !== null ? yield* managedPlaceAround(named) : null;
+        const slots = yield* Effect.forEach(
+          taskFolder === null
+            ? managedPlace === named
+              ? [cwd]
+              : []
+            : [taskFolder.projectPath, ...taskFolder.repositories.map((one) => one.worktreePath)],
+          realPath,
+        );
+        // T3 can put a slot's checkout back, and until then Git answers for a repository around it.
+        // Behind a link it does not, and the restore would work in that repository.
+        const awaitsCheckout =
+          mayPutBack && slots.includes(cwd) && !(yield* fileSystem.exists(path.join(cwd, ".git")));
+        if (awaitsCheckout) return null;
+        const checkout = yield* checkoutAround(cwd);
+        if (checkout === null) return null;
+        // A link above the folder can make its real path deeper or shallower than its name, so only
+        // Git says whether a worktree's place holds this checkout, or the folder is in one inside it.
+        const holdsCheckout = (place: string) =>
+          place === named
+            ? Effect.succeed(true)
+            : Effect.map(checkoutAround(place), (found) => found === checkout);
+        if (taskFolder === null) {
+          const project = yield* projects.get(context.thread.projectId, { includeDeleted: true });
+          return Option.isNone(project)
+            ? null
+            : {
+                cwd: checkout,
+                projectCheckout: project.value.workspaceRoot,
+                isWorktreeSlot: managedPlace !== null && (yield* holdsCheckout(managedPlace)),
+              };
+        }
+        // By the names in the layout: a link can take a slot's place, and lead out of the folder.
+        const realRoot = yield* realPath(taskFolder.root);
+        const root = [path.resolve(taskFolder.root), realRoot].find((one) =>
+          isWithinRoot(path, named, one),
+        );
+        const folder =
+          root === undefined ? path.relative(realRoot, cwd) : path.relative(root, named);
+        // The thread can work in one of the folder's repositories, or in a submodule of one.
+        const repositories =
+          checkout === (yield* realPath(taskFolder.projectPath))
+            ? []
+            : yield* repositoriesFrom(taskFolder.projectPath);
+        const submodules = yield* Effect.forEach(
+          repositories.filter((repository) => repository.isSubmodule),
+          (repository) => realPath(repository.scope.cwd),
+        );
+        const slot = yield* Effect.findFirst(
+          [
+            { place: taskFolder.projectPath, projectCheckout: taskFolder.projectRoot },
+            ...repositories.flatMap((repository) =>
+              repository.isSubmodule || repository.scope.repositoryPath == null
+                ? []
+                : [
+                    {
+                      place: repository.scope.cwd,
+                      projectCheckout: repository.scope.repositoryPath,
+                    },
+                  ],
+            ),
+          ].filter(({ place }) => isWithinRoot(path, path.join(taskFolder.root, folder), place)),
+          ({ place }) => holdsCheckout(place),
+        );
+        // Else it is a checkout inside a worktree, below any link that took the worktree's place.
+        const inside = path.join(folder, path.relative(cwd, checkout));
+        return {
+          cwd: checkout,
+          projectCheckout: Option.isSome(slot)
+            ? slot.value.projectCheckout
+            : isWithinRoot(path, path.join(taskFolder.root, inside), taskFolder.root)
+              ? path.join(taskFolder.anchor, inside)
+              : taskFolder.projectRoot,
+          isWorktreeSlot: !submodules.includes(checkout),
+        };
+      });
+      // Only folders the rewind would restore. A submodule's Git directory is never the project's.
+      const refuseReplaced = Effect.fnUntraced(function* (
+        repositoryTargets: ReadonlyArray<{
+          readonly scope: OrchestrationV2CheckpointScope;
+          readonly isSubmodule: boolean;
+          readonly checkpoint: Pick<OrchestrationV2Checkpoint, "ref">;
+        }>,
+        mayPutBack: boolean,
+      ) {
+        const own = checkpoint.status === "ready" ? yield* readThreadCheckout(mayPutBack) : null;
+        yield* refuseReplacedRepositories([
+          ...(own === null ? [] : [{ ...own, ref: checkpoint.ref }]),
+          ...repositoryTargets.map((target) => ({
+            cwd: target.scope.cwd,
+            projectCheckout: target.scope.repositoryPath ?? target.scope.cwd,
+            ref: target.checkpoint.ref,
+            isWorktreeSlot: !target.isSubmodule,
+          })),
+        ]);
+      });
+      const readRepositories = Effect.fnUntraced(function* (mayPutBack: boolean) {
+        const found =
+          restoreFiles && taskFolder !== null ? yield* repositoriesFrom(worktreePath) : [];
+        const recorded =
+          found.length === 0
+            ? []
+            : (yield* projections.getCheckpointContext(input.threadId)).checkpoints;
+        const repositoryTargets = found.flatMap((repository) => {
+          const target = repositoryRewindCheckpoint(
+            recorded.filter((candidate) => candidate.scopeId === repository.scope.id),
+            targetOrdinal,
+          );
+          return target === null ? [] : [{ ...repository, checkpoint: target }];
+        });
+        if (restoreFiles) {
+          yield* refuseRewindPastFolderChange({
+            threadId: input.threadId,
+            ordinals: [
+              targetOrdinal,
+              ...repositoryTargets.map((target) => target.checkpoint.ordinalWithinScope),
+            ],
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          yield* refuseReplaced(repositoryTargets, mayPutBack).pipe(
+            Effect.provideService(GitVcsDriver.GitVcsDriver, git),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
+        }
+        return {
+          repositories: found.map((repository) => repository.scope),
+          recorded,
+          repositoryTargets,
+        };
+      });
+
+      // Before anything changes, and again below: putting worktrees back can turn up more folders.
+      if (restoreFiles) yield* readRepositories(true);
+
       if (taskFolder !== null && branch != null) {
         yield* ensureProviderCanOpen;
         // Cleanup can remove any of the folder's checkouts; the linked project folder has none.
@@ -466,36 +652,7 @@ export const layer: Layer.Layer<
       if (restoreFiles && !(yield* isolated)) return yield* sharedWorkspace();
 
       // Before the provider conversation changes: a rewind with nothing to restore is refused.
-      const readable =
-        restoreFiles && taskFolder !== null
-          ? yield* checkpoints.repositoryScopesIfReadable({
-              rootScope: scope,
-              projectId: context.thread.projectId,
-              worktreePath,
-            })
-          : [];
-      // Unknown repositories are not "none": the rewind would leave their changes unmentioned.
-      if (readable === null) {
-        return yield* new CheckpointRollbackExecutionError({
-          reason: "unexpected-failure",
-          threadId: input.threadId,
-          providerThreadId: input.providerThreadId,
-          checkpointId: input.checkpointId,
-          cause: new Error("The thread's repositories could not be read."),
-        });
-      }
-      const repositories = readable;
-      const recorded =
-        repositories.length === 0
-          ? []
-          : (yield* projections.getCheckpointContext(input.threadId)).checkpoints;
-      const repositoryTargets = repositories.flatMap((repository) => {
-        const target = repositoryRewindCheckpoint(
-          recorded.filter((candidate) => candidate.scopeId === repository.id),
-          targetOrdinal,
-        );
-        return target === null ? [] : [{ scope: repository, checkpoint: target }];
-      });
+      const { repositories, recorded, repositoryTargets } = yield* readRepositories(false);
       // Changed by a discarded run, with no snapshot of how it was before: left as it is.
       const unrestorable = repositories.filter(
         (repository) =>

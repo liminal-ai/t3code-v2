@@ -43,6 +43,7 @@ import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventS
 import { projectStoredEventForWire } from "./WireProjection.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 
+import { changesThreadFolder, folderChangeReceipt } from "../fork/MovedThread.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
@@ -1397,6 +1398,11 @@ const layerBase: Layer.Layer<
             commandId: input.commandId,
             events: normalized,
           });
+          const changedFolder =
+            input.commandType !== "thread.workspace.move" &&
+            (yield* changesThreadFolder(input.threadId, normalized).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            ));
           // A Stop that changes nothing can still queue the stop of its delegated tasks.
           const sequence =
             storedEvents.at(-1)?.sequence ??
@@ -1424,6 +1430,7 @@ const layerBase: Layer.Layer<
             error: null,
           };
           yield* commandReceipts.upsert(receipt);
+          if (changedFolder) yield* commandReceipts.upsert(folderChangeReceipt(receipt));
           return { receipt, storedEvents, outcomes, committed: true as const, cancelledEffectIds };
         }),
         (result) =>

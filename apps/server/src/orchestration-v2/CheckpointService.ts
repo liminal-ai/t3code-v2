@@ -196,12 +196,18 @@ export interface CheckpointServiceV2Shape {
     readonly projectId: ProjectId;
     readonly worktreePath: string | null;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2CheckpointScope>>;
-  /** As `repositoryScopes`, but null when the folders cannot be read: a rewind must not guess. */
+  /**
+   * As `repositoryScopes`, but null when the folders cannot be read: a rewind must not guess. Says
+   * which were found as submodules, whose Git directory is their own in every worktree.
+   */
   readonly repositoryScopesIfReadable: (input: {
     readonly rootScope: OrchestrationV2CheckpointScope;
     readonly projectId: ProjectId;
     readonly worktreePath: string | null;
-  }) => Effect.Effect<ReadonlyArray<OrchestrationV2CheckpointScope> | null>;
+  }) => Effect.Effect<ReadonlyArray<{
+    readonly scope: OrchestrationV2CheckpointScope;
+    readonly isSubmodule: boolean;
+  }> | null>;
   readonly nestedScopePaths: (
     scopes: ReadonlyArray<Pick<OrchestrationV2CheckpointScope, "id" | "cwd">>,
   ) => Effect.Effect<NestedScopePaths>;
@@ -528,13 +534,34 @@ export const layer: Layer.Layer<
       {
         readonly ordinal: number;
         readonly cleanHead: string | null;
+        /** The repository this was seen in, from `repositoryIn`. */
+        readonly repository: string | null;
         /** Epoch seconds. */
         readonly seenAt: number;
       }
     >();
+    // A copy or a clone can take a worktree's place at the same path, and nothing seen in the one
+    // holds for the other. Each has a `.git` of its own, so one stat tells them apart.
+    const repositoryIn = (cwd: string) =>
+      fileSystem.stat(path.join(cwd, ".git")).pipe(
+        Effect.map(
+          ({ type, dev, ino, birthtime }) =>
+            `${type}:${dev}:${Option.getOrNull(ino)}:${Option.getOrNull(birthtime)?.getTime()}`,
+        ),
+        Effect.orElseSucceed(() => null),
+      );
+    const knownRepositoryState = (scopeId: CheckpointScopeId, repository: string | null) => {
+      const state = repositoryStates.get(scopeId);
+      return state?.repository === repository ? state : undefined;
+    };
+    // `repository` is read before the folder is: one that changes hands in between never matches.
     const noteRepositoryState = Effect.fnUntraced(function* (
       scopeId: CheckpointScopeId,
-      state: { readonly ordinal: number; readonly cleanHead: string | null },
+      state: {
+        readonly ordinal: number;
+        readonly cleanHead: string | null;
+        readonly repository: string | null;
+      },
     ) {
       const seenAt = Math.floor((yield* Clock.currentTimeMillis) / 1000);
       repositoryStates.set(scopeId, { ...state, seenAt });
@@ -646,8 +673,9 @@ export const layer: Layer.Layer<
         input.scope.cwd,
         Effect.gen(function* () {
           const { cwd, id } = input.scope;
+          const repository = yield* repositoryIn(cwd);
           // Usually the state its last run ended with, so most turns start without asking Git.
-          if (repositoryStates.get(id)?.ordinal === input.ordinalWithinScope) return;
+          if (knownRepositoryState(id, repository)?.ordinal === input.ordinalWithinScope) return;
           const cleanHead = yield* checkpointStore.resolveCleanHead(cwd);
           if (cleanHead === null) {
             const checkpointRef = yield* checkpointRefFor({
@@ -664,7 +692,11 @@ export const layer: Layer.Layer<
               yield* Cache.invalidate(preparationAttempts, cwd);
             }
           }
-          yield* noteRepositoryState(id, { ordinal: input.ordinalWithinScope, cleanHead });
+          yield* noteRepositoryState(id, {
+            ordinal: input.ordinalWithinScope,
+            cleanHead,
+            repository,
+          });
         }),
       );
 
@@ -1101,7 +1133,10 @@ export const layer: Layer.Layer<
             folders: workspace.folders,
           });
           return yield* Effect.forEach(
-            [...workspace.folders.filter((folder) => folder.isGitRepository), ...submodules],
+            [
+              ...workspace.folders.filter((folder) => folder.isGitRepository),
+              ...submodules.map((folder) => ({ ...folder, isSubmodule: true as const })),
+            ],
             (folder) =>
               idAllocator.allocate
                 .checkpointScope({
@@ -1109,24 +1144,24 @@ export const layer: Layer.Layer<
                   name: `repository:${folder.repositoryPath ?? folder.path}`,
                 })
                 .pipe(
-                  Effect.map(
-                    (id) =>
-                      ({
-                        id,
-                        threadId: input.rootScope.threadId,
-                        runId: input.rootScope.runId,
-                        nodeId: input.rootScope.nodeId,
-                        parentScopeId: input.rootScope.id,
-                        providerThreadId: input.rootScope.providerThreadId,
-                        kind: "manual",
-                        ordinalWithinParent: 1,
-                        advancesAppRunCount: false,
-                        cwd: folder.path,
-                        label: folder.name,
-                        repositoryPath: folder.repositoryPath ?? folder.path,
-                        createdAt: input.rootScope.createdAt,
-                      }) satisfies OrchestrationV2CheckpointScope,
-                  ),
+                  Effect.map((id) => ({
+                    scope: {
+                      id,
+                      threadId: input.rootScope.threadId,
+                      runId: input.rootScope.runId,
+                      nodeId: input.rootScope.nodeId,
+                      parentScopeId: input.rootScope.id,
+                      providerThreadId: input.rootScope.providerThreadId,
+                      kind: "manual",
+                      ordinalWithinParent: 1,
+                      advancesAppRunCount: false,
+                      cwd: folder.path,
+                      label: folder.name,
+                      repositoryPath: folder.repositoryPath ?? folder.path,
+                      createdAt: input.rootScope.createdAt,
+                    } satisfies OrchestrationV2CheckpointScope,
+                    isSubmodule: folder.isSubmodule === true,
+                  })),
                 ),
           );
         },
@@ -1141,7 +1176,9 @@ export const layer: Layer.Layer<
           ),
       );
     const repositoryScopes: CheckpointServiceV2Shape["repositoryScopes"] = (input) =>
-      repositoryScopesIfReadable(input).pipe(Effect.map((scopes) => scopes ?? []));
+      repositoryScopesIfReadable(input).pipe(
+        Effect.map((found) => (found ?? []).map(({ scope }) => scope)),
+      );
 
     const captureRepositoryBaselines = Effect.fn("CheckpointService.captureRepositoryBaselines")(
       function* (input: {
@@ -1187,13 +1224,14 @@ export const layer: Layer.Layer<
       const start = yield* withWorkspaceLock(
         cwd,
         Effect.gen(function* () {
+          const repository = yield* repositoryIn(cwd);
           const cleanHead = yield* checkpointStore
             .resolveCleanHead(cwd)
             .pipe(Effect.orElseSucceed(() => null));
-          const stored = repositoryStates.get(id);
+          const stored = knownRepositoryState(id, repository);
           const known = stored?.ordinal === baselineOrdinal ? stored : undefined;
           const cleanAtStart = known?.cleanHead ?? null;
-          const unchanged = { changed: false as const, cleanHead };
+          const unchanged = { changed: false as const, cleanHead, repository };
           if (cleanHead !== null && cleanAtStart === cleanHead) return unchanged;
           const baselineRef = yield* checkpointRefFor({
             scopeId: id,
@@ -1237,10 +1275,14 @@ export const layer: Layer.Layer<
               return unchanged;
             }
           }
-          return { changed: true as const, cleanHead };
+          return { changed: true as const, cleanHead, repository };
         }),
       );
-      const settled = { ordinal: input.ordinalWithinScope, cleanHead: start.cleanHead };
+      const settled = {
+        ordinal: input.ordinalWithinScope,
+        cleanHead: start.cleanHead,
+        repository: start.repository,
+      };
       if (!start.changed) {
         yield* noteRepositoryState(id, settled);
         return Option.none();
