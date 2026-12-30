@@ -442,6 +442,15 @@ export const layer: Layer.Layer<
         }
         return place;
       });
+      // Someone can make a repository where the project has only a plain folder: that is not one.
+      const ownWorktrees = new Set(
+        taskFolder === null
+          ? []
+          : [
+              ...(taskFolder.projectIsWorktree ? [taskFolder.projectPath] : []),
+              ...taskFolder.repositories.map((repository) => repository.worktreePath),
+            ],
+      );
       /** The checkout the thread's own folder is in, and the project's checkout it stands for. */
       const readThreadCheckout = Effect.fnUntraced(function* (mayPutBack: boolean) {
         const named = path.resolve(scope.cwd);
@@ -471,13 +480,14 @@ export const layer: Layer.Layer<
             : Effect.map(checkoutAround(place), (found) => found === checkout);
         if (taskFolder === null) {
           const project = yield* projects.get(context.thread.projectId, { includeDeleted: true });
-          return Option.isNone(project)
-            ? null
-            : {
-                cwd: checkout,
-                projectCheckout: project.value.workspaceRoot,
-                isWorktreeSlot: managedPlace !== null && (yield* holdsCheckout(managedPlace)),
-              };
+          if (Option.isNone(project)) return null;
+          const inSlot = managedPlace !== null && (yield* holdsCheckout(managedPlace));
+          return {
+            cwd: checkout,
+            projectCheckout: project.value.workspaceRoot,
+            isWorktreeSlot: inSlot,
+            isOwnWorktree: inSlot,
+          };
         }
         // By the names in the layout: a link can take a slot's place, and lead out of the folder.
         const realRoot = yield* realPath(taskFolder.root);
@@ -521,6 +531,7 @@ export const layer: Layer.Layer<
               ? path.join(taskFolder.anchor, inside)
               : taskFolder.projectRoot,
           isWorktreeSlot: !submodules.includes(checkout),
+          isOwnWorktree: Option.isSome(slot) && ownWorktrees.has(slot.value.place),
         };
       });
       // Only folders the rewind would restore. A submodule's Git directory is never the project's.
@@ -540,6 +551,8 @@ export const layer: Layer.Layer<
             projectCheckout: target.scope.repositoryPath ?? target.scope.cwd,
             ref: target.checkpoint.ref,
             isWorktreeSlot: !target.isSubmodule,
+            // T3 lets go of one deleted from the project when it puts worktrees back.
+            isOwnWorktree: !mayPutBack && ownWorktrees.has(target.scope.cwd),
           })),
         ]);
       });

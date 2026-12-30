@@ -39,7 +39,13 @@ it.live("a folder Git could not read once is not a folder without a repository",
     });
 
     const failed = yield* refuseReplacedRepositories([
-      { cwd: slot, projectCheckout: project, ref: "refs/t3/none", isWorktreeSlot: true },
+      {
+        cwd: slot,
+        projectCheckout: project,
+        ref: "refs/t3/none",
+        isWorktreeSlot: true,
+        isOwnWorktree: true,
+      },
     ]).pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, failsOnce), Effect.flip);
 
     assert.equal(failed._tag, "VcsProcessExitError");

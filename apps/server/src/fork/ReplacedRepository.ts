@@ -22,13 +22,21 @@ export interface RewindFolder {
    * for a submodule or a folder someone chose, one can be there by right.
    */
   readonly isWorktreeSlot: boolean;
+  /**
+   * T3 itself put a worktree here, so a repository of its own has taken that worktree's place even
+   * when the project's repository is gone and there is nothing to compare it with.
+   */
+  readonly isOwnWorktree: boolean;
 }
 
 export class ReplacedRepositoryError extends Schema.TaggedError<ReplacedRepositoryError>()(
   "ReplacedRepositoryError",
-  { cwd: Schema.String, projectCheckout: Schema.String },
+  { cwd: Schema.String, projectCheckout: Schema.String, projectIsMissing: Schema.Boolean },
 ) {
   override get message(): string {
+    // A task folder on its branch cannot rewind the conversation alone in this state either.
+    if (this.projectIsMissing)
+      return `Nothing was rewound. ${this.cwd} holds a separate Git repository, and the project's own repository at ${this.projectCheckout} cannot be found, so the saved files may be from another one. Restoring them could overwrite work there. Keep a copy of the files there, and reconnect the original project and its worktree before you try again.`;
     return `Nothing was rewound. ${this.cwd} holds a separate Git repository, not a worktree of ${this.projectCheckout}, and the saved files may be from another one. Restoring them could overwrite work there. Rewind the conversation without restoring files instead.`;
   }
 }
@@ -50,7 +58,7 @@ const ask = Effect.fnUntraced(function* (cwd: string, ...args: ReadonlyArray<str
 /** A path of the repository Git works in from `cwd`; null when there is none. */
 const repositoryPath = Effect.fnUntraced(function* (
   cwd: string,
-  which: "--git-common-dir" | "--show-toplevel",
+  which: "--git-common-dir" | "--git-dir" | "--show-toplevel",
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -79,9 +87,12 @@ export const refuseReplacedRepositories = Effect.fn("fork.refuseReplacedReposito
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
 
-  /** All of a repository's worktrees share its Git directory, however it is spelled. */
-  const repositoryAt = Effect.fnUntraced(function* (cwd: string) {
-    const gitDir = yield* repositoryPath(cwd, "--git-common-dir");
+  /** One Git directory gives one answer, however it is spelled. */
+  const gitDirAt = Effect.fnUntraced(function* (
+    cwd: string,
+    which: "--git-common-dir" | "--git-dir",
+  ) {
+    const gitDir = yield* repositoryPath(cwd, which);
     if (gitDir === null) return null;
     const { dev, ino } = yield* fileSystem.stat(gitDir);
     return `${dev}:${Option.getOrElse(ino, () => gitDir)}`;
@@ -99,10 +110,16 @@ export const refuseReplacedRepositories = Effect.fn("fork.refuseReplacedReposito
     const { cwd, projectCheckout } = folder;
     // Without its own `.git` nothing has taken the worktree's place: the rewind puts it back.
     if (!(yield* fileSystem.exists(path.join(cwd, ".git")))) continue;
-    const here = yield* repositoryAt(cwd);
-    const project = yield* repositoryAt(projectCheckout);
-    if (here === null || project === null || here === project) continue;
+    // All of a repository's worktrees share its common Git directory.
+    const here = yield* gitDirAt(cwd, "--git-common-dir");
+    const project = yield* gitDirAt(projectCheckout, "--git-common-dir");
+    if (here === null || here === project) continue;
+    if (project === null) {
+      // A linked worktree still has its repository, as when the project was moved and repaired.
+      if (!folder.isOwnWorktree || (yield* gitDirAt(cwd, "--git-dir")) !== here) continue;
+      return yield* new ReplacedRepositoryError({ cwd, projectCheckout, projectIsMissing: true });
+    }
     if (folder.isWorktreeSlot || (yield* isElsewhere(folder)))
-      return yield* new ReplacedRepositoryError({ cwd, projectCheckout });
+      return yield* new ReplacedRepositoryError({ cwd, projectCheckout, projectIsMissing: false });
   }
 });
