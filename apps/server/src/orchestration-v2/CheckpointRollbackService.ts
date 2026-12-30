@@ -432,16 +432,25 @@ export const layer: Layer.Layer<
       // The task folder can be recorded under another name than the thread's own, through a link.
       const realPath = (folder: string) =>
         fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => path.resolve(folder)));
-      const isWorktreePlace = (folder: string) =>
-        isManagedWorktreePath(folder, { followLink: false });
+      /** The place of a worktree T3 made that a folder is at or below, by name. */
+      const managedPlaceAround = Effect.fnUntraced(function* (folder: string) {
+        let place = folder;
+        while (!(yield* isManagedWorktreePath(place, { followLink: false }))) {
+          const parent = path.dirname(place);
+          if (parent === place) return null;
+          place = parent;
+        }
+        return place;
+      });
       /** The checkout the thread's own folder is in, and the project's checkout it stands for. */
       const readThreadCheckout = Effect.fnUntraced(function* (mayPutBack: boolean) {
-        const cwd = yield* realPath(scope.cwd);
-        const isManaged =
-          taskFolder === null && worktreePath !== null && (yield* isWorktreePlace(worktreePath));
+        const named = path.resolve(scope.cwd);
+        const cwd = yield* realPath(named);
+        const managedPlace =
+          taskFolder === null && worktreePath !== null ? yield* managedPlaceAround(named) : null;
         const slots = yield* Effect.forEach(
           taskFolder === null
-            ? isManaged
+            ? managedPlace === named
               ? [cwd]
               : []
             : [taskFolder.projectPath, ...taskFolder.repositories.map((one) => one.worktreePath)],
@@ -454,28 +463,29 @@ export const layer: Layer.Layer<
         if (awaitsCheckout) return null;
         const checkout = yield* checkoutAround(cwd);
         if (checkout === null) return null;
+        // A link above the folder can make its real path deeper or shallower than its name, so only
+        // Git says whether a worktree's place holds this checkout, or the folder is in one inside it.
+        const holdsCheckout = (place: string) =>
+          place === named
+            ? Effect.succeed(true)
+            : Effect.map(checkoutAround(place), (found) => found === checkout);
         if (taskFolder === null) {
-          // The thread can work in a plain folder of the worktree T3 made. By name, as links can lead
-          // anywhere.
-          const place = path.resolve(scope.cwd, path.relative(cwd, checkout));
           const project = yield* projects.get(context.thread.projectId, { includeDeleted: true });
           return Option.isNone(project)
             ? null
             : {
                 cwd: checkout,
                 projectCheckout: project.value.workspaceRoot,
-                isWorktreeSlot: isManaged || (yield* isWorktreePlace(place)),
+                isWorktreeSlot: managedPlace !== null && (yield* holdsCheckout(managedPlace)),
               };
         }
         // By the names in the layout: a link can take a slot's place, and lead out of the folder.
-        const named = path.resolve(scope.cwd);
         const realRoot = yield* realPath(taskFolder.root);
         const root = [path.resolve(taskFolder.root), realRoot].find((one) =>
           isWithinRoot(path, named, one),
         );
         const folder =
           root === undefined ? path.relative(realRoot, cwd) : path.relative(root, named);
-        const place = path.join(folder, path.relative(cwd, checkout));
         // The thread can work in one of the folder's repositories, or in a submodule of one.
         const repositories =
           checkout === (yield* realPath(taskFolder.projectPath))
@@ -485,11 +495,31 @@ export const layer: Layer.Layer<
           repositories.filter((repository) => repository.isSubmodule),
           (repository) => realPath(repository.scope.cwd),
         );
+        const slot = yield* Effect.findFirst(
+          [
+            { place: taskFolder.projectPath, projectCheckout: taskFolder.projectRoot },
+            ...repositories.flatMap((repository) =>
+              repository.isSubmodule || repository.scope.repositoryPath == null
+                ? []
+                : [
+                    {
+                      place: repository.scope.cwd,
+                      projectCheckout: repository.scope.repositoryPath,
+                    },
+                  ],
+            ),
+          ].filter(({ place }) => isWithinRoot(path, path.join(taskFolder.root, folder), place)),
+          ({ place }) => holdsCheckout(place),
+        );
+        // Else it is a checkout inside a worktree, below any link that took the worktree's place.
+        const inside = path.join(folder, path.relative(cwd, checkout));
         return {
           cwd: checkout,
-          projectCheckout: isWithinRoot(path, path.join(taskFolder.root, place), taskFolder.root)
-            ? path.join(taskFolder.anchor, place)
-            : taskFolder.projectRoot,
+          projectCheckout: Option.isSome(slot)
+            ? slot.value.projectCheckout
+            : isWithinRoot(path, path.join(taskFolder.root, inside), taskFolder.root)
+              ? path.join(taskFolder.anchor, inside)
+              : taskFolder.projectRoot,
           isWorktreeSlot: !submodules.includes(checkout),
         };
       });

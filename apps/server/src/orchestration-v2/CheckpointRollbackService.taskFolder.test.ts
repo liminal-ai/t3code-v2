@@ -1961,6 +1961,77 @@ it.live("a file rewind refuses a copy around a plain folder of the one worktree 
   ),
 );
 
+it.live.each([
+  { place: "the one worktree T3 made", inside: "" },
+  { place: "the one worktree T3 made", inside: "nested" },
+  { place: "a plain project's task folder", inside: "nested" },
+])(
+  "a file rewind refuses a link in a worktree's place, for a thread in its src ($place, '$inside')",
+  ({ place, inside }) =>
+    withThread(
+      place === "the one worktree T3 made"
+        ? { projectIsRepository: true, singleWorktree: "made by T3", threadFolder: "src" }
+        : { projectIsRepository: false, threadFolder: "api/src" },
+      (thread) =>
+        Effect.gen(function* () {
+          const { path, fileSystem, folders, taskFolder, run, write, state } = thread;
+          const [slot, source] =
+            place === "the one worktree T3 made"
+              ? [folders.shop, taskFolder.projectRoot]
+              : [folders.api, path.join(taskFolder.projectRoot, "api")];
+          const cwd = path.join(slot, "src");
+          const file = path.join(cwd, "a.txt");
+          yield* thread.turn(1, write(file, "1"));
+          // The link leads to a folder of a clone, so names and real folders differ in depth.
+          const clone = path.join(path.dirname(taskFolder.projectRoot), "clone");
+          yield* run(path.dirname(clone), "clone", "--quiet", source, clone);
+          yield* write(path.join(clone, inside, "src", "a.txt"), "its own");
+          yield* fileSystem.remove(slot, { recursive: true });
+          yield* fileSystem.symlink(path.join(clone, inside), slot);
+          yield* thread.turn(2, write(file, "2"));
+          const later = `${clone}-later`;
+          yield* fileSystem.copy(clone, later);
+          yield* fileSystem.remove(slot);
+          yield* fileSystem.symlink(path.join(later, inside), slot);
+          yield* write(path.join(cwd, "staged.txt"), "staged");
+          yield* run(cwd, "add", "staged.txt");
+          yield* write(path.join(cwd, "loose.txt"), "loose");
+          yield* write(file, "later work");
+          yield* thread.turn(3, Effect.void);
+
+          const before = yield* repositoryState(thread, later);
+          const records = yield* thread.records;
+          const failed = yield* thread.rewind(2).pipe(Effect.flip);
+          assert.include(
+            CheckpointRollbackService.rollbackFailureClientMessage(failed),
+            `Nothing was rewound. ${later} holds a separate Git repository`,
+          );
+          assert.deepEqual(yield* repositoryState(thread, later), before);
+          assert.deepEqual(yield* thread.records, records);
+          assert.deepEqual(state.provider, []);
+        }),
+    ),
+);
+
+it.live("rewinds a separate repository inside the one worktree T3 made", () =>
+  withThread(
+    { projectIsRepository: true, singleWorktree: "made by T3", threadFolder: "vendor/own" },
+    (thread) =>
+      Effect.gen(function* () {
+        const { path, folders, taskFolder, run, write, read } = thread;
+        const own = path.join(folders.shop, "vendor", "own");
+        yield* run(folders.shop, "clone", "--quiet", taskFolder.projectRoot, own);
+        const file = path.join(own, "a.txt");
+        yield* thread.turn(1, write(file, "1"));
+        yield* thread.turn(2, write(file, "2"));
+
+        yield* thread.rewind(1);
+
+        assert.equal(yield* read(file), "1");
+      }),
+  ),
+);
+
 it.live("a file rewind refuses a copy of the project in a folder someone chose", () =>
   replacedSingleWorktree({ folder: "chosen", by: "copy" }, (thread) =>
     assertSingleRefused(thread, 2),
