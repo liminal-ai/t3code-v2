@@ -62,7 +62,11 @@ export const makeIsManagedWorktreePath = Effect.gen(function* () {
       }),
     );
 
-  return Effect.fn("worktreesDirectory.isManagedWorktreePath")(function* (worktreePath: string) {
+  return Effect.fn("worktreesDirectory.isManagedWorktreePath")(function* (
+    worktreePath: string,
+    // Never to write there: false asks about the place alone, whatever a link in it leads to.
+    options: { readonly followLink: boolean } = { followLink: true },
+  ) {
     // git resolves a relative path against the project, not the server cwd.
     if (!path.isAbsolute(worktreePath)) return false;
     // Require normalized paths; Git and realPath disagree on .. after symlink traversal.
@@ -82,7 +86,9 @@ export const makeIsManagedWorktreePath = Effect.gen(function* () {
       ),
       realLocation,
     );
-    const candidate = yield* realLocation(worktreePath);
+    const candidate = options.followLink
+      ? yield* realLocation(worktreePath)
+      : path.join(yield* realLocation(path.dirname(worktreePath)), path.basename(worktreePath));
     return roots.some((root) => {
       if (isFilesystemRoot(root, path)) return false;
       const relative = path.relative(root, candidate);

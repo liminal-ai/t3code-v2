@@ -431,7 +431,7 @@ export const layer: Layer.Layer<
         const isManaged =
           taskFolder === null &&
           worktreePath !== null &&
-          (yield* isManagedWorktreePath(worktreePath));
+          (yield* isManagedWorktreePath(worktreePath, { followLink: false }));
         const slots = yield* Effect.forEach(
           taskFolder === null
             ? isManaged
@@ -454,8 +454,15 @@ export const layer: Layer.Layer<
                 isWorktreeSlot: isManaged,
               };
         }
-        const root = yield* realPath(taskFolder.root);
-        if (!isWithinRoot(path, checkout, root)) return null;
+        // By the names in the layout: a link can take a slot's place, and lead out of the folder.
+        const named = path.resolve(scope.cwd);
+        const realRoot = yield* realPath(taskFolder.root);
+        const root = [path.resolve(taskFolder.root), realRoot].find((one) =>
+          isWithinRoot(path, named, one),
+        );
+        const folder =
+          root === undefined ? path.relative(realRoot, cwd) : path.relative(root, named);
+        const place = path.join(folder, path.relative(cwd, checkout));
         // The thread can work in one of the folder's repositories, or in a submodule of one.
         const repositories =
           checkout === (yield* realPath(taskFolder.projectPath))
@@ -467,7 +474,9 @@ export const layer: Layer.Layer<
         );
         return {
           cwd: checkout,
-          projectCheckout: path.join(taskFolder.anchor, path.relative(root, checkout)),
+          projectCheckout: isWithinRoot(path, path.join(taskFolder.root, place), taskFolder.root)
+            ? path.join(taskFolder.anchor, place)
+            : taskFolder.projectRoot,
           isWorktreeSlot: !submodules.includes(checkout),
         };
       }).pipe(

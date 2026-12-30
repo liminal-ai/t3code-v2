@@ -1572,6 +1572,51 @@ it.live.each([
 );
 
 it.live.each([
+  { place: "the project folder", options: { threadFolder: "." } },
+  { place: "a plain folder of api", options: { threadFolder: "api/src" } },
+  { place: "the one worktree T3 made", options: { singleWorktree: "made by T3" as const } },
+])(
+  "a file rewind refuses a link in a worktree's place, wherever it leads ($place)",
+  ({ options }) =>
+    withThread({ projectIsRepository: true, ...options }, (thread) =>
+      Effect.gen(function* () {
+        const { path, fileSystem, folders, taskFolder, run, write, state } = thread;
+        const inApi = "threadFolder" in options && options.threadFolder === "api/src";
+        const [slot, source] = inApi
+          ? [folders.api, path.join(taskFolder.projectRoot, "api")]
+          : [folders.shop, taskFolder.projectRoot];
+        const folder = inApi ? path.join(slot, "src") : slot;
+        const file = path.join(folder, "a.txt");
+        yield* thread.turn(1, write(file, "1"));
+        // A clone elsewhere, linked in the slot, that a turn then snapshots.
+        const elsewhere = path.join(path.dirname(taskFolder.projectRoot), "elsewhere");
+        yield* run(path.dirname(elsewhere), "clone", "--quiet", source, elsewhere);
+        yield* fileSystem.remove(slot, { recursive: true });
+        yield* fileSystem.symlink(elsewhere, slot);
+        yield* write(file, "its own");
+        yield* thread.turn(2, write(file, "2"));
+        // A copy of it takes over the link, with the snapshots and later work.
+        const later = `${elsewhere}-later`;
+        yield* fileSystem.copy(elsewhere, later);
+        yield* fileSystem.remove(slot);
+        yield* fileSystem.symlink(later, slot);
+        yield* write(path.join(folder, "loose.txt"), "loose");
+        yield* thread.turn(3, write(file, "3"));
+
+        const before = yield* repositoryState(thread, later);
+        const failed = yield* thread.rewind(2).pipe(Effect.flip);
+        assert.include(
+          CheckpointRollbackService.rollbackFailureClientMessage(failed),
+          `Nothing was rewound. ${later} holds a separate Git repository`,
+        );
+        assert.deepEqual(yield* repositoryState(thread, later), before);
+        assert.deepEqual((yield* thread.recorded).runs, ["completed", "completed", "completed"]);
+        assert.deepEqual(state.provider, []);
+      }),
+    ),
+);
+
+it.live.each([
   { place: "a task folder", options: { threadFolder: "api/src" } },
   { place: "a submodule", options: { threadFolder: "api/lib/src" } },
   { place: "a chosen folder", options: { threadFolder: "src", singleWorktree: "chosen" as const } },
