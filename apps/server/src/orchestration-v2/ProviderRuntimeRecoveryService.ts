@@ -529,10 +529,16 @@ export const make = Effect.gen(function* () {
           ? [item.messageId]
           : [],
       );
-      const steerMessages =
-        unreadSteerIds.length === 0
+      const uncertainMessageIds = [
+        ...unreadSteerIds,
+        ...runs.flatMap((run) =>
+          uncertain.get(run.id)?.prompt === true ? [run.userMessageId] : [],
+        ),
+      ];
+      const uncertainMessagesById =
+        uncertainMessageIds.length === 0
           ? new Map<MessageId, OrchestrationV2ConversationMessage>()
-          : yield* projections.getMessagesById(projection.thread.id, unreadSteerIds).pipe(
+          : yield* projections.getMessagesById(projection.thread.id, uncertainMessageIds).pipe(
               Effect.mapError(
                 (cause) =>
                   new ProviderRuntimeRecoveryError({
@@ -985,7 +991,7 @@ export const make = Effect.gen(function* () {
           item.type === "user_message" &&
           isOfferedMessage(
             uncertain.get(run.id)?.messages ?? [],
-            steerMessages.get(item.messageId),
+            uncertainMessagesById.get(item.messageId),
           );
         for (const item of projection.turnItems.filter(
           (candidate) =>
@@ -1036,7 +1042,12 @@ export const make = Effect.gen(function* () {
         if (run.status === "queued" || unsentResumeRunIds.includes(run.id)) continue;
         const uncertainPrompt = uncertain.get(run.id)?.prompt === true;
         const deliveryNotice = uncertainPrompt
-          ? `The server ${trigger === "startup" ? "restarted" : "shut down"} while this turn was starting. ${deliveryUncertain("Its message")}`
+          ? `The server ${trigger === "startup" ? "restarted" : "shut down"} while this turn was starting. ${
+              // Startup wakes the thread again for a task result that no turn is known to have taken.
+              uncertainMessagesById.get(run.userMessageId)?.delegatedCompletion === undefined
+                ? deliveryUncertain("Its message")
+                : "Delivery of its delegated task result was not confirmed, so T3 Code may deliver it again."
+            }`
           : uncertainSteerHostIds.has(run.id)
             ? `${detail} ${deliveryUncertain("A steer sent with its prompt")}`
             : undefined;
