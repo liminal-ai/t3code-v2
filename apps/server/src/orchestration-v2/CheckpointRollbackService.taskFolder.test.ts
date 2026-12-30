@@ -2057,6 +2057,172 @@ it.live("a clone in a folder someone chose goes back to its own snapshots", () =
   ),
 );
 
+/** The project's folder is still there, and its repository is not. */
+const removeRepository = (
+  { fileSystem, path }: Effect.Success<ReturnType<typeof taskFolderThread>>,
+  source: string,
+) => fileSystem.remove(path.join(source, ".git"), { recursive: true });
+
+it.live.each([
+  { place: "the one worktree T3 made", slot: "shop", options: { singleWorktree: "made by T3" } },
+  {
+    place: "the one worktree T3 made, around its src",
+    slot: "shop",
+    options: { singleWorktree: "made by T3", threadFolder: "src" },
+  },
+  { place: "a task folder's project", slot: "shop", options: {} },
+  { place: "a task folder's project, after a move", slot: "shop", options: { threadFolder: "." } },
+  { place: "a task folder's web, after a move", slot: "web", options: { threadFolder: "." } },
+  { place: "a task folder's web, from inside", slot: "web", options: { threadFolder: "../web" } },
+] as const)(
+  "a file rewind refuses a copy in a worktree's place when the project's repository is gone ($place)",
+  ({ place, slot, options }) =>
+    withThread({ projectIsRepository: true, ...options }, (thread) =>
+      Effect.gen(function* () {
+        const { path, folders, taskFolder, run, write, state } = thread;
+        const cwd = folders[slot];
+        const folder = "threadFolder" in options && options.threadFolder === "src" ? "src" : "";
+        const file = path.join(cwd, folder, "a.txt");
+        yield* thread.turn(1, write(file, "1"));
+        yield* thread.turn(2, write(file, "2"));
+        const source =
+          slot === "web"
+            ? path.join(path.dirname(taskFolder.projectRoot), "web")
+            : taskFolder.projectRoot;
+        yield* replaceWorktree(thread, { cwd, source, by: "copy" });
+        yield* write(file, "its own");
+        yield* write(path.join(cwd, folder, "staged-too.txt"), "staged");
+        yield* run(cwd, "add", path.join(folder, "staged-too.txt"));
+        yield* write(path.join(cwd, folder, "loose-too.txt"), "loose");
+        yield* removeRepository(thread, source);
+
+        const before = yield* repositoryState(thread, cwd);
+        // The copy brought T3's snapshots along, so a rewind would find what it asks for.
+        assert.include(before.refs, "refs/t3/");
+        const records = yield* thread.records;
+        const exit = yield* Effect.exit(thread.rewind(1));
+        // Compared first, so that a rewind that went ahead shows what it cost.
+        assert.deepEqual(yield* repositoryState(thread, cwd), before);
+        assert.deepEqual(yield* thread.records, records);
+        assert.deepEqual(state.provider, []);
+        const failed = yield* Effect.flip(exit);
+        const message = CheckpointRollbackService.rollbackFailureClientMessage(failed);
+        assert.include(message, `Nothing was rewound. ${cwd} holds a separate Git repository`);
+        assert.include(message, "Rewind the conversation without restoring files instead.");
+
+        // On its branch, a task folder puts worktrees back first, and the copy stops that too.
+        if (place === "a task folder's project") return;
+        yield* thread.rewind(1, undefined, false);
+
+        const { files, status, index } = yield* repositoryState(thread, cwd);
+        assert.deepEqual(
+          { files, status, index },
+          { files: before.files, status: before.status, index: before.index },
+        );
+        assert.deepEqual((yield* thread.recorded).runs, ["completed", "rolled_back"]);
+      }),
+    ),
+);
+
+it.live("a file rewind refuses a clone in a worktree's place when the repository is gone", () =>
+  replacedSingleWorktree({ folder: "made by T3", by: "clone" }, (thread) =>
+    Effect.gen(function* () {
+      const { path, folders, taskFolder, write } = thread;
+      yield* write(path.join(folders.shop, "a.txt"), "later work");
+      yield* removeRepository(thread, taskFolder.projectRoot);
+
+      yield* assertSingleRefused(thread, 2);
+    }),
+  ),
+);
+
+it.live("rewinds past a copy of a repository that was deleted from the project", () =>
+  withThread({ projectIsRepository: false }, (thread) =>
+    Effect.gen(function* () {
+      const { path, folders, taskFolder, write, read } = thread;
+      const [api, web] = [path.join(folders.api, "a.txt"), path.join(folders.web, "a.txt")];
+      yield* thread.turn(1, Effect.all([write(api, "1"), write(web, "1")]));
+      yield* thread.turn(2, Effect.all([write(api, "2"), write(web, "2")]));
+      const source = path.join(taskFolder.projectRoot, "api");
+      yield* replaceWorktree(thread, { cwd: folders.api, source, by: "copy" });
+      yield* removeRepository(thread, source);
+      const before = yield* repositoryState(thread, folders.api);
+
+      yield* thread.rewind(1);
+
+      // T3 lets go of it, so there is nothing of it to restore.
+      assert.equal(yield* read(web), "1");
+      const { files, status, index } = yield* repositoryState(thread, folders.api);
+      assert.deepEqual(
+        { files, status, index },
+        { files: before.files, status: before.status, index: before.index },
+      );
+    }),
+  ),
+);
+
+it.live("rewinds T3's own worktree after its project was moved and Git was told", () =>
+  withThread({ projectIsRepository: true, singleWorktree: "made by T3" }, (thread) =>
+    Effect.gen(function* () {
+      const { path, fileSystem, folders, taskFolder, run, write, read } = thread;
+      const file = path.join(folders.shop, "a.txt");
+      yield* thread.turn(1, write(file, "1"));
+      yield* thread.turn(2, write(file, "2"));
+      const moved = `${taskFolder.projectRoot}-moved`;
+      yield* fileSystem.rename(taskFolder.projectRoot, moved);
+      yield* run(moved, "worktree", "repair", folders.shop);
+
+      yield* thread.rewind(1);
+
+      assert.equal(yield* read(file), "1");
+    }),
+  ),
+);
+
+it.live(
+  "a clone in a folder someone chose is rewound though the project's repository is gone",
+  () =>
+    replacedSingleWorktree({ folder: "chosen", by: "clone" }, (thread) =>
+      Effect.gen(function* () {
+        const { path, folders, taskFolder, read } = thread;
+        yield* removeRepository(thread, taskFolder.projectRoot);
+
+        yield* thread.rewind(2);
+
+        assert.equal(yield* read(path.join(folders.shop, "a.txt")), "its own");
+      }),
+    ),
+);
+
+it.live.each([
+  { place: "a plain tracked folder", folder: "docs", options: { projectIsRepository: false } },
+  { place: "a plain project's folder", folder: "", options: { projectIsRepository: false } },
+  {
+    place: "a folder of a worktree",
+    folder: "vendor/own",
+    options: { projectIsRepository: true, threadFolder: "vendor/own" },
+  },
+])("rewinds a repository made in a task folder where the project has none ($place)", (made) =>
+  withThread(made.options, (thread) =>
+    Effect.gen(function* () {
+      const { path, folders, taskFolder, run, write, read, state } = thread;
+      const docs = path.join(taskFolder.projectRoot, "docs");
+      yield* write(path.join(docs, "README.md"), "plain");
+      state.trackedFolders = [...state.trackedFolders, { path: docs, name: "docs" }];
+      const cwd = path.join(folders.shop, made.folder);
+      const file = path.join(cwd, "a.txt");
+      yield* write(file, "0");
+      yield* run(cwd, "init", "--quiet", "-b", "main");
+      yield* thread.turn(1, write(file, "1"));
+      yield* thread.turn(2, write(file, "2"));
+
+      yield* thread.rewind(1);
+
+      assert.equal(yield* read(file), "1");
+    }),
+  ),
+);
+
 it.live("rewinds a worktree someone linked after the folder was laid out", () =>
   withThread({ projectIsRepository: true, withoutApi: true }, (thread) =>
     Effect.gen(function* () {
