@@ -704,6 +704,205 @@ describe("Restart while a prompt is being sent", () => {
       );
     });
 
+    // The offer names the version that went out, and an edit makes the queued message another one.
+    describe("edited after an earlier prompt carried it", () => {
+      const editing = Story.make({
+        name: "restart-edited-steer",
+        continueThreadsAfterServerUpdate: true,
+        providers: {
+          codex: { driver: "codex", scriptEnsureThread: true, reportsSteerAcceptance: true },
+        },
+      });
+      const NOT_ORIGINAL = "(?![\\s\\S]*original steer)[\\s\\S]*";
+      const edited = (t1: ThreadId) => [
+        Story.when(Thread.create(t1)),
+        Story.when(Thread.send(t1, "first")),
+        Story.call(Provider.ensureThread, { threadId: t1 }),
+        Story.when(Thread.steer(t1, "original steer")),
+        Story.succeed(Provider.ensureThread),
+        ...takesPrompt(t1, /first[\s\S]*original steer/),
+        Story.advance("1 second"),
+        Story.when(Thread.editQueued(t1, 0, { text: "edited steer" })),
+        // Storing the turn steers the edited version into it, under the same message id.
+        Story.emit(Provider.turnRunning(t1)),
+        Story.call(Provider.steerTurn, { threadId: t1, text: "edited steer" }),
+        Story.succeed(Provider.steerTurn),
+        Story.emit(Provider.steerUpdated(t1, { status: "pending" })),
+        Story.advance("1 second"),
+      ];
+      const editedIs = (t1: ThreadId, status: string) =>
+        Story.projection(t1, (p) => {
+          const steers = p.turnItems.flatMap((item) =>
+            item.type === "user_message" && item.text.endsWith("steer")
+              ? [[item.text, item.status]]
+              : [],
+          );
+          assert.deepEqual(steers, [["edited steer", status]]);
+        });
+      const interrupted = (t1: ThreadId) => [
+        ...edited(t1),
+        Story.when(Thread.restart(t1, "second")),
+        ...Story.turnInterrupts(t1),
+        Story.call(Provider.startTurn, {
+          threadId: t1,
+          text: new RegExp(`^${NOT_ORIGINAL}edited steer[\\s\\S]*second$`),
+        }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.turnRunning(t1)),
+        Story.advance("1 second"),
+      ];
+
+      it.effect("goes out once with the next replacement", () => {
+        const t1 = Thread.ref("edited-live");
+        return editing(
+          interrupted(t1),
+          Story.emit(Provider.restartPromptRecorded(t1)),
+          Story.emit(Provider.turnCompleted(t1)),
+          editedIs(t1, "completed"),
+          Story.runs(t1, ["completed", "cancelled"]),
+        );
+      });
+
+      it.effect.each(["crash", "planned restart"] as const)(
+        "goes out once after a %s before any prompt carried the edit",
+        (stop) => {
+          const t1 = Thread.ref(`edited-${stop.replaceAll(" ", "-")}`);
+          return editing(
+            edited(t1),
+            stops[stop],
+            ...(stop === "crash"
+              ? [
+                  ...Story.turnStarts(t1, new RegExp(`^${NOT_ORIGINAL}Continue where you left`)),
+                  Story.emit(Provider.turnCompleted(t1)),
+                ]
+              : []),
+            Story.when(Thread.resumeQueue(t1)),
+            Story.turnStarts(t1, new RegExp(`^${NOT_ORIGINAL}edited steer$`)),
+            Story.emit(Provider.turnCompleted(t1)),
+          );
+        },
+      );
+
+      it.effect("is not sent again once a prompt carried the edit too", () => {
+        const t1 = Thread.ref("edited-carried");
+        return editing(
+          interrupted(t1),
+          Story.reconcile("startup"),
+          editedIs(t1, "cancelled"),
+          Story.turnStarts(t1, /^(?![\s\S]* steer)[\s\S]*Continue where you left off/),
+          Story.emit(Provider.turnCompleted(t1)),
+        );
+      });
+    });
+
+    describe("then a command replaces the turn", () => {
+      const commandRuns = (t1: ThreadId) => [
+        Story.turnStarts(t1, "/review"),
+        Story.emit(Provider.turnCompleted(t1)),
+      ];
+
+      it.effect("is not sent again when the command ends", () => {
+        const t1 = Thread.ref("carried-then-command");
+        return carrying(
+          carried(t1),
+          Story.emit(Provider.turnRunning(t1)),
+          Story.when(Thread.restart(t1, "/review")),
+          Story.turnInterrupts(t1),
+          ...commandRuns(t1),
+          steerIs(t1, "cancelled"),
+          Story.runs(t1, ["completed"]),
+        );
+      });
+
+      it.effect("is sent after the command when the provider dropped the prompt", () => {
+        const t1 = Thread.ref("dropped-then-command");
+        return carrying(
+          carried(t1),
+          Story.emit(Provider.turnRunning(t1)),
+          Story.when(Thread.restart(t1, "/review")),
+          Story.call(Provider.interruptTurn, { threadId: t1 }),
+          Story.succeed(Provider.interruptTurn),
+          Story.emit(Provider.turnInterrupted(t1, { promptDropped: true })),
+          ...commandRuns(t1),
+          Story.turnStarts(t1, /unread steer$/),
+          Story.emit(Provider.turnCompleted(t1)),
+          Story.runs(t1, ["completed", "completed"]),
+        );
+      });
+
+      it.effect("is sent after the command when no prompt carried it", () => {
+        const t1 = Thread.ref("unread-then-command");
+        return carrying(
+          unread(t1),
+          Story.when(Thread.restart(t1, "/review")),
+          Story.turnInterrupts(t1),
+          ...commandRuns(t1),
+          Story.turnStarts(t1, /unread steer$/),
+          Story.emit(Provider.turnCompleted(t1)),
+          Story.runs(t1, ["completed", "completed"]),
+        );
+      });
+
+      it.effect("stays delivered when its receipt arrived", () => {
+        const t1 = Thread.ref("confirmed-then-command");
+        return carrying(
+          carried(t1),
+          Story.emit(Provider.turnRunning(t1)),
+          Story.emit(Provider.restartPromptRecorded(t1)),
+          Story.when(Thread.restart(t1, "/review")),
+          Story.turnInterrupts(t1),
+          ...commandRuns(t1),
+          steerIs(t1, "completed"),
+          Story.runs(t1, ["completed"]),
+        );
+      });
+    });
+
+    describe("tells the agent that sent it", () => {
+      const sent = (sender: ThreadId, t1: ThreadId) => [
+        Story.when(Thread.create(sender)),
+        ...Story.runningTurn(t1, "first"),
+        Story.when(Thread.steer(t1, "unread steer", { ...fromAgent, senderThreadId: sender })),
+        Story.call(Provider.steerTurn, { threadId: t1 }),
+        Story.succeed(Provider.steerTurn),
+        Story.emit(Provider.steerUpdated(t1, { status: "pending" })),
+        Story.when(Thread.restart(t1, "replacement")),
+        ...Story.turnInterrupts(t1),
+        ...takesPrompt(t1, /unread steer[\s\S]*replacement/),
+        Story.emit(Provider.turnRunning(t1)),
+      ];
+      const NOT_STOPPED =
+        /^(?![\s\S]*Stop ended)[\s\S]*may not have been delivered[\s\S]*unread steer/;
+
+      it.effect.each([
+        { name: "", later: "completes" },
+        { name: ", even in a run stopped later", later: "is stopped" },
+      ] as const)("without blaming Stop after a second interruption$name", ({ later }) => {
+        const key = later.replaceAll(" ", "-");
+        const [sender, t1] = [Thread.ref(`sender-${key}`), Thread.ref(`told-${key}`)];
+        return carrying(
+          sent(sender, t1),
+          Story.when(Thread.restart(t1, "third")),
+          Story.turnInterrupts(t1),
+          Story.turnStarts(t1, "third"),
+          ...(later === "completes"
+            ? [Story.emit(Provider.turnCompleted(t1))]
+            : [Story.when(Thread.stop(t1)), ...Story.turnInterrupts(t1)]),
+          Story.turnStarts(sender, NOT_STOPPED),
+        );
+      });
+
+      it.effect("that Stop ended the turn when it did", () => {
+        const [sender, t1] = [Thread.ref("sender-stop"), Thread.ref("told-stop")];
+        return carrying(
+          sent(sender, t1),
+          Story.when(Thread.stop(t1)),
+          Story.turnInterrupts(t1),
+          Story.turnStarts(sender, /Stop ended its turn[\s\S]*unread steer/),
+        );
+      });
+    });
+
     it.effect("is still sent when no prompt carried it", () => {
       const t1 = Thread.ref("never-carried");
       return carrying(

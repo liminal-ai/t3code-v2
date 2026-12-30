@@ -1,3 +1,4 @@
+import type { MessageId } from "@t3tools/contracts/baseSchemas";
 import {
   type ChatAttachment,
   getProviderAttachmentLimitError,
@@ -120,7 +121,10 @@ export type OfferedMessage = NonNullable<
   OrchestrationV2RunAttempt["promptOffer"]
 >["messages"][number];
 
-/** The version of a message a prompt carries. An edit since then makes it another one. */
+/**
+ * The version of a message a prompt carries, from the message itself: a receipt moves its turn
+ * item's time. An edit, or steering an edited one into the run, makes it another version.
+ */
 export const offeredMessage = (
   message: Pick<OrchestrationV2ConversationMessage, "id" | "updatedAt">,
 ): OfferedMessage => ({
@@ -130,8 +134,9 @@ export const offeredMessage = (
 
 export const isOfferedMessage = (
   offered: ReadonlyArray<OfferedMessage>,
-  message: Pick<OrchestrationV2ConversationMessage, "id" | "updatedAt">,
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "updatedAt"> | undefined,
 ) => {
+  if (message === undefined) return false;
   const { messageId, updatedAt } = offeredMessage(message);
   return offered.some((entry) => entry.messageId === messageId && entry.updatedAt === updatedAt);
 };
@@ -154,6 +159,9 @@ export const uncertainMessages = (
       : (attempt.promptOffer?.messages ?? []),
   );
 
+/** Run signal of the notice on a steer that a replacement, not Stop, left unconfirmed. */
+export const carriedSteerSignal = (messageId: MessageId) => `carried-steer:${messageId}`;
+
 type UserMessageItem = Extract<OrchestrationV2TurnItem, { type: "user_message" }>;
 
 /** Ends an unread steer that an earlier prompt of its run may have delivered, and says so. */
@@ -165,7 +173,7 @@ export const unconfirmedSteerItems = (
   {
     id: IdAllocator.derive.runSignalTurnItem({
       runId: item.runId!,
-      signal: `unread-steer:${item.messageId}`,
+      signal: carriedSteerSignal(item.messageId),
     }),
     threadId: item.threadId,
     runId: item.runId,
@@ -246,8 +254,49 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
     const { attempt, providerMessage } = input;
     const store = yield* ProjectionStore.ProjectionStoreV2;
     // Read after the interrupt settles so late receipts from the previous turn are visible.
-    const unreadSteers =
-      attempt.reason === "steering_restart" &&
+    const pendingSteers =
+      attempt.reason === "steering_restart"
+        ? (yield* store.getThreadRecords(providerMessage.threadId, ["turnItems"], {
+            turnItemTypes: ["user_message"],
+            turnItemStatuses: ["pending"],
+            turnItemRunIds: [attempt.runId],
+          })).turnItems
+            .flatMap((item) =>
+              item.type === "user_message" &&
+              item.messageId !== providerMessage.id &&
+              (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer")
+                ? [item]
+                : [],
+            )
+            .toSorted((a, b) => a.ordinal - b.ordinal)
+        : [];
+    const messages =
+      pendingSteers.length === 0
+        ? new Map<MessageId, OrchestrationV2ConversationMessage>()
+        : yield* store.getMessagesById(
+            providerMessage.threadId,
+            pendingSteers.map((steer) => steer.messageId),
+          );
+    const offering =
+      pendingSteers.length === 0
+        ? []
+        : input.attempts.filter(
+            (previous) => previous.runId === attempt.runId && previous.promptOffer != null,
+          );
+    const offered =
+      offering.length === 0
+        ? []
+        : uncertainMessages(
+            offering,
+            (yield* store.getThreadRecords(providerMessage.threadId, ["providerTurns"], {
+              providerTurnAttemptIds: offering.map(({ id }) => id),
+            })).providerTurns,
+          );
+    // What an earlier prompt may have delivered ends here, whatever the next prompt can carry.
+    const unconfirmedSteers = pendingSteers.filter((steer) =>
+      isOfferedMessage(offered, messages.get(steer.messageId)),
+    );
+    const canCarrySteers =
       input.session.supportsRestartSteerReceipts?.() === true &&
       !input.manualResume &&
       !isSlashCommandMessage(providerMessage) &&
@@ -258,47 +307,23 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
           previous.attemptOrdinal === attempt.attemptOrdinal - 1 &&
           previous.providerInstanceId === attempt.providerInstanceId &&
           previous.providerThreadId === attempt.providerThreadId,
-      )
-        ? (yield* store.getThreadRecords(providerMessage.threadId, ["turnItems"], {
-            turnItemTypes: ["user_message"],
-            turnItemStatuses: ["pending"],
-            turnItemRunIds: [attempt.runId],
-          })).turnItems
-            .flatMap((item) =>
-              item.type === "user_message" &&
-              item.providerThreadId === attempt.providerThreadId &&
-              item.messageId !== providerMessage.id &&
-              !item.textOmitted &&
-              !isSlashCommandMessage({ role: "user", text: item.text }) &&
-              (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer")
-                ? [item]
-                : [],
-            )
-            .toSorted((a, b) => a.ordinal - b.ordinal)
+      );
+    const carriedSteers = pendingSteers.flatMap((steer) => {
+      const message = messages.get(steer.messageId);
+      return canCarrySteers &&
+        message !== undefined &&
+        !unconfirmedSteers.includes(steer) &&
+        steer.providerThreadId === attempt.providerThreadId &&
+        !steer.textOmitted &&
+        !isSlashCommandMessage({ role: "user", text: steer.text })
+        ? [
+            {
+              ...withMessageReferences(steer, input.session, false),
+              version: offeredMessage(message),
+            },
+          ]
         : [];
-    // One that an earlier prompt of this run carried may have arrived, so it is not carried again.
-    const offering = input.attempts.filter(
-      (previous) =>
-        previous.runId === attempt.runId &&
-        previous.promptOffer?.messages.some(({ messageId }) =>
-          unreadSteers.some((steer) => steer.messageId === messageId),
-        ),
-    );
-    const offered = new Set(
-      (offering.length === 0
-        ? []
-        : uncertainMessages(
-            offering,
-            (yield* store.getThreadRecords(providerMessage.threadId, ["providerTurns"], {
-              providerTurnAttemptIds: offering.map(({ id }) => id),
-            })).providerTurns,
-          )
-      ).map(({ messageId }) => messageId),
-    );
-    const unconfirmedSteers = unreadSteers.filter((steer) => offered.has(steer.messageId));
-    const carriedSteers = unreadSteers
-      .filter((steer) => !offered.has(steer.messageId))
-      .map((steer) => withMessageReferences(steer, input.session, false));
+    });
     const promptMessages = [...carriedSteers, providerMessage];
     const promptText = promptMessages
       .map((part, index) => promptPartText(part, promptMessages[index - 1]?.createdBy))
@@ -310,9 +335,7 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
       unconfirmedSteers,
       carriedSteerMessageIds: carriedSteers.map((steer) => steer.messageId),
       promptMessageVersions: [
-        ...carriedSteers.map(({ messageId, updatedAt }) =>
-          offeredMessage({ id: messageId, updatedAt }),
-        ),
+        ...carriedSteers.map((steer) => steer.version),
         offeredMessage(providerMessage),
       ],
     };

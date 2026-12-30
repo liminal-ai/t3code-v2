@@ -276,6 +276,7 @@ import { BackgroundCompactions } from "./BackgroundCompactionService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { carriedSteerSignal } from "./restartSteerPrompt.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
   endOrphanedNativeSubagent,
@@ -20798,9 +20799,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
       messageIds: dropped,
     });
+    const runStopped = yield* projectionStore.hasRunInterruptRequest(threadId, runId);
     for (const message of messages) {
       const senderThreadId = message.senderThreadId;
       if (senderThreadId === undefined || senderThreadId === threadId) continue;
+      // A replacement or a restart can leave a steer unconfirmed too, even in a run stopped later.
+      const cause =
+        runStopped &&
+        (yield* projectionStore.getTurnItem({
+          threadId,
+          itemId: idAllocator.derive.runSignalTurnItem({
+            runId,
+            signal: carriedSteerSignal(message.id),
+          }),
+        })) === null
+          ? "Stop ended its turn"
+          : "its turn was cut short";
       const sender = yield* projectionStore.getThreadShell(senderThreadId);
       if (sender === null || sender.archivedAt !== null) continue;
       const key = `${threadId}:${message.id}`;
@@ -20809,7 +20823,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: CommandId.make(`server:dropped-steer:${key}`),
         threadId: senderThreadId,
         messageId: MessageId.make(`message:dropped-steer:${key}`),
-        text: `Your steer to thread ${threadId} may not have been delivered: Stop ended its turn before the agent confirmed reading it, though the agent may already have acted on it. Read that thread with t3_thread_read before you send it again with t3_thread_send: "${message.text}"`,
+        text: `Your steer to thread ${threadId} may not have been delivered: ${cause} before the agent confirmed reading it, though the agent may already have acted on it. Read that thread with t3_thread_read before you send it again with t3_thread_send: "${message.text}"`,
         notification: {
           source: { kind: "system" },
           outcome: "unknown",

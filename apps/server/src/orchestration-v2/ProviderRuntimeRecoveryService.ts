@@ -2,12 +2,14 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
   ThreadId,
+  type MessageId,
   type ProviderThreadId,
   type RunId,
 } from "@t3tools/contracts/baseSchemas";
 import {
   isProviderNativeSubagentThread,
   isOrchestrationV2WorkActive,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Subagent,
@@ -519,6 +521,27 @@ export const make = Effect.gen(function* () {
             occurredAt: now,
           });
       }
+      const unreadSteerIds = projection.turnItems.flatMap((item) =>
+        item.type === "user_message" &&
+        isUnreadSteer(item) &&
+        item.runId !== null &&
+        (uncertain.get(item.runId)?.messages.length ?? 0) > 0
+          ? [item.messageId]
+          : [],
+      );
+      const steerMessages =
+        unreadSteerIds.length === 0
+          ? new Map<MessageId, OrchestrationV2ConversationMessage>()
+          : yield* projections.getMessagesById(projection.thread.id, unreadSteerIds).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({
+                    operation: "read-projections",
+                    threadId: projection.thread.id,
+                    cause,
+                  }),
+              ),
+            );
       const bufferedMessageIds = new Set(
         queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
       );
@@ -958,11 +981,12 @@ export const make = Effect.gen(function* () {
             payload: { ...message, streaming: false, updatedAt: now },
           });
         }
-        // Nobody can edit a steer already in a run, so its id is enough here.
         const isUncertainSteer = (item: OrchestrationV2ThreadProjection["turnItems"][number]) =>
           item.type === "user_message" &&
-          uncertain.get(run.id)?.messages.some(({ messageId }) => messageId === item.messageId) ===
-            true;
+          isOfferedMessage(
+            uncertain.get(run.id)?.messages ?? [],
+            steerMessages.get(item.messageId),
+          );
         for (const item of projection.turnItems.filter(
           (candidate) =>
             candidate.runId === run.id &&
