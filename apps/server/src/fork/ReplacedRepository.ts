@@ -1,8 +1,6 @@
 /**
- * Keeps a file rewind away from a repository that took the place of the one its snapshots are from.
- * A full copy of a repository brings T3's refs along, so a snapshot's name does not say which
- * repository took it. Its commit does: a worktree keeps its snapshots in the project's repository,
- * and a repository of its own keeps them to itself.
+ * Stops a file rewind that could put one repository's snapshot over another's files. A copy or a
+ * clone can take a worktree's place, and nothing in a snapshot says for sure which of them it is of.
  */
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -12,41 +10,45 @@ import * as Schema from "effect/Schema";
 
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 
-/** A snapshot a file rewind would restore. */
-export interface RewindSnapshot {
-  /** The folder it would be restored into. */
+/** A folder a file rewind would restore. */
+export interface RewindFolder {
   readonly cwd: string;
-  /** The project's own checkout, which the folder was made a worktree of. */
   readonly projectCheckout: string;
+  /** The snapshot it would be restored from. */
   readonly ref: string;
+  /**
+   * T3 makes worktrees of the project's checkout here, so any other repository is refused. Else, as
+   * for a submodule or a folder someone chose, one can be there by right.
+   */
+  readonly isWorktreeSlot: boolean;
 }
 
 export class ReplacedRepositoryError extends Schema.TaggedError<ReplacedRepositoryError>()(
   "ReplacedRepositoryError",
-  { cwd: Schema.String },
+  { cwd: Schema.String, projectCheckout: Schema.String },
 ) {
   override get message(): string {
-    return `Nothing was rewound. The saved files for ${this.cwd} may be from a repository that was there before, and restoring them could overwrite work in the one there now. Rewind the conversation without restoring files instead.`;
+    return `Nothing was rewound. ${this.cwd} holds a separate Git repository, not a worktree of ${this.projectCheckout}, and the saved files may be from another one. Restoring them could overwrite work there. Rewind the conversation without restoring files instead.`;
   }
 }
 
-/** Fails, having changed nothing, when a snapshot may be of a repository no longer in its folder. */
+/** Fails when a folder is in another repository than its project's and may not be the snapshot's. */
 export const refuseReplacedRepositories = Effect.fn("fork.refuseReplacedRepositories")(function* (
-  snapshots: ReadonlyArray<RewindSnapshot>,
+  folders: ReadonlyArray<RewindFolder>,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const git = yield* GitVcsDriver.GitVcsDriver;
 
+  const command = (cwd: string, ...args: ReadonlyArray<string>) => ({
+    operation: "fork.replacedRepository",
+    cwd,
+    args,
+    // A partial clone would ask its remote for a commit it does not have.
+    env: { LC_ALL: "C", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+  });
   const ask = (cwd: string, ...args: ReadonlyArray<string>) =>
-    git.execute({
-      operation: "fork.replacedRepository",
-      cwd,
-      args,
-      // A partial clone would ask its remote for a commit it does not have.
-      env: { LC_ALL: "C", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
-      allowNonZeroExit: true,
-    });
+    git.execute({ ...command(cwd, ...args), allowNonZeroExit: true });
 
   /** The Git directory all of a repository's worktrees share, however it is spelled; null for none. */
   const repositoryAt = Effect.fnUntraced(function* (cwd: string) {
@@ -54,29 +56,30 @@ export const refuseReplacedRepositories = Effect.fn("fork.refuseReplacedReposito
     const { exitCode, stdout, stderr } = yield* ask(cwd, "rev-parse", "--git-common-dir");
     if (exitCode !== 0) {
       if (stderr.includes("fatal: not a git repository")) return null;
-      return yield* new ReplacedRepositoryError({ cwd });
+      // Any other answer is not "none": fail with what Git says.
+      return yield* Effect.as(git.execute(command(cwd, "rev-parse", "--git-common-dir")), null);
     }
     const gitDir = path.resolve(yield* fileSystem.realPath(cwd), stdout.replace(/\r?\n$/, ""));
     const { dev, ino } = yield* fileSystem.stat(gitDir);
     return `${dev}:${Option.getOrElse(ino, () => gitDir)}`;
   });
 
-  const mayBeOfAnother = Effect.fnUntraced(function* (snapshot: RewindSnapshot) {
-    const { cwd, projectCheckout, ref } = snapshot;
-    // Without its own `.git` nothing has taken the worktree's place: the rewind puts it back.
-    if (!(yield* fileSystem.exists(path.join(cwd, ".git")))) return false;
-    const here = yield* repositoryAt(cwd);
-    const project = yield* repositoryAt(projectCheckout);
-    if (here === null || project === null || here === project) return false;
+  /** The snapshot is not in the folder's repository, or the project's repository has it too. */
+  const isElsewhere = Effect.fnUntraced(function* ({ cwd, projectCheckout, ref }: RewindFolder) {
     const commit = yield* ask(cwd, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`);
-    // The snapshot went with the repository that took it.
     if (commit.exitCode !== 0) return true;
     // Exit 1 alone says the project's repository never had it.
     return (yield* ask(projectCheckout, "cat-file", "-e", commit.stdout.trim())).exitCode !== 1;
   });
 
-  for (const snapshot of snapshots) {
-    if (yield* mayBeOfAnother(snapshot))
-      return yield* new ReplacedRepositoryError({ cwd: snapshot.cwd });
+  for (const folder of folders) {
+    const { cwd, projectCheckout } = folder;
+    // Without its own `.git` nothing has taken the worktree's place: the rewind puts it back.
+    if (!(yield* fileSystem.exists(path.join(cwd, ".git")))) continue;
+    const here = yield* repositoryAt(cwd);
+    const project = yield* repositoryAt(projectCheckout);
+    if (here === null || project === null || here === project) continue;
+    if (folder.isWorktreeSlot || (yield* isElsewhere(folder)))
+      return yield* new ReplacedRepositoryError({ cwd, projectCheckout });
   }
 });

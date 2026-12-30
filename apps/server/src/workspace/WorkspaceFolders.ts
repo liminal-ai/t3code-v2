@@ -42,6 +42,8 @@ export interface ThreadFolder {
   readonly isGitRepository: boolean;
   /** The folder `path` is a checkout of. Absent when `path` is that folder. */
   readonly repositoryPath?: string;
+  /** In `forThread`, a submodule someone tracks by hand; `submodules` returns nothing else. */
+  readonly isSubmodule?: true;
 }
 
 export interface ThreadWorkspace {
@@ -278,7 +280,17 @@ const folderProbes = Effect.fnUntraced(function* (declaredSubmodules?: DeclaredS
         ),
     );
 
-  return { exists, realPath, classify, stat, gitEntry, ownsHistory, readEntries, declared };
+  return {
+    exists,
+    realPath,
+    classify,
+    stat,
+    gitEntry,
+    isDeclaredSubmodule,
+    ownsHistory,
+    readEntries,
+    declared,
+  };
 });
 
 const readCodeWorkspaceFolders = Effect.fn("WorkspaceFolders.readCodeWorkspaceFolders")(function* (
@@ -578,7 +590,7 @@ const make = Effect.gen(function* () {
   const taskFolders = yield* TaskFolderStore.TaskFolderStore;
   const git = yield* GitVcsDriver.GitVcsDriver;
 
-  const { exists, realPath, classify } = yield* folderProbes();
+  const { exists, realPath, classify, isDeclaredSubmodule } = yield* folderProbes();
 
   const readProject = Effect.fn("WorkspaceFolders.readProject")(function* (projectId: ProjectId) {
     const row = yield* projects.get(projectId).pipe(
@@ -686,7 +698,13 @@ const make = Effect.gen(function* () {
         const real = yield* realPath(checkout);
         if (real === cwd || !isWithinRoot(path, real, cwd)) return [];
         return [
-          { name: folder.name, path: checkout, isGitRepository: true, repositoryPath: folder.path },
+          {
+            name: folder.name,
+            path: checkout,
+            isGitRepository: true,
+            repositoryPath: folder.path,
+            ...((yield* isDeclaredSubmodule(checkout)) ? { isSubmodule: true as const } : {}),
+          },
         ];
       }),
       { concurrency: DETECTION_CONCURRENCY },

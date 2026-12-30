@@ -401,8 +401,49 @@ export const layer: Layer.Layer<
         expectedDriver,
       });
 
+      // A thread can also work in one of a task folder's repositories, laid out as the project is.
+      const projectCheckout =
+        taskFolder !== null
+          ? path.join(taskFolder.anchor, path.relative(taskFolder.root, scope.cwd))
+          : Option.getOrUndefined(
+              yield* projects.get(context.thread.projectId, { includeDeleted: true }),
+            )?.workspaceRoot;
+      // A thread's folder can also be any folder someone chose for it.
+      const inWorktreeSlot =
+        taskFolder !== null ||
+        (worktreePath !== null && (yield* isManagedWorktreePath(worktreePath)));
+      // Only folders the rewind would restore. A submodule's Git directory is never the project's.
+      const refuseReplaced = (
+        repositoryTargets: ReadonlyArray<{
+          readonly scope: OrchestrationV2CheckpointScope;
+          readonly isSubmodule: boolean;
+          readonly checkpoint: Pick<OrchestrationV2Checkpoint, "ref">;
+        }>,
+      ) =>
+        refuseReplacedRepositories([
+          ...(checkpoint.status === "ready" && projectCheckout !== undefined
+            ? [
+                {
+                  cwd: scope.cwd,
+                  projectCheckout,
+                  ref: checkpoint.ref,
+                  isWorktreeSlot: inWorktreeSlot,
+                },
+              ]
+            : []),
+          ...repositoryTargets.map((target) => ({
+            cwd: target.scope.cwd,
+            projectCheckout: target.scope.repositoryPath ?? target.scope.cwd,
+            ref: target.checkpoint.ref,
+            isWorktreeSlot: !target.isSubmodule,
+          })),
+        ]).pipe(
+          Effect.provideService(GitVcsDriver.GitVcsDriver, git),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        );
       const readRepositories = Effect.gen(function* () {
-        const repositories =
+        const found =
           restoreFiles && taskFolder !== null
             ? yield* checkpoints.repositoryScopesIfReadable({
                 rootScope: scope,
@@ -411,7 +452,7 @@ export const layer: Layer.Layer<
               })
             : [];
         // Unknown repositories are not "none": the rewind would leave their changes unmentioned.
-        if (repositories === null) {
+        if (found === null) {
           return yield* new CheckpointRollbackExecutionError({
             reason: "unexpected-failure",
             threadId: input.threadId,
@@ -421,40 +462,26 @@ export const layer: Layer.Layer<
           });
         }
         const recorded =
-          repositories.length === 0
+          found.length === 0
             ? []
             : (yield* projections.getCheckpointContext(input.threadId)).checkpoints;
-        const repositoryTargets = repositories.flatMap((repository) => {
+        const repositoryTargets = found.flatMap((repository) => {
           const target = repositoryRewindCheckpoint(
-            recorded.filter((candidate) => candidate.scopeId === repository.id),
+            recorded.filter((candidate) => candidate.scopeId === repository.scope.id),
             targetOrdinal,
           );
-          return target === null ? [] : [{ scope: repository, checkpoint: target }];
+          return target === null ? [] : [{ ...repository, checkpoint: target }];
         });
-        return { repositories, recorded, repositoryTargets };
+        if (restoreFiles) yield* refuseReplaced(repositoryTargets);
+        return {
+          repositories: found.map((repository) => repository.scope),
+          recorded,
+          repositoryTargets,
+        };
       });
 
-      // Before anything at all changes, the worktrees a rewind puts back included.
-      if (restoreFiles) {
-        const project = yield* projects.get(context.thread.projectId, { includeDeleted: true });
-        const projectRoot =
-          taskFolder?.projectRoot ?? Option.getOrUndefined(project)?.workspaceRoot;
-        const { repositoryTargets } = yield* readRepositories;
-        yield* refuseReplacedRepositories([
-          ...(checkpoint.status === "ready" && projectRoot !== undefined
-            ? [{ cwd: scope.cwd, projectCheckout: projectRoot, ref: checkpoint.ref }]
-            : []),
-          ...repositoryTargets.map((target) => ({
-            cwd: target.scope.cwd,
-            projectCheckout: target.scope.repositoryPath ?? target.scope.cwd,
-            ref: target.checkpoint.ref,
-          })),
-        ]).pipe(
-          Effect.provideService(GitVcsDriver.GitVcsDriver, git),
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
-        );
-      }
+      // Before anything changes, and again below: putting worktrees back can turn up more folders.
+      if (restoreFiles) yield* readRepositories;
 
       if (taskFolder !== null && branch != null) {
         yield* ensureProviderCanOpen;
