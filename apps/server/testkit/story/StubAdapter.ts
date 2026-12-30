@@ -16,6 +16,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import type * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 
@@ -34,8 +35,12 @@ export interface StoryProviderConfig {
   };
   readonly scriptOpenSession?: boolean;
   readonly scriptEnsureThread?: boolean;
+  /** Interrupting a start leaves its send going, as with a callback from another process. */
+  readonly sendOutlivesStart?: boolean;
   readonly scriptResumeThread?: boolean;
   readonly supportsResumeTurn?: boolean;
+  /** Its resume sends the agent words of its own instead of continuing natively. */
+  readonly resumeSendsPrompt?: boolean;
   readonly reportsSteerAcceptance?: boolean;
   readonly prefersMessageReferences?: boolean;
   readonly backgroundTasksEndWithProcess?: true;
@@ -240,29 +245,37 @@ export const make = (input: {
               ) {
                 const startedAt = yield* DateTime.now;
                 yield* calls.suspend("resumeTurn", threadOf(turn.providerThread));
+                if (input.config.resumeSendsPrompt === true) {
+                  yield* turn.onPromptOffer ?? Effect.void;
+                }
                 rememberTurn(turn, startedAt);
               }),
             }
           : {}),
         startTurn: Effect.fn("Story.StubAdapter.startTurn")(function* (turn) {
           const startedAt = yield* DateTime.now;
-          yield* calls.suspend("startTurn", {
-            ...base,
-            threadId: turn.threadId,
-            runId: turn.runId,
-            messageId: turn.message.messageId,
-            text: turn.message.text,
-            attachments: turn.message.attachments.map((attachment) => attachment.name),
-            model: turn.modelSelection.model,
-            cwd: turn.runtimePolicy.cwd,
-            providerThreadId: turn.providerThread.id,
-            pendingBackgroundTaskIds: (turn.providerThread.pendingBackgroundTasks ?? []).map(
-              (task) => task.taskId,
-            ),
-            raw: turn,
+          const send = Effect.gen(function* () {
+            yield* calls.suspend("startTurn", {
+              ...base,
+              threadId: turn.threadId,
+              runId: turn.runId,
+              messageId: turn.message.messageId,
+              text: turn.message.text,
+              attachments: turn.message.attachments.map((attachment) => attachment.name),
+              model: turn.modelSelection.model,
+              cwd: turn.runtimePolicy.cwd,
+              providerThreadId: turn.providerThread.id,
+              pendingBackgroundTaskIds: (turn.providerThread.pendingBackgroundTasks ?? []).map(
+                (task) => task.taskId,
+              ),
+              raw: turn,
+            });
+            yield* turn.onPromptOffer ?? Effect.void;
+            rememberTurn(turn, startedAt);
           });
-          yield* turn.onPromptOffer ?? Effect.void;
-          rememberTurn(turn, startedAt);
+          yield* input.config.sendOutlivesStart === true
+            ? Effect.flatMap(Effect.forkDetach(send), Fiber.join)
+            : send;
         }),
         compactThread: Effect.fn("Story.StubAdapter.compactThread")(function* (turn) {
           const startedAt = yield* DateTime.now;
@@ -273,6 +286,7 @@ export const make = (input: {
             text: turn.message.text,
             providerThreadId: turn.providerThread.id,
           });
+          yield* turn.onPromptOffer ?? Effect.void;
           rememberTurn(turn, startedAt);
         }),
         steerTurn: (steer) =>

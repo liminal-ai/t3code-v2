@@ -1474,6 +1474,7 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
         messageId: base.messageId,
         nativeThreadHasTurns: true,
+        onPromptOffer: Effect.die("a resume without a prompt offers nothing"),
       });
       yield* harness.awaitEventOf("turn.terminal");
       const startReq = controller.requests().find((request) => request.method === "turn/start");
@@ -7231,6 +7232,44 @@ describe("CodexAdapter native goals", () => {
   });
   const providerGoals = (harness: AdapterHarness.AdapterHarness) =>
     harness.eventsOf("provider_thread.updated").map((e) => e.providerThread.goal?.status ?? null);
+
+  it.effect.each([`/goal ${objective}`, "/goal pause", "/goal clear", "/compact"])(
+    "sends Codex nothing for %s when its offer is refused",
+    (text) =>
+      Effect.gen(function* () {
+        const { thread, controller } = yield* openCodexHarness({
+          scenario: "refused-offer",
+          client: {
+            onRequest: (method, params, _ctrl, fallback) =>
+              method === "thread/goal/get"
+                ? Effect.succeed({
+                    goal: codexGoal((params as { readonly threadId: string }).threadId, "active"),
+                  })
+                : fallback(),
+          },
+        });
+        const onPromptOffer = AdapterHarness.refusedOffer;
+        const refused = yield* Effect.exit(
+          text === "/compact"
+            ? thread.compact(text, { onPromptOffer })
+            : thread.startTurn(text, { onPromptOffer }),
+        );
+        assert.isTrue(Exit.isFailure(refused));
+        assert.isEmpty(
+          controller
+            .requests()
+            .map((request) => request.method)
+            .filter((method) =>
+              [
+                "turn/start",
+                "thread/goal/set",
+                "thread/goal/clear",
+                "thread/compact/start",
+              ].includes(method),
+            ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
 
   it.effect("keeps a /goal run open across turns Codex continues on its own", () =>
     Effect.gen(function* () {

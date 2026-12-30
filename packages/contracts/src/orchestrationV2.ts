@@ -1059,6 +1059,18 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
   startedModes: Schema.optional(
     Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
   ),
+  /**
+   * Whether this attempt's prompt may have reached the provider. Null from its start until right
+   * before the prompt can go out, then the exact message versions in it. Absent when an older
+   * server started the attempt, so nobody knows.
+   */
+  promptOffer: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        messages: Schema.Array(Schema.Struct({ messageId: MessageId, updatedAt: IsoDateTime })),
+      }),
+    ),
+  ),
 });
 export type OrchestrationV2RunAttempt = typeof OrchestrationV2RunAttempt.Type;
 

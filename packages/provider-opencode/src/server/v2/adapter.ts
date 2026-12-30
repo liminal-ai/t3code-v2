@@ -5768,6 +5768,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         return yield* finishControl;
       }
       if (bare && text === "/compact") {
+        yield* turnInput.onPromptOffer ?? Effect.void;
         if (!sending()) return;
         return yield* client.session.compact({ sessionID, id }).pipe(Effect.asVoid);
       }
@@ -5783,6 +5784,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           // session.command neither accepts nor returns our ID; record the preceding history boundary.
           const newest = yield* client.message.list({ sessionID, order: "desc", limit: 1 });
           const before = newest.data[0]?.id ?? null;
+          yield* turnInput.onPromptOffer ?? Effect.void;
           if (!sending()) return;
           turn.before = before;
           if (newest.cursor.previous !== undefined || before === null) {

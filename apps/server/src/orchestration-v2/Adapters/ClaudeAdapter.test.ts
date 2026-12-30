@@ -8505,12 +8505,16 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
         }
 
         const { message, ...turn } = input;
+        const sentBeforeOffer: Array<number> = [];
         yield* h.runtime.resumeTurn!({
           ...turn,
           providerThread: resumedThread,
           providerTurnOrdinal: 2,
           messageId: message.messageId,
+          onPromptOffer: Effect.sync(() => void sentBeforeOffer.push(h.claude.offers().length)),
         });
+        // It sends words only when no finished wake is left to show.
+        assert.deepEqual(sentBeforeOffer, buffered ? [] : [1]);
         assert.equal(h.claude.processCount(), 2);
         assert.equal(
           h.claude.latestOptions()?.resume,
@@ -8538,6 +8542,28 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
           );
         }
       }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("sends no resume words when their offer is refused, and takes the next turn", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness();
+      const input = yield* h.startTurn("Initial task");
+      yield* h.finishTurn("Done.");
+      const { message, ...turn } = input;
+      const refused = yield* Effect.exit(
+        h.runtime.resumeTurn!({
+          ...turn,
+          providerThread: h.providerThread,
+          providerTurnOrdinal: 2,
+          messageId: message.messageId,
+          onPromptOffer: AdapterHarness.refusedOffer,
+        }),
+      );
+      assert.isTrue(Exit.isFailure(refused));
+      assert.lengthOf(h.claude.offers(), 1);
+      yield* h.startTurn("Next task");
+      assert.lengthOf(h.claude.offers(), 2);
+    }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect("resumes the session a /clear selected after the Claude process is replaced", () =>

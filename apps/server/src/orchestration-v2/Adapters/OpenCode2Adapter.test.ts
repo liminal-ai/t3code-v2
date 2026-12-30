@@ -916,6 +916,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         rootNodeId: NodeId.make("node:r"),
         providerThread: thread.currentProviderThread(),
         messageId: MessageId.make("msg:r"),
+        onPromptOffer: Effect.die("a resume without words offers nothing"),
       });
       assert.equal(
         (yield* harness.awaitEventOf("turn.terminal", (e) => e.runOrdinal === 1)).status,
@@ -4591,6 +4592,24 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       assert.equal((yield* thread.turn("/goal Write proof.txt")).terminal.status, "completed");
       assert.include(asstTexts(harness), "Legacy finished");
     }),
+  );
+
+  it.effect.each(["/review", "/compact"])(
+    "sends OpenCode nothing for %s when its offer is refused",
+    (text) =>
+      Effect.gen(function* () {
+        // The replay fails on any request it does not list, such as session.command.
+        const { thread } = yield* openResumed(
+          text === "/review"
+            ? [...req("command.list", "<any>", dirResp([{ name: "review" }])), ...msgList([])]
+            : // The instructions a compaction sends first, without its request.
+              withInstructions(req("session.compact", "<any>")).slice(0, -2),
+        );
+        const refused = yield* Effect.flip(
+          thread.startTurn(text, { onPromptOffer: AdapterHarness.refusedOffer }),
+        );
+        assert.propertyVal(refused, "refusedBeforePrompt", true);
+      }),
   );
 
   it.effect("reads OpenCode 2.2.5 goal on resume and settles /goal show and clear", () =>

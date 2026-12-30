@@ -771,6 +771,10 @@ export interface RunExecutionServiceV2StartRootRunInput {
     ProviderAdapter.ProviderAdapterError
   >;
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
+  /** The attempt as last stored, with any prompt offer made since the run started. */
+  readonly loadAttempt: () => OrchestrationV2RunAttempt;
+  /** Records that the prompt may go out. */
+  readonly onPromptOffer: NonNullable<ProviderAdapter.ProviderAdapterTurnInput["onPromptOffer"]>;
   /** Joins the write that stores the provider's turn, which then waits until the prompt is taken. */
   readonly onPromptAccepted?: Effect.Effect<
     void,
@@ -1384,7 +1388,7 @@ export const layer: Layer.Layer<
                 rootNode: input.rootNode,
                 checkpointScope: input.checkpointScope,
                 providerThread: yield* loadProviderThread,
-                attempt: input.attempt,
+                attempt: input.loadAttempt(),
                 terminal: makeFailedTerminalEvent(
                   makeProviderFailure({
                     cause: Cause.squash(cause),
@@ -1544,7 +1548,7 @@ export const layer: Layer.Layer<
                 rootNode: input.rootNode,
                 checkpointScope: input.checkpointScope,
                 providerThread,
-                attempt: input.attempt,
+                attempt: input.loadAttempt(),
                 ...(input.shouldFinalizeRun === undefined
                   ? {}
                   : {
@@ -2632,7 +2636,7 @@ export const layer: Layer.Layer<
                       rootNode: input.rootNode,
                       checkpointScope: input.checkpointScope,
                       providerThread,
-                      attempt: input.attempt,
+                      attempt: input.loadAttempt(),
                       writeIfRunCurrent: {
                         activeAttemptId: input.attempt.id,
                         expectedStatus: "running",
@@ -2766,6 +2770,7 @@ export const layer: Layer.Layer<
           rootNodeId: input.rootNode.id,
           providerThread,
           message: input.message,
+          onPromptOffer: input.onPromptOffer,
           modelSelection: input.modelSelection,
           runtimePolicy: input.runtimePolicy,
           ...(appContext.length === 0 ? {} : { appContext }),
@@ -2858,7 +2863,7 @@ export const layer: Layer.Layer<
                           rootNode: input.rootNode,
                           checkpointScope: input.checkpointScope,
                           providerThread,
-                          attempt: input.attempt,
+                          attempt: input.loadAttempt(),
                           writeIfRunCurrent: {
                             activeAttemptId: input.attempt.id,
                             expectedStatus: "running",

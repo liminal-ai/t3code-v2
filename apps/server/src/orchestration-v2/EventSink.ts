@@ -171,6 +171,11 @@ export interface EventSinkV2Shape {
       readonly requestId: OrchestrationV2TurnItem["id"];
       readonly resultId: OrchestrationV2TurnItem["id"];
     };
+    /**
+     * Also refuse unless the attempt's latest start is this one and it has offered no prompt. A
+     * restart can start the same attempt again while an old start's callback is still out.
+     */
+    readonly unofferedAttemptStartedAt?: DateTime.Utc;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
     readonly cancelUnsettledEffects?: EffectCancellation;
@@ -1052,6 +1057,21 @@ const layerBase: Layer.Layer<
                 ) AS pending
               `;
               if (pending[0]?.pending === 1) {
+                return {
+                  committed: false as const,
+                  storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                };
+              }
+            }
+
+            if (input.unofferedAttemptStartedAt !== undefined) {
+              const unoffered = yield* sql`
+                SELECT 1 FROM orchestration_v2_projection_run_attempts
+                WHERE attempt_id = ${input.activeAttemptId}
+                  AND json_extract(payload_json, '$.startedAt') = ${DateTime.formatIso(input.unofferedAttemptStartedAt)}
+                  AND json_type(payload_json, '$.promptOffer') = 'null'
+              `;
+              if (unoffered.length === 0) {
                 return {
                   committed: false as const,
                   storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,

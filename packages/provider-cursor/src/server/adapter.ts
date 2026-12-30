@@ -3274,6 +3274,8 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                 ...mcpServers,
               };
               for (const name of blocked) delete turnMcpServers[name];
+              // The SDK reports a prepared prompt, which a compaction does not have.
+              if (compacted) yield* turnInput.onPromptOffer ?? Effect.void;
               const sdkRun = yield* agent.session
                 .send({
                   message,
@@ -3300,7 +3302,8 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                   },
                   onBackgroundShell: (shell) => onBackgroundShell(turnInput, shell),
                   onStartupPhase: (phase) => (starting ? emitStartupPhase(phase) : Effect.void),
-                  ...(turnInput.onPromptOffer === undefined
+                  // A native resume sends no prompt. A replay sends the stopped one again.
+                  ...(turnInput.onPromptOffer === undefined || resume === "native"
                     ? {}
                     : { onPromptReady: turnInput.onPromptOffer }),
                 })
@@ -3693,7 +3696,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               ),
           ),
           startTurn,
-          resumeTurn: (input) => startTurn(ProviderAdapter.resumeTurnInput(input)),
+          resumeTurn: (input) => startTurn(ProviderAdapter.promptedResumeTurnInput(input)),
           compactThread: (turnInput) =>
             startTurn({
               ...turnInput,

@@ -689,7 +689,8 @@ export interface ProviderAdapterTurnInput {
   readonly inlineContextLength?: number;
   /**
    * Run right before the prompt can first reach the provider, after every wait that sends nothing.
-   * A start interrupted before this delivered nothing, so the native session stays usable. If it
+   * A start interrupted before this delivered nothing, so the native session stays usable, and
+   * restart recovery sends the prompt again. That includes `/compact` and native commands. If it
    * fails, fail the start without sending the prompt.
    */
   readonly onPromptOffer?: Effect.Effect<void, ProviderAdapterTurnStartError>;
@@ -715,13 +716,22 @@ export type ProviderAdapterResumeTurnInput = Omit<
   readonly messageId: MessageId;
 };
 
+/** A native resume continues the session without a prompt, so it has nothing to offer. */
 export function resumeTurnInput(input: ProviderAdapterResumeTurnInput): ProviderAdapterTurnInput {
-  const { messageId, ...turn } = input;
+  const { messageId, onPromptOffer: _onPromptOffer, ...turn } = input;
   return {
     ...turn,
     resume: true,
     message: { messageId, text: "", attachments: [], createdBy: "user", creationSource: "server" },
   };
+}
+
+/** For a provider whose resume sends the agent words, which are offered like any prompt. */
+export function promptedResumeTurnInput(
+  input: ProviderAdapterResumeTurnInput,
+): ProviderAdapterTurnInput {
+  const { onPromptOffer } = input;
+  return { ...resumeTurnInput(input), ...(onPromptOffer === undefined ? {} : { onPromptOffer }) };
 }
 
 export interface ProviderAdapterSteerInput {

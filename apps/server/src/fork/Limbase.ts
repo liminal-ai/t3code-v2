@@ -573,7 +573,7 @@ export const resumeTurnInput = (
   input: ProviderAdapter.ProviderAdapterResumeTurnInput,
 ): ProviderAdapter.ProviderAdapterTurnInput => {
   if (input.providerThread.nativeMetadata?.limbaseThreadId === undefined) {
-    return ProviderAdapter.resumeTurnInput(input);
+    return ProviderAdapter.promptedResumeTurnInput(input);
   }
   const { messageId, ...turn } = input;
   return {

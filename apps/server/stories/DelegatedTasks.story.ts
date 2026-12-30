@@ -701,6 +701,45 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
     },
   );
 
+  it.effect.each([
+    { stop: "crash", triggers: ["startup"] },
+    { stop: "planned restart", triggers: ["shutdown", "startup"] },
+  ] as const)(
+    "says a completion wake cut by a $stop may come again, and sends it again",
+    ({ stop, triggers }) => {
+      const parent = Thread.ref(`wake-cut-parent-${triggers.length}`);
+      const child = Thread.ref(`wake-cut-child-${triggers.length}`);
+      return Story.make({ name: "delegated-wake-cut" })(
+        Story.runningTurn(parent, "Delegate work"),
+        Story.when(Thread.delegate(parent, "Run checks", { as: child, completionWake: "always" })),
+        Story.turnStarts(child, /Run checks/),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.emit(Provider.assistantMessage(child, "CHECKS_PASSED")),
+        Story.emit(Provider.turnCompleted(child)),
+
+        // The provider takes the wake, and the server stops before it stores the provider's turn.
+        Story.call(Provider.startTurn, { threadId: parent, text: /CHECKS_PASSED/ }),
+        Story.succeed(Provider.startTurn),
+        ...triggers.flatMap((trigger) => [Story.reconcile(trigger), Story.advance("1 second")]),
+
+        Story.turnStarts(parent, /CHECKS_PASSED/),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.runs(parent, ["completed", "cancelled", "completed"]),
+        Story.projection(parent, (p) => {
+          assert.equal(p.subagents[0]?.completionDelivery?.state, "delivered");
+          assert.deepEqual(
+            p.turnItems.flatMap((item) =>
+              item.type === "system_notice" && item.runId === p.runs[1]?.id ? [item.message] : [],
+            ),
+            [
+              `The server ${stop === "crash" ? "restarted" : "shut down"} while this turn was starting. Delivery of its delegated task result was not confirmed, so T3 Code may deliver it again.`,
+            ],
+          );
+        }),
+      );
+    },
+  );
+
   it.effect(
     "stops retrying a delegated completion wake after the retry budget is exhausted",
     () => {

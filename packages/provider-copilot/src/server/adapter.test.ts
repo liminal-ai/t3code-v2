@@ -1,12 +1,14 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { MessageId, NodeId, RunAttemptId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { ProviderContinuationRequests } from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
@@ -416,7 +418,7 @@ describe("CopilotAdapter", () => {
                 mode: "form",
                 message: "Delete the record?",
                 requestedSchema: { type: "object", properties: {} },
-              } as never);
+              });
               void Promise.resolve(answer).then((result) => {
                 action = result?.action;
                 session.idle();
@@ -623,6 +625,46 @@ describe("CopilotAdapter", () => {
             }
           }),
         ),
+    );
+
+    it.effect("offers the words a resume sends, and sends none when the offer is refused", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const steps: Array<string> = [];
+          const { harness, thread } = yield* open({
+            onSend: (session, message) => {
+              steps.push(message.prompt);
+              session.reply(message, "ok");
+            },
+          });
+          yield* thread.turn("Hello");
+          const resume = (
+            ordinal: number,
+            onPromptOffer: Effect.Effect<void, ProviderAdapter.ProviderAdapterTurnStartError>,
+          ) =>
+            harness.session.resumeTurn!({
+              appThread: thread.appThread,
+              threadId: thread.threadId,
+              runId: RunId.make(`run:resume:${ordinal}`),
+              runOrdinal: ordinal,
+              providerTurnOrdinal: ordinal,
+              attemptId: RunAttemptId.make(`attempt:resume:${ordinal}`),
+              rootNodeId: NodeId.make(`node:resume:${ordinal}`),
+              providerThread: thread.currentProviderThread(),
+              messageId: MessageId.make(`message:resume:${ordinal}`),
+              modelSelection: harness.defaultModelSelection,
+              runtimePolicy: harness.defaultRuntimePolicy,
+              onPromptOffer,
+            });
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(resume(2, AdapterHarness.refusedOffer))));
+          assert.deepEqual(steps, ["Hello"]);
+          yield* resume(
+            3,
+            Effect.sync(() => void steps.push("offered")),
+          );
+          assert.deepEqual(steps, ["Hello", "offered", "Continue from where you left off."]);
+        }),
+      ),
     );
 
     it.effect("keeps a turn whose error Copilot recovered from", () =>
