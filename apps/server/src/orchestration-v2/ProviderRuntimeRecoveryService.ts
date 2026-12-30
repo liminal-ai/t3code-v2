@@ -3,7 +3,6 @@ import {
   CommandId,
   ThreadId,
   type ProviderThreadId,
-  type RunAttemptId,
   type RunId,
 } from "@t3tools/contracts/baseSchemas";
 import {
@@ -41,10 +40,17 @@ import {
   isUnreadSteer,
 } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
-import { isOfferedMessage, joinedSteerEvents, type OfferedMessage } from "./restartSteerPrompt.ts";
+import {
+  deliveryUncertain,
+  isOfferedMessage,
+  joinedSteerEvents,
+  uncertainMessages,
+  type OfferedMessage,
+} from "./restartSteerPrompt.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
+  PROVIDER_STOP_REASON_SIGNAL,
 } from "@t3tools/provider-core/server/subagentProjection";
 import {
   awaitingProviderThreadId,
@@ -69,6 +75,13 @@ export class ProviderRuntimeRecoveryError extends Schema.TaggedError<ProviderRun
 }
 
 const isProviderRuntimeRecoveryError = Schema.is(ProviderRuntimeRecoveryError);
+
+/** What a started run may have delivered without T3 knowing. */
+interface UncertainDelivery {
+  /** The latest prompt may have gone out, and no provider turn is stored for it. */
+  readonly prompt: boolean;
+  readonly messages: ReadonlyArray<OfferedMessage>;
+}
 
 const MAX_RESENDS = 3;
 // Planned Desktop/service update restarts finish within a minute; older shutdown resends come from a normal quit.
@@ -218,79 +231,78 @@ export const make = Effect.gen(function* () {
    */
   const rewindUnacceptedRuns = Effect.fn("ProviderRuntimeRecoveryService.rewindUnacceptedRuns")(
     function* (projection: ProjectionStore.ProjectionRuntimeRecoveryState) {
-      const runIdByAttempt = new Map(
-        projection.runs.flatMap((run) =>
+      const uncertain = new Map<RunId, UncertainDelivery>();
+      const started = projection.runs.filter(
+        (run) =>
           (run.status === "running" || (run.status === "starting" && run.startedAt !== null)) &&
-          run.activeAttemptId !== null
-            ? [[run.activeAttemptId, run.id] as const]
-            : [],
+          run.activeAttemptId !== null,
+      );
+      if (started.length === 0) return { projection, uncertain };
+      const attemptsOf = (run: OrchestrationV2ThreadProjection["runs"][number]) =>
+        projection.attempts.filter((attempt) => attempt.runId === run.id);
+      const stored = new Set(projection.providerTurns.map((turn) => turn.runAttemptId));
+      // The recovery projection omits ended provider turns, such as one a steer replaced.
+      const unread = started.flatMap((run) =>
+        attemptsOf(run).filter(
+          (attempt) =>
+            !stored.has(attempt.id) &&
+            (attempt.promptOffer != null || !stored.has(run.activeAttemptId)),
         ),
       );
-      const uncertainOffers = new Map<RunId, ReadonlyArray<OfferedMessage>>();
-      if (runIdByAttempt.size === 0) return { projection, uncertainOffers };
-      const activeAttempts = new Map(runIdByAttempt);
-      const unaccepted = new Set(runIdByAttempt.values());
-      const acceptedAttempts = new Set<RunAttemptId | null>();
-      const accept = (turns: ReadonlyArray<{ readonly runAttemptId: RunAttemptId | null }>) => {
-        for (const turn of turns) {
-          acceptedAttempts.add(turn.runAttemptId);
-          const runId =
-            turn.runAttemptId === null ? undefined : runIdByAttempt.get(turn.runAttemptId);
-          if (runId !== undefined) unaccepted.delete(runId);
-        }
-      };
-      accept(projection.providerTurns);
-      const offered = projection.attempts.filter(
-        (attempt) =>
-          activeAttempts.has(attempt.id) &&
-          attempt.promptOffer != null &&
-          !acceptedAttempts.has(attempt.id),
-      );
-      if (unaccepted.size === 0 && offered.length === 0) return { projection, uncertainOffers };
-      for (const attempt of projection.attempts) {
-        if (unaccepted.has(attempt.runId)) runIdByAttempt.set(attempt.id, attempt.runId);
-      }
-      // The recovery projection omits ended provider turns, such as one a steer replaced.
-      accept(
-        (yield* projections
-          .getThreadRecords(projection.thread.id, ["providerTurns"], {
-            providerTurnAttemptIds: [
-              ...new Set([
-                ...[...runIdByAttempt].flatMap(([attemptId, runId]) =>
-                  unaccepted.has(runId) ? [attemptId] : [],
+      const ended =
+        unread.length === 0
+          ? []
+          : (yield* projections
+              .getThreadRecords(projection.thread.id, ["providerTurns"], {
+                providerTurnAttemptIds: unread.map((attempt) => attempt.id),
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderRuntimeRecoveryError({
+                      operation: "read-projections",
+                      threadId: projection.thread.id,
+                      cause,
+                    }),
                 ),
-                ...offered.map((attempt) => attempt.id),
-              ]),
-            ],
-          })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderRuntimeRecoveryError({
-                  operation: "read-projections",
-                  threadId: projection.thread.id,
-                  cause,
-                }),
-            ),
-          )).providerTurns,
-      );
-      for (const attempt of projection.attempts) {
-        // An attempt from a server that kept no such record says nothing either way.
-        if (attempt.startedAt !== null && attempt.promptOffer !== null)
-          unaccepted.delete(attempt.runId);
-      }
-      for (const { id, runId, promptOffer } of offered) {
-        if (promptOffer != null && !acceptedAttempts.has(id))
-          uncertainOffers.set(runId, promptOffer.messages);
+              )).providerTurns;
+      const turns = [...projection.providerTurns, ...ended];
+      const unsent = new Set<RunId>();
+      for (const run of started) {
+        const attempts = attemptsOf(run);
+        const accepted = turns.some(
+          (turn) =>
+            turn.runAttemptId !== null &&
+            (turn.runAttemptId === run.activeAttemptId ||
+              attempts.some((attempt) => attempt.id === turn.runAttemptId)),
+        );
+        if (
+          !accepted &&
+          // An attempt from a server that kept no such record says nothing either way.
+          attempts.every((attempt) => attempt.startedAt === null || attempt.promptOffer === null)
+        )
+          unsent.add(run.id);
+        else {
+          const active = attempts.find((attempt) => attempt.id === run.activeAttemptId);
+          uncertain.set(run.id, {
+            prompt:
+              !accepted ||
+              (active !== undefined &&
+                active.startedAt !== null &&
+                active.promptOffer !== null &&
+                !turns.some((turn) => turn.runAttemptId === active.id)),
+            messages: uncertainMessages(attempts, turns),
+          });
+        }
       }
       return {
         projection: {
           ...projection,
           runs: projection.runs.map((run) =>
-            unaccepted.has(run.id) ? { ...run, status: "starting" as const, startedAt: null } : run,
+            unsent.has(run.id) ? { ...run, status: "starting" as const, startedAt: null } : run,
           ),
         },
-        uncertainOffers,
+        uncertain,
       };
     },
   );
@@ -303,7 +315,7 @@ export const make = Effect.gen(function* () {
       stoppedThisPass: ReadonlyMap<string, RecoverySession> = new Map(),
     ) {
       const now = yield* DateTime.now;
-      const { projection, uncertainOffers } = yield* rewindUnacceptedRuns(stored);
+      const { projection, uncertain } = yield* rewindUnacceptedRuns(stored);
       let runs = [] as Array<OrchestrationV2ThreadProjection["runs"][number]>;
       for (const run of nonterminalRuns(projection)) {
         if (run.status === "waiting") {
@@ -472,9 +484,10 @@ export const make = Effect.gen(function* () {
       // Follow-ups folded into a prompt that may have arrived are as uncertain as the prompt. One
       // edited since, or sent later, is still only in the queue.
       const settledSteerRunIds = new Set<RunId>();
+      const uncertainSteerHostIds = new Set<RunId>();
       for (const queued of queuedRuns) {
         const host = projection.runs.find((run) => run.id === queued.steerWhenReadyRunId);
-        const offered = host === undefined ? undefined : uncertainOffers.get(host.id);
+        const offered = host === undefined ? undefined : uncertain.get(host.id)?.messages;
         const message = queuedMessages.find((candidate) => candidate.id === queued.userMessageId);
         const attempt = projection.attempts.find((row) => row.id === queued.activeAttemptId);
         const node = projection.nodes.find((row) => row.id === queued.rootNodeId);
@@ -488,6 +501,7 @@ export const make = Effect.gen(function* () {
         )
           continue;
         settledSteerRunIds.add(queued.id);
+        uncertainSteerHostIds.add(host.id);
         for (const update of joinedSteerEvents({
           run: host,
           queued,
@@ -944,10 +958,11 @@ export const make = Effect.gen(function* () {
             payload: { ...message, streaming: false, updatedAt: now },
           });
         }
-        const offered = uncertainOffers.get(run.id) ?? [];
+        // Nobody can edit a steer already in a run, so its id is enough here.
         const isUncertainSteer = (item: OrchestrationV2ThreadProjection["turnItems"][number]) =>
           item.type === "user_message" &&
-          isOfferedMessage(offered, { id: item.messageId, updatedAt: item.updatedAt });
+          uncertain.get(run.id)?.messages.some(({ messageId }) => messageId === item.messageId) ===
+            true;
         for (const item of projection.turnItems.filter(
           (candidate) =>
             candidate.runId === run.id &&
@@ -967,6 +982,7 @@ export const make = Effect.gen(function* () {
               candidate.status === "running" ||
               candidate.status === "waiting"),
         )) {
+          if (isUnreadSteer(item)) uncertainSteerHostIds.add(run.id);
           // Cut native subagents do not resume; record them for the continuation to restart.
           if (run.status === "waiting") recordCancelledBackgroundItem(item);
           else if (item.type === "subagent" && item.origin === "provider_native")
@@ -994,6 +1010,12 @@ export const make = Effect.gen(function* () {
         }
         // Queued runs and unsent resumes leave no visible turn behind, so there is nothing to explain.
         if (run.status === "queued" || unsentResumeRunIds.includes(run.id)) continue;
+        const uncertainPrompt = uncertain.get(run.id)?.prompt === true;
+        const deliveryNotice = uncertainPrompt
+          ? `The server ${trigger === "startup" ? "restarted" : "shut down"} while this turn was starting. ${deliveryUncertain("Its message")}`
+          : uncertainSteerHostIds.has(run.id)
+            ? `${detail} ${deliveryUncertain("A steer sent with its prompt")}`
+            : undefined;
         events.push({
           id: yield* allocateEventId(),
           type: "turn-item.updated",
@@ -1025,11 +1047,23 @@ export const make = Effect.gen(function* () {
                   message: `The server ${trigger === "startup" ? "restarted" : "shut down"} during worktree setup.`,
                 }
               : {
-                  id: ids.derive.runSignalTurnItem({ runId: run.id, signal: "server-recovery" }),
+                  id: ids.derive.runSignalTurnItem({
+                    runId: run.id,
+                    // A waiting parent's result ends with a stop reason.
+                    signal:
+                      deliveryNotice === undefined
+                        ? "server-recovery"
+                        : PROVIDER_STOP_REASON_SIGNAL,
+                  }),
                   type: "system_notice" as const,
                   status: "completed" as const,
-                  title: trigger === "startup" ? "Server restarted" : "Server shut down",
-                  message: detail,
+                  title:
+                    deliveryNotice !== undefined
+                      ? "Delivery not confirmed"
+                      : trigger === "startup"
+                        ? "Server restarted"
+                        : "Server shut down",
+                  message: deliveryNotice ?? detail,
                 }),
           },
         });

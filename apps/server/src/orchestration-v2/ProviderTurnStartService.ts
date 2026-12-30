@@ -111,6 +111,7 @@ import {
   joinWaitingSteers,
   offeredMessage,
   restartSteerPrompt,
+  unconfirmedSteerItems,
 } from "./restartSteerPrompt.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -2004,14 +2005,43 @@ export const layer: Layer.Layer<
                 ? { ...item, text: promptMessage.text }
                 : item,
             );
-      const { promptText, promptAttachments, carriedSteerMessageIds, promptMessageVersions } =
-        yield* restartSteerPrompt({
-          attempt,
-          attempts: projection.attempts,
-          providerMessage: promptMessage,
-          manualResume,
-          session,
-        }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
+      const {
+        promptText,
+        promptAttachments,
+        carriedSteerMessageIds,
+        promptMessageVersions,
+        unconfirmedSteers,
+      } = yield* restartSteerPrompt({
+        attempt,
+        attempts: projection.attempts,
+        providerMessage: promptMessage,
+        manualResume,
+        session,
+      }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
+      if (unconfirmedSteers.length > 0) {
+        const occurredAt = yield* DateTime.now;
+        const settled = yield* eventSink.writeIfRunCurrent({
+          threadId,
+          runId,
+          activeAttemptId: attempt.id,
+          expectedStatus: "starting",
+          events: yield* Effect.forEach(
+            unconfirmedSteers.flatMap((steer) => unconfirmedSteerItems(steer, occurredAt)),
+            (item) =>
+              Effect.map(idAllocator.allocate.event({ threadId }), (id) => ({
+                id,
+                type: "turn-item.updated" as const,
+                threadId,
+                runId,
+                ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+                providerInstanceId: run.providerInstanceId,
+                occurredAt,
+                payload: item,
+              })),
+          ),
+        });
+        if (!settled.committed) return;
+      }
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
       const userText =
         run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)
@@ -3514,7 +3544,10 @@ export const layer: Layer.Layer<
             });
           }
           startedAttempt = offered;
-        });
+        }).pipe(
+          // A run that ends keeps the offer from here, so a stored one must not go unnoticed.
+          Effect.uninterruptible,
+        );
       }).pipe(
         Effect.mapError(
           (cause) =>
@@ -3645,7 +3678,11 @@ export const layer: Layer.Layer<
           });
           const operation =
             turnInput.resume && !prompted
-              ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
+              ? (session.resumeTurn?.({
+                  ...resumeInput,
+                  messageId: resumeMessage.messageId,
+                  onPromptOffer,
+                }) ??
                 Effect.fail(
                   new ProviderAdapter.ProviderResumeUnsupportedError({
                     driver: session.driver,
@@ -3936,6 +3973,7 @@ export const layer: Layer.Layer<
             }),
           ),
         loadUnsettledWork: runControls.loadUnsettledWork,
+        loadAttempt: () => startedAttempt,
         onPromptOffer: offerPrompt,
         ...(prompt.steers.length === 0
           ? {}

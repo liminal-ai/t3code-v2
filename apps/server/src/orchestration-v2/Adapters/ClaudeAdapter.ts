@@ -17845,7 +17845,21 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             if (userMessage !== null) {
               yield* sdkMessageLock.withPermits(1)(
                 Effect.gen(function* () {
-                  if ((yield* Ref.get(activeTurn)) === context) yield* offerUserMessage;
+                  if ((yield* Ref.get(activeTurn)) !== context) return;
+                  yield* (turnInput.onPromptOffer ?? Effect.void).pipe(
+                    // The turn is already announced, so a refused offer has to end it.
+                    Effect.tapError(() =>
+                      Effect.flatMap(DateTime.now, (completedAt) =>
+                        finalizeActiveTurn({
+                          context,
+                          status: "interrupted",
+                          completedAt,
+                          promptDropped: true,
+                        }),
+                      ),
+                    ),
+                  );
+                  yield* offerUserMessage;
                 }),
               );
             }

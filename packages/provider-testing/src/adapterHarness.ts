@@ -7,6 +7,7 @@ import {
   NodeId,
   ProjectId,
   ProviderSessionId,
+  ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
@@ -21,7 +22,7 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode, ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -218,6 +219,17 @@ export interface StartTurnOptions {
   readonly restartContinuationOfRunId?: RunId;
   readonly carriedSteerMessageIds?: ReadonlyArray<MessageId>;
 }
+
+/** An offer whose record did not commit, so its start must send nothing. */
+export const refusedOffer = Effect.fail(
+  new ProviderAdapter.ProviderAdapterTurnStartError({
+    driver: ProviderDriverKind.make("refused-offer"),
+    threadId: ThreadId.make("thread:refused-offer"),
+    providerThreadId: ProviderThreadId.make("provider-thread:refused-offer"),
+    runId: RunId.make("run:refused-offer"),
+    refusedBeforePrompt: true,
+  }),
+);
 
 export interface TurnHandle {
   readonly threadId: ThreadId;

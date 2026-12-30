@@ -850,6 +850,7 @@ describe("CursorAdapter", () => {
         runCheckpointed: (runId) =>
           Effect.succeed(checkpointedRuns.has(runId ?? `native-cursor-run-${sentMessages.length}`)),
         onSend: Effect.fn("CursorCarry.onSend")(function* ({ input, emitDelta, agentId, runId }) {
+          if (input.onPromptReady !== undefined) yield* Effect.orDie(input.onPromptReady);
           if (input.resume === true) resumedRuns.push(sentMessages.length + 1);
           sentMessages.push(typeof input.message === "string" ? input.message : input.message.text);
           const ended = yield* Deferred.make<"finished" | "cancelled">();
@@ -871,8 +872,10 @@ describe("CursorAdapter", () => {
         }),
       });
 
+      const offeredResumes: Array<number> = [];
       const resume = (runOrdinal: number, selection?: ModelSelection) =>
         harness.session.resumeTurn!({
+          onPromptOffer: Effect.sync(() => void offeredResumes.push(runOrdinal)),
           threadId: thread.threadId,
           providerThread: thread.currentProviderThread(),
           modelSelection: selection ?? harness.defaultModelSelection,
@@ -945,12 +948,14 @@ describe("CursorAdapter", () => {
       yield* resume(4);
       assert.deepEqual(resumedRuns, []);
       assert.strictEqual(sentMessages[3], sentMessages[2]);
+      assert.deepEqual(offeredResumes, [4], "the replay sends the prompt again");
 
       // Stopped after a checkpoint: Cursor's own ResumeAction continues it, with no message.
       checkpointedRuns.add("native-cursor-run-4");
       yield* interruptRunning(4);
       yield* resume(5);
       assert.deepEqual(resumedRuns, [5]);
+      assert.deepEqual(offeredResumes, [4], "Cursor's own resume sends none");
       assert.strictEqual(sentMessages[4], "");
 
       // Resumed run stopped before its own checkpoint: request is still in history.

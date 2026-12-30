@@ -2388,7 +2388,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             ),
         ),
         startTurn: startTurn(false),
-        resumeTurn: (resume) => startTurn(false)(ProviderAdapter.resumeTurnInput(resume)),
+        resumeTurn: (resume) => startTurn(false)(ProviderAdapter.promptedResumeTurnInput(resume)),
         applyThreadTitle: ({ providerThread, title }) =>
           Effect.suspend(() => {
             const session = stateFor(providerThread)?.session;

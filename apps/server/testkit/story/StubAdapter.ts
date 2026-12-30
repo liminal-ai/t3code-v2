@@ -39,6 +39,8 @@ export interface StoryProviderConfig {
   readonly sendOutlivesStart?: boolean;
   readonly scriptResumeThread?: boolean;
   readonly supportsResumeTurn?: boolean;
+  /** Its resume sends the agent words of its own instead of continuing natively. */
+  readonly resumeSendsPrompt?: boolean;
   readonly reportsSteerAcceptance?: boolean;
   readonly prefersMessageReferences?: boolean;
   readonly backgroundTasksEndWithProcess?: true;
@@ -243,6 +245,9 @@ export const make = (input: {
               ) {
                 const startedAt = yield* DateTime.now;
                 yield* calls.suspend("resumeTurn", threadOf(turn.providerThread));
+                if (input.config.resumeSendsPrompt === true) {
+                  yield* turn.onPromptOffer ?? Effect.void;
+                }
                 rememberTurn(turn, startedAt);
               }),
             }

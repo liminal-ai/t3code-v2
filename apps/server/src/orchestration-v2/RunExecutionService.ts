@@ -771,7 +771,9 @@ export interface RunExecutionServiceV2StartRootRunInput {
     ProviderAdapter.ProviderAdapterError
   >;
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
-  /** Records that the prompt may go out. A native resume sends none. */
+  /** The attempt as last stored, with any prompt offer made since the run started. */
+  readonly loadAttempt: () => OrchestrationV2RunAttempt;
+  /** Records that the prompt may go out. */
   readonly onPromptOffer: NonNullable<ProviderAdapter.ProviderAdapterTurnInput["onPromptOffer"]>;
   /** Joins the write that stores the provider's turn, which then waits until the prompt is taken. */
   readonly onPromptAccepted?: Effect.Effect<
@@ -1386,7 +1388,7 @@ export const layer: Layer.Layer<
                 rootNode: input.rootNode,
                 checkpointScope: input.checkpointScope,
                 providerThread: yield* loadProviderThread,
-                attempt: input.attempt,
+                attempt: input.loadAttempt(),
                 terminal: makeFailedTerminalEvent(
                   makeProviderFailure({
                     cause: Cause.squash(cause),
@@ -1546,7 +1548,7 @@ export const layer: Layer.Layer<
                 rootNode: input.rootNode,
                 checkpointScope: input.checkpointScope,
                 providerThread,
-                attempt: input.attempt,
+                attempt: input.loadAttempt(),
                 ...(input.shouldFinalizeRun === undefined
                   ? {}
                   : {
@@ -2634,7 +2636,7 @@ export const layer: Layer.Layer<
                       rootNode: input.rootNode,
                       checkpointScope: input.checkpointScope,
                       providerThread,
-                      attempt: input.attempt,
+                      attempt: input.loadAttempt(),
                       writeIfRunCurrent: {
                         activeAttemptId: input.attempt.id,
                         expectedStatus: "running",
@@ -2779,7 +2781,7 @@ export const layer: Layer.Layer<
         const compact =
           input.message.attachments.length === 0 &&
           input.message.text.trim().toLowerCase() === "/compact";
-        const { message: _message, onPromptOffer: _onPromptOffer, ...resumeInput } = turnInput;
+        const { message: _message, ...resumeInput } = turnInput;
         const startTurn =
           input.resume === true
             ? (input.session.resumeTurn?.({ ...resumeInput, messageId: input.message.messageId }) ??
@@ -2861,7 +2863,7 @@ export const layer: Layer.Layer<
                           rootNode: input.rootNode,
                           checkpointScope: input.checkpointScope,
                           providerThread,
-                          attempt: input.attempt,
+                          attempt: input.loadAttempt(),
                           writeIfRunCurrent: {
                             activeAttemptId: input.attempt.id,
                             expectedStatus: "running",

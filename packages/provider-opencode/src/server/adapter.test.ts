@@ -786,6 +786,7 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
           messageId: MessageId.make(`message:${thread.threadId}:1`),
           modelSelection,
           runtimePolicy: policy,
+          onPromptOffer: Effect.die("a resume without words offers nothing"),
         });
       } else yield* thread.startTurn(request === "command" ? "/review staged changes" : "hello");
       const p = inputs[0]!;

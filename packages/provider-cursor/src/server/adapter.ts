@@ -3302,7 +3302,8 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                   },
                   onBackgroundShell: (shell) => onBackgroundShell(turnInput, shell),
                   onStartupPhase: (phase) => (starting ? emitStartupPhase(phase) : Effect.void),
-                  ...(turnInput.onPromptOffer === undefined
+                  // A native resume sends no prompt. A replay sends the stopped one again.
+                  ...(turnInput.onPromptOffer === undefined || resume === "native"
                     ? {}
                     : { onPromptReady: turnInput.onPromptOffer }),
                 })
@@ -3695,7 +3696,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               ),
           ),
           startTurn,
-          resumeTurn: (input) => startTurn(ProviderAdapter.resumeTurnInput(input)),
+          resumeTurn: (input) => startTurn(ProviderAdapter.promptedResumeTurnInput(input)),
           compactThread: (turnInput) =>
             startTurn({
               ...turnInput,
