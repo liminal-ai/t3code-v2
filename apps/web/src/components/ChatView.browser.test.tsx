@@ -478,9 +478,6 @@ it("a rejected send leaves the timeline when a new draft was typed meanwhile", a
   await vi.waitFor(() =>
     expect(dispatchedCommands().map((command) => command.type)).toContain("message.dispatch"),
   );
-  expect(dispatchedCommands()).toContainEqual(
-    expect.objectContaining({ type: "message.dispatch", sentFrom: "composer" }),
-  );
   await expect.element(page.getByText("Failed prompt")).toBeVisible();
   await userEvent.keyboard("Next draft");
 
@@ -550,7 +547,6 @@ it("Enter on an empty prompt resumes an interrupted thread", async () => {
       expect.objectContaining({ manualContinuationOfRunId: interruptedRun.id }),
     ),
   );
-  expect(dispatchedCommands().some((command) => "sentFrom" in command)).toBe(false);
 });
 
 it("Escape in the empty composer shows Stop as Stopping, like a click", async () => {

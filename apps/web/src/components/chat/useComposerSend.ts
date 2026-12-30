@@ -1746,7 +1746,6 @@ export function useComposerSend(input: ComposerSendInput) {
       const launch = startThreadTurn({
         environmentId,
         input: {
-          sentFrom: "composer",
           threadId: threadIdForSend,
           message: {
             messageId: messageIdForSend,

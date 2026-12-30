@@ -996,7 +996,6 @@ export function useThreadComposerState(input: {
       messageId,
       commandId: CommandId.make(metadata.commandId),
       text,
-      sentFrom: "composer",
       attachments,
       context: draft.context,
       modelSelection,
