@@ -198,7 +198,12 @@ export function planRows(expected, candidate, settings, models = {}) {
     if (!provider) return { ...row, error: "prod enables it, the release does not list it" };
     if (!provider.enabled)
       return { ...row, error: "prod enables it, the release reports it disabled" };
-    if (Object.hasOwn(RESERVED, instance)) return { ...row, model: "", reserved: RESERVED[instance] };
+    if (Object.hasOwn(RESERVED, instance)) {
+      // No turn will show a difference here, so the enabled state must match prod's in both directions.
+      if (!expected.some((p) => p.instanceId === instance && p.enabled))
+        return { ...row, error: "the release enables it, prod does not" };
+      return { ...row, model: "", reserved: RESERVED[instance] };
+    }
     if (!row.model)
       return {
         ...row,
@@ -515,7 +520,9 @@ export async function runTurns(rows, startTurn) {
   };
   const thrown = [];
   await Promise.all(
-    rows.filter((r) => !r.error && !r.reserved).map((row) => turnOn(row).catch((error) => thrown.push(error))),
+    rows
+      .filter((r) => !r.error && !r.reserved)
+      .map((row) => turnOn(row).catch((error) => thrown.push(error))),
   );
   if (thrown.length > 0) throw thrown[0];
 }

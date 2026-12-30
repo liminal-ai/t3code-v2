@@ -527,31 +527,55 @@ NodeTest.test("archiving touches only this run's threads and notes leftovers", a
   NodeAssert.deepEqual(notes, ["Left alone 1 unarchived threads this run did not start: old"]);
 });
 
-NodeTest.test("a reserved account is compared but never signed in, prompted or counted as passed", async () => {
+NodeTest.test(
+  "a reserved account is compared but never signed in, prompted or counted as passed",
+  async () => {
+    const id = "codexSecurity";
+    const both = [provider("claudeAgent", "claudeAgent"), provider(id, "codex")];
+    const rows = planRows(both, both, prod);
+    const turns = [];
+    await runTurns(rows, async (row) => {
+      turns.push(row.instance);
+      return { stdout: JSON.stringify({ threadId: "t", status: "completed", reply: "pong" }) };
+    });
+    NodeAssert.deepEqual(turns, ["claudeAgent"]);
+    rows[0].archived = true;
+    NodeAssert.ok(passed(rows));
+    NodeAssert.match(
+      renderTable(rows),
+      /\| codexSecurity \|.*\| NOT TESTED \| not tested: Lee keeps/,
+    );
+    NodeAssert.match(tally(rows), /^pong 1\/1 passed, codexSecurity not tested$/);
+    NodeAssert.ok(!passed(rows.slice(1)));
+
+    rows[0].pass = false;
+    NodeAssert.ok(!passed(rows));
+  },
+);
+
+NodeTest.test("a reserved account fails when prod and the release differ on enabling it", () => {
   const id = "codexSecurity";
-  const both = [provider("claudeAgent", "claudeAgent"), provider(id, "codex")];
-  const rows = planRows(both, both, prod);
-  const turns = [];
-  await runTurns(rows, async (row) => {
-    turns.push(row.instance);
-    return { stdout: JSON.stringify({ threadId: "t", status: "completed", reply: "pong" }) };
-  });
-  NodeAssert.deepEqual(turns, ["claudeAgent"]);
-  rows[0].archived = true;
-  NodeAssert.ok(passed(rows));
-  NodeAssert.match(renderTable(rows), /\| codexSecurity \|.*\| NOT TESTED \| not tested: Lee keeps/);
-  NodeAssert.match(tally(rows), /^pong 1\/1 passed, codexSecurity not tested$/);
-  NodeAssert.ok(!passed(rows.slice(1)));
-
-  rows[0].pass = false;
-  NodeAssert.ok(!passed(rows));
-
-  const [, missing] = planRows(both, both.slice(0, 1), prod);
-  const [, disabled] = planRows(both, [both[0], provider(id, "codex", false)], prod);
-  for (const row of [missing, disabled]) {
-    NodeAssert.ok(row.error);
+  const other = provider("claudeAgent", "claudeAgent");
+  const on = [other, provider(id, "codex")];
+  const off = [other, provider(id, "codex", false)];
+  const absent = [other];
+  const cases = [
+    [on, absent, "prod enables it, the release does not list it"],
+    [on, off, "prod enables it, the release reports it disabled"],
+    [off, on, "the release enables it, prod does not"],
+    [absent, on, "the release enables it, prod does not"],
+  ];
+  for (const [expected, candidate, reason] of cases) {
+    const row = planRows(expected, candidate, prod).find((r) => r.instance === id);
+    NodeAssert.equal(row.error, reason);
     NodeAssert.ok(!passed([{ pass: true, archived: true }, row]));
+    NodeAssert.ok(renderTable([row]).includes(`| FAIL | ${reason} |`));
   }
+});
+
+NodeTest.test("an ordinary account only the release enables still gets a turn", () => {
+  const [row] = planRows([], [provider("codex", "codex")], prod);
+  NodeAssert.deepEqual([row.instance, row.error, row.reserved], ["codex", undefined, undefined]);
 });
 
 NodeTest.test("an archive failure fails its own row with the reason", async () => {
