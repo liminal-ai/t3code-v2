@@ -1707,9 +1707,123 @@ it.live.each([
     ),
 );
 
+/**
+ * Leads the one worktree T3 made to `target`, whose last name is the worktree's own, through a link
+ * at the project's directory above it, at the worktree itself, or at both.
+ */
+const leadSlotTo = Effect.fnUntraced(function* (
+  thread: Effect.Success<ReturnType<typeof taskFolderThread>>,
+  links: ReadonlyArray<"project" | "worktree">,
+  target: string,
+) {
+  const { fileSystem, path, folders } = thread;
+  const slot = folders.shop;
+  const project = path.dirname(slot);
+  // Never through a link: what an earlier one led to stays.
+  const replace = Effect.fnUntraced(function* (place: string, by: string) {
+    yield* fileSystem.remove(place, { recursive: true, force: true });
+    yield* fileSystem.symlink(by, place);
+  });
+  if (!links.includes("project")) return yield* replace(slot, target);
+  if (!links.includes("worktree")) return yield* replace(project, path.dirname(target));
+  const holder = `${path.dirname(target)}-holder`;
+  yield* fileSystem.makeDirectory(holder);
+  yield* fileSystem.symlink(target, path.join(holder, path.basename(slot)));
+  yield* replace(project, holder);
+});
+
+it.live.each([
+  { links: ["project"] as const, holds: "a checkout" },
+  { links: ["project", "worktree"] as const, holds: "a checkout" },
+  { links: ["worktree"] as const, holds: "a plain folder" },
+  { links: ["project"] as const, holds: "a plain folder" },
+  { links: ["project", "worktree"] as const, holds: "a plain folder" },
+])(
+  "a file rewind refuses $holds of another repository behind links in a worktree's path (at $links)",
+  ({ links, holds }) =>
+    withThread({ projectIsRepository: true, singleWorktree: "made by T3" }, (thread) =>
+      Effect.gen(function* () {
+        const { path, fileSystem, folders, taskFolder, run, write, state } = thread;
+        const file = path.join(folders.shop, "a.txt");
+        yield* thread.turn(1, write(file, "1"));
+        // A clone the links lead to, that a turn then snapshots.
+        const name = path.basename(folders.shop);
+        const elsewhere = path.join(path.dirname(taskFolder.projectRoot), "elsewhere");
+        const checkoutIn = (parent: string) =>
+          holds === "a checkout" ? path.join(parent, name) : parent;
+        yield* fileSystem.makeDirectory(path.dirname(checkoutIn(elsewhere)), { recursive: true });
+        yield* run(
+          path.dirname(elsewhere),
+          "clone",
+          "--quiet",
+          taskFolder.projectRoot,
+          checkoutIn(elsewhere),
+        );
+        yield* write(path.join(elsewhere, name, "a.txt"), "its own");
+        yield* leadSlotTo(thread, links, path.join(elsewhere, name));
+        yield* thread.turn(2, write(file, "2"));
+        // The links now lead to a copy with the clone's snapshots, and to work from before the turn.
+        const later = `${elsewhere}-later`;
+        yield* fileSystem.copy(elsewhere, later);
+        yield* leadSlotTo(thread, links, path.join(later, name));
+        yield* write(path.join(folders.shop, "staged.txt"), "staged");
+        yield* run(folders.shop, "add", "staged.txt");
+        yield* write(path.join(folders.shop, "loose.txt"), "loose");
+        yield* write(file, "later work");
+        yield* thread.turn(3, Effect.void);
+
+        const everyRepository = Effect.forEach(
+          [checkoutIn(later), checkoutIn(elsewhere), taskFolder.projectRoot],
+          (cwd) => repositoryState(thread, cwd),
+        );
+        const before = yield* everyRepository;
+        const records = yield* thread.records;
+        const failed = yield* thread.rewind(2).pipe(Effect.flip);
+        assert.include(
+          CheckpointRollbackService.rollbackFailureClientMessage(failed),
+          `Nothing was rewound. ${checkoutIn(later)} holds a separate Git repository`,
+        );
+        assert.deepEqual(yield* everyRepository, before);
+        assert.deepEqual(yield* thread.records, records);
+        assert.deepEqual(state.provider, []);
+      }),
+    ),
+);
+
+it.live.each([
+  { links: ["project"] as const },
+  { links: ["worktree"] as const },
+  { links: ["project", "worktree"] as const },
+])("rewinds T3's own worktree when it was moved behind links (at $links)", ({ links }) =>
+  withThread({ projectIsRepository: true, singleWorktree: "made by T3" }, (thread) =>
+    Effect.gen(function* () {
+      const { path, fileSystem, folders, taskFolder, write, read } = thread;
+      const file = path.join(folders.shop, "a.txt");
+      yield* thread.turn(1, write(file, "1"));
+      const moved = path.join(
+        path.dirname(taskFolder.projectRoot),
+        "moved",
+        path.basename(folders.shop),
+      );
+      yield* fileSystem.makeDirectory(path.dirname(moved));
+      yield* fileSystem.rename(folders.shop, moved);
+      yield* leadSlotTo(thread, links, moved);
+      yield* thread.turn(2, write(file, "2"));
+
+      yield* thread.rewind(1);
+
+      assert.equal(yield* read(path.join(moved, "a.txt")), "1");
+    }),
+  ),
+);
+
 it.live.each([
   { place: "a task folder", options: { threadFolder: "api/src" } },
   { place: "a submodule", options: { threadFolder: "api/lib/src" } },
+  {
+    place: "the one worktree T3 made",
+    options: { threadFolder: "src", singleWorktree: "made by T3" as const },
+  },
   { place: "a chosen folder", options: { threadFolder: "src", singleWorktree: "chosen" as const } },
 ])("rewinds the plain folder a thread works in, and nothing around it ($place)", ({ options }) =>
   withThread({ projectIsRepository: true, ...options }, (thread) =>
@@ -1816,6 +1930,35 @@ it.live.each([{ by: "copy" as const }, { by: "clone" as const }])(
         yield* assertSingleRefused(thread, 1);
       }),
     ),
+);
+
+it.live("a file rewind refuses a copy around a plain folder of the one worktree T3 made", () =>
+  withThread(
+    { projectIsRepository: true, singleWorktree: "made by T3", threadFolder: "src" },
+    (thread) =>
+      Effect.gen(function* () {
+        const { path, fileSystem, folders, taskFolder, run, write } = thread;
+        const slot = folders.shop;
+        const file = path.join(slot, "src", "a.txt");
+        yield* thread.turn(1, write(file, "1"));
+        // A clone takes the worktree's place, and then a copy of the clone, snapshots and all.
+        yield* fileSystem.remove(slot, { recursive: true });
+        yield* run(path.dirname(slot), "clone", "--quiet", taskFolder.projectRoot, slot);
+        yield* write(file, "its own");
+        yield* thread.turn(2, write(file, "2"));
+        const kept = path.join(path.dirname(taskFolder.projectRoot), "kept");
+        yield* fileSystem.copy(slot, kept);
+        yield* fileSystem.remove(slot, { recursive: true });
+        yield* fileSystem.copy(kept, slot);
+        yield* write(path.join(slot, "src", "staged.txt"), "staged");
+        yield* run(slot, "add", "src/staged.txt");
+        yield* write(path.join(slot, "src", "loose.txt"), "loose");
+        yield* write(file, "later work");
+        yield* thread.turn(3, Effect.void);
+
+        yield* assertSingleRefused(thread, 2);
+      }),
+  ),
 );
 
 it.live("a file rewind refuses a copy of the project in a folder someone chose", () =>

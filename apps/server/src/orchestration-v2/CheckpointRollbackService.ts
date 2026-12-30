@@ -432,13 +432,13 @@ export const layer: Layer.Layer<
       // The task folder can be recorded under another name than the thread's own, through a link.
       const realPath = (folder: string) =>
         fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => path.resolve(folder)));
+      const isWorktreePlace = (folder: string) =>
+        isManagedWorktreePath(folder, { followLink: false });
       /** The checkout the thread's own folder is in, and the project's checkout it stands for. */
-      const readThreadCheckout = Effect.gen(function* () {
+      const readThreadCheckout = Effect.fnUntraced(function* (mayPutBack: boolean) {
         const cwd = yield* realPath(scope.cwd);
         const isManaged =
-          taskFolder === null &&
-          worktreePath !== null &&
-          (yield* isManagedWorktreePath(worktreePath, { followLink: false }));
+          taskFolder === null && worktreePath !== null && (yield* isWorktreePlace(worktreePath));
         const slots = yield* Effect.forEach(
           taskFolder === null
             ? isManaged
@@ -447,18 +447,24 @@ export const layer: Layer.Layer<
             : [taskFolder.projectPath, ...taskFolder.repositories.map((one) => one.worktreePath)],
           realPath,
         );
-        // T3 can put a slot's checkout back. Until then Git answers for a repository around it.
-        if (slots.includes(cwd) && !(yield* fileSystem.exists(path.join(cwd, ".git")))) return null;
+        // T3 can put a slot's checkout back, and until then Git answers for a repository around it.
+        // Behind a link it does not, and the restore would work in that repository.
+        const awaitsCheckout =
+          mayPutBack && slots.includes(cwd) && !(yield* fileSystem.exists(path.join(cwd, ".git")));
+        if (awaitsCheckout) return null;
         const checkout = yield* checkoutAround(cwd);
         if (checkout === null) return null;
         if (taskFolder === null) {
+          // The thread can work in a plain folder of the worktree T3 made. By name, as links can lead
+          // anywhere.
+          const place = path.resolve(scope.cwd, path.relative(cwd, checkout));
           const project = yield* projects.get(context.thread.projectId, { includeDeleted: true });
           return Option.isNone(project)
             ? null
             : {
                 cwd: checkout,
                 projectCheckout: project.value.workspaceRoot,
-                isWorktreeSlot: isManaged,
+                isWorktreeSlot: isManaged || (yield* isWorktreePlace(place)),
               };
         }
         // By the names in the layout: a link can take a slot's place, and lead out of the folder.
@@ -486,11 +492,7 @@ export const layer: Layer.Layer<
             : taskFolder.projectRoot,
           isWorktreeSlot: !submodules.includes(checkout),
         };
-      }).pipe(
-        Effect.provideService(GitVcsDriver.GitVcsDriver, git),
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, path),
-      );
+      });
       // Only folders the rewind would restore. A submodule's Git directory is never the project's.
       const refuseReplaced = Effect.fnUntraced(function* (
         repositoryTargets: ReadonlyArray<{
@@ -498,8 +500,9 @@ export const layer: Layer.Layer<
           readonly isSubmodule: boolean;
           readonly checkpoint: Pick<OrchestrationV2Checkpoint, "ref">;
         }>,
+        mayPutBack: boolean,
       ) {
-        const own = checkpoint.status === "ready" ? yield* readThreadCheckout : null;
+        const own = checkpoint.status === "ready" ? yield* readThreadCheckout(mayPutBack) : null;
         yield* refuseReplacedRepositories([
           ...(own === null ? [] : [{ ...own, ref: checkpoint.ref }]),
           ...repositoryTargets.map((target) => ({
@@ -508,13 +511,9 @@ export const layer: Layer.Layer<
             ref: target.checkpoint.ref,
             isWorktreeSlot: !target.isSubmodule,
           })),
-        ]).pipe(
-          Effect.provideService(GitVcsDriver.GitVcsDriver, git),
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
-        );
+        ]);
       });
-      const readRepositories = Effect.gen(function* () {
+      const readRepositories = Effect.fnUntraced(function* (mayPutBack: boolean) {
         const found =
           restoreFiles && taskFolder !== null ? yield* repositoriesFrom(worktreePath) : [];
         const recorded =
@@ -536,7 +535,11 @@ export const layer: Layer.Layer<
               ...repositoryTargets.map((target) => target.checkpoint.ordinalWithinScope),
             ],
           }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
-          yield* refuseReplaced(repositoryTargets);
+          yield* refuseReplaced(repositoryTargets, mayPutBack).pipe(
+            Effect.provideService(GitVcsDriver.GitVcsDriver, git),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
         }
         return {
           repositories: found.map((repository) => repository.scope),
@@ -546,7 +549,7 @@ export const layer: Layer.Layer<
       });
 
       // Before anything changes, and again below: putting worktrees back can turn up more folders.
-      if (restoreFiles) yield* readRepositories;
+      if (restoreFiles) yield* readRepositories(true);
 
       if (taskFolder !== null && branch != null) {
         yield* ensureProviderCanOpen;
@@ -619,7 +622,7 @@ export const layer: Layer.Layer<
       if (restoreFiles && !(yield* isolated)) return yield* sharedWorkspace();
 
       // Before the provider conversation changes: a rewind with nothing to restore is refused.
-      const { repositories, recorded, repositoryTargets } = yield* readRepositories;
+      const { repositories, recorded, repositoryTargets } = yield* readRepositories(false);
       // Changed by a discarded run, with no snapshot of how it was before: left as it is.
       const unrestorable = repositories.filter(
         (repository) =>

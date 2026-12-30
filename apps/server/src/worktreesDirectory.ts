@@ -64,7 +64,8 @@ export const makeIsManagedWorktreePath = Effect.gen(function* () {
 
   return Effect.fn("worktreesDirectory.isManagedWorktreePath")(function* (
     worktreePath: string,
-    // Never to write there: false asks about the place alone, whatever a link in it leads to.
+    // Never to write there: false also takes the place by its two names under the managed folder,
+    // whatever a link at either of them leads to.
     options: { readonly followLink: boolean } = { followLink: true },
   ) {
     // git resolves a relative path against the project, not the server cwd.
@@ -86,18 +87,26 @@ export const makeIsManagedWorktreePath = Effect.gen(function* () {
       ),
       realLocation,
     );
-    const candidate = options.followLink
-      ? yield* realLocation(worktreePath)
-      : path.join(yield* realLocation(path.dirname(worktreePath)), path.basename(worktreePath));
+    const candidates = [yield* realLocation(worktreePath)];
+    if (!options.followLink) {
+      const name = path.basename(worktreePath);
+      const repository = path.dirname(worktreePath);
+      candidates.push(
+        path.join(yield* realLocation(repository), name),
+        path.join(yield* realLocation(path.dirname(repository)), path.basename(repository), name),
+      );
+    }
     return roots.some((root) => {
       if (isFilesystemRoot(root, path)) return false;
-      const relative = path.relative(root, candidate);
-      const segments = relative.split(path.sep);
-      return (
-        !path.isAbsolute(relative) &&
-        segments.length === 2 &&
-        segments.every((segment) => segment !== "" && segment !== "..")
-      );
+      return candidates.some((candidate) => {
+        const relative = path.relative(root, candidate);
+        const segments = relative.split(path.sep);
+        return (
+          !path.isAbsolute(relative) &&
+          segments.length === 2 &&
+          segments.every((segment) => segment !== "" && segment !== "..")
+        );
+      });
     });
   });
 });
