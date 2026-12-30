@@ -46,6 +46,7 @@ import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as CheckpointCaptureService from "./CheckpointCaptureService.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
+import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -864,6 +865,95 @@ it.live("a second rewind does not name a repository the first rewind already res
       assert.isUndefined((yield* store.getThread(threadId)).rollbackUnrestored);
     }),
   ),
+);
+
+/** Adds to the event log what a real turn and a real Change directory leave there. */
+const logTurnStart = Effect.fnUntraced(function* (
+  thread: Effect.Success<ReturnType<typeof taskFolderThread>>,
+  ordinal: number,
+) {
+  const sink = yield* EventSink.EventSinkV2;
+  const run = (yield* thread.records).runs.find((candidate) => candidate.ordinal === ordinal)!;
+  yield* sink.write({
+    events: (["running", run.status] as const).map((status) => ({
+      id: EventId.make(`event:start:${ordinal}:${status}`),
+      type: "run.updated" as const,
+      threadId,
+      runId: run.id,
+      providerInstanceId,
+      occurredAt: run.requestedAt,
+      payload: { ...run, status },
+    })),
+  });
+  return run;
+});
+const logMove = Effect.gen(function* () {
+  const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+  const sink = yield* EventSink.EventSinkV2;
+  yield* receipts.upsert({
+    commandId: CommandId.make("command:move"),
+    threadId,
+    commandType: "thread.workspace.move",
+    acceptedAt: yield* DateTime.now,
+    resultSequence: (yield* sink.latestSequence()) + 1,
+    status: "accepted",
+    error: null,
+  });
+  // The move's own event takes that place in the log.
+  yield* sink.write({
+    events: [
+      {
+        id: EventId.make("event:move"),
+        type: "thread.metadata-updated",
+        threadId,
+        providerInstanceId,
+        occurredAt: yield* DateTime.now,
+        payload: yield* (yield* ProjectionStore.ProjectionStoreV2).getThread(threadId),
+      },
+    ],
+  });
+});
+
+it.live.each([{ before: "a turn changed api" }, { before: "api only held work" }])(
+  "a plain project's start is from before a move, though a later turn records it ($before)",
+  ({ before }) =>
+    withThread({ projectIsRepository: false }, (thread) =>
+      Effect.gen(function* () {
+        const { path, folders, write, read, state } = thread;
+        const api = path.join(folders.api, "a.txt");
+        const web = path.join(folders.web, "a.txt");
+        if (before === "api only held work") yield* write(api, "held");
+        yield* thread.turn(1, write(before === "a turn changed api" ? api : web, "1"));
+        yield* logTurnStart(thread, 1);
+        yield* logMove;
+        yield* thread.turn(2, write(api, "2"));
+        const second = yield* logTurnStart(thread, 2);
+        yield* thread.turn(3, write(api, "3"));
+        const third = yield* logTurnStart(thread, 3);
+        // The project folder has no snapshots, so each turn records the missing start as its own.
+        const { checkpoints, checkpointScopes } = yield* thread.records;
+        const root = checkpointScopes.find((scope) => scope.label === undefined)!;
+        const start = checkpoints.find(
+          (checkpoint) => checkpoint.scopeId === root.id && checkpoint.ordinalWithinScope === 0,
+        )!;
+        assert.deepEqual([start.status, start.nodeId], ["missing", third.rootNodeId]);
+        assert.notEqual(second.rootNodeId, third.rootNodeId);
+
+        const left = yield* repositoryState(thread, folders.api);
+        const failed = yield* thread.rewind(0).pipe(Effect.flip);
+        assert.include(
+          CheckpointRollbackService.rollbackFailureClientMessage(failed),
+          "Nothing was rewound. This thread changed folder",
+        );
+        assert.deepEqual(yield* repositoryState(thread, folders.api), left);
+        assert.deepEqual((yield* thread.recorded).runs, ["completed", "completed", "completed"]);
+        assert.deepEqual(state.provider, []);
+
+        // A turn made after the move is still there to go back to.
+        yield* thread.rewind(2);
+        assert.equal(yield* read(api), "2");
+      }),
+    ),
 );
 
 it.live("a rewind marks a discarded turn's failed repository snapshot stale", () =>

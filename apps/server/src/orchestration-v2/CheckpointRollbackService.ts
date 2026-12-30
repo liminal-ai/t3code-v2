@@ -27,7 +27,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as ServerConfig from "../config.ts";
-import { MovedThreadError, refuseRewindPastMove } from "../fork/MovedThread.ts";
+import { MovedThreadError, refuseRewindPastFolderChange } from "../fork/MovedThread.ts";
 import {
   checkoutAround,
   refuseReplacedRepositories,
@@ -528,7 +528,16 @@ export const layer: Layer.Layer<
           );
           return target === null ? [] : [{ ...repository, checkpoint: target }];
         });
-        if (restoreFiles) yield* refuseReplaced(repositoryTargets);
+        if (restoreFiles) {
+          yield* refuseRewindPastFolderChange({
+            threadId: input.threadId,
+            ordinals: [
+              targetOrdinal,
+              ...repositoryTargets.map((target) => target.checkpoint.ordinalWithinScope),
+            ],
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          yield* refuseReplaced(repositoryTargets);
+        }
         return {
           repositories: found.map((repository) => repository.scope),
           recorded,
@@ -536,14 +545,8 @@ export const layer: Layer.Layer<
         };
       });
 
-      if (restoreFiles) {
-        yield* refuseRewindPastMove({
-          threadId: input.threadId,
-          snapshotNodeId: checkpoint.nodeId,
-        }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
-        // Before anything changes, and again below: putting worktrees back can turn up more folders.
-        yield* readRepositories;
-      }
+      // Before anything changes, and again below: putting worktrees back can turn up more folders.
+      if (restoreFiles) yield* readRepositories;
 
       if (taskFolder !== null && branch != null) {
         yield* ensureProviderCanOpen;
