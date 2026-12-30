@@ -2,6 +2,7 @@
  * Stops a file rewind that could put one repository's snapshot over another's files. A copy or a
  * clone can take a worktree's place, and nothing in a snapshot says for sure which of them it is of.
  */
+import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -40,15 +41,16 @@ export const refuseReplacedRepositories = Effect.fn("fork.refuseReplacedReposito
   const path = yield* Path.Path;
   const git = yield* GitVcsDriver.GitVcsDriver;
 
-  const command = (cwd: string, ...args: ReadonlyArray<string>) => ({
-    operation: "fork.replacedRepository",
-    cwd,
-    args,
-    // A partial clone would ask its remote for a commit it does not have.
-    env: { LC_ALL: "C", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
-  });
+  const operation = "fork.replacedRepository";
   const ask = (cwd: string, ...args: ReadonlyArray<string>) =>
-    git.execute({ ...command(cwd, ...args), allowNonZeroExit: true });
+    git.execute({
+      operation,
+      cwd,
+      args,
+      // A partial clone would ask its remote for a commit it does not have.
+      env: { LC_ALL: "C", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+      allowNonZeroExit: true,
+    });
 
   /** The Git directory all of a repository's worktrees share, however it is spelled; null for none. */
   const repositoryAt = Effect.fnUntraced(function* (cwd: string) {
@@ -56,8 +58,14 @@ export const refuseReplacedRepositories = Effect.fn("fork.refuseReplacedReposito
     const { exitCode, stdout, stderr } = yield* ask(cwd, "rev-parse", "--git-common-dir");
     if (exitCode !== 0) {
       if (stderr.includes("fatal: not a git repository")) return null;
-      // Any other answer is not "none": fail with what Git says.
-      return yield* Effect.as(git.execute(command(cwd, "rev-parse", "--git-common-dir")), null);
+      // Any other answer is not "none".
+      return yield* new VcsProcessExitError({
+        operation,
+        command: "git rev-parse",
+        cwd,
+        exitCode,
+        detail: stderr.trim() || "git rev-parse failed",
+      });
     }
     const gitDir = path.resolve(yield* fileSystem.realPath(cwd), stdout.replace(/\r?\n$/, ""));
     const { dev, ino } = yield* fileSystem.stat(gitDir);

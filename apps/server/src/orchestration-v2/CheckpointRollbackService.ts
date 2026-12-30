@@ -401,35 +401,62 @@ export const layer: Layer.Layer<
         expectedDriver,
       });
 
-      // A thread can also work in one of a task folder's repositories, laid out as the project is.
-      const projectCheckout =
-        taskFolder !== null
-          ? path.join(taskFolder.anchor, path.relative(taskFolder.root, scope.cwd))
-          : Option.getOrUndefined(
-              yield* projects.get(context.thread.projectId, { includeDeleted: true }),
-            )?.workspaceRoot;
-      // A thread's folder can also be any folder someone chose for it.
-      const inWorktreeSlot =
-        taskFolder !== null ||
-        (worktreePath !== null && (yield* isManagedWorktreePath(worktreePath)));
+      const repositoriesFrom = Effect.fnUntraced(function* (folder: string | null) {
+        const found = yield* checkpoints.repositoryScopesIfReadable({
+          rootScope: scope,
+          projectId: context.thread.projectId,
+          worktreePath: folder,
+        });
+        // Unknown repositories are not "none": the rewind would leave their changes unmentioned.
+        if (found !== null) return found;
+        return yield* new CheckpointRollbackExecutionError({
+          reason: "unexpected-failure",
+          threadId: input.threadId,
+          providerThreadId: input.providerThreadId,
+          checkpointId: input.checkpointId,
+          cause: new Error("The thread's repositories could not be read."),
+        });
+      });
+      // The task folder can be recorded under another name than the thread's own, through a link.
+      const realPath = (folder: string) =>
+        fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => path.resolve(folder)));
+      /** What the thread's own folder stands for in the project, and whether T3 makes it. */
+      const readThreadFolder = Effect.gen(function* () {
+        if (taskFolder === null) {
+          const project = yield* projects.get(context.thread.projectId, { includeDeleted: true });
+          return {
+            projectCheckout: Option.getOrUndefined(project)?.workspaceRoot,
+            isWorktreeSlot: worktreePath !== null && (yield* isManagedWorktreePath(worktreePath)),
+          };
+        }
+        const cwd = yield* realPath(scope.cwd);
+        const fromRoot = path.relative(yield* realPath(taskFolder.root), cwd);
+        // The thread can work in one of the folder's repositories, or in a submodule of one.
+        const repositories =
+          cwd === (yield* realPath(taskFolder.projectPath))
+            ? []
+            : yield* repositoriesFrom(taskFolder.projectPath);
+        const submodules = yield* Effect.forEach(
+          repositories.filter((repository) => repository.isSubmodule),
+          (repository) => realPath(repository.scope.cwd),
+        );
+        return {
+          projectCheckout: path.join(taskFolder.anchor, fromRoot),
+          isWorktreeSlot: !submodules.includes(cwd),
+        };
+      });
       // Only folders the rewind would restore. A submodule's Git directory is never the project's.
-      const refuseReplaced = (
+      const refuseReplaced = Effect.fnUntraced(function* (
         repositoryTargets: ReadonlyArray<{
           readonly scope: OrchestrationV2CheckpointScope;
           readonly isSubmodule: boolean;
           readonly checkpoint: Pick<OrchestrationV2Checkpoint, "ref">;
         }>,
-      ) =>
-        refuseReplacedRepositories([
+      ) {
+        const { projectCheckout, isWorktreeSlot } = yield* readThreadFolder;
+        yield* refuseReplacedRepositories([
           ...(checkpoint.status === "ready" && projectCheckout !== undefined
-            ? [
-                {
-                  cwd: scope.cwd,
-                  projectCheckout,
-                  ref: checkpoint.ref,
-                  isWorktreeSlot: inWorktreeSlot,
-                },
-              ]
+            ? [{ cwd: scope.cwd, projectCheckout, ref: checkpoint.ref, isWorktreeSlot }]
             : []),
           ...repositoryTargets.map((target) => ({
             cwd: target.scope.cwd,
@@ -442,25 +469,10 @@ export const layer: Layer.Layer<
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
         );
+      });
       const readRepositories = Effect.gen(function* () {
         const found =
-          restoreFiles && taskFolder !== null
-            ? yield* checkpoints.repositoryScopesIfReadable({
-                rootScope: scope,
-                projectId: context.thread.projectId,
-                worktreePath,
-              })
-            : [];
-        // Unknown repositories are not "none": the rewind would leave their changes unmentioned.
-        if (found === null) {
-          return yield* new CheckpointRollbackExecutionError({
-            reason: "unexpected-failure",
-            threadId: input.threadId,
-            providerThreadId: input.providerThreadId,
-            checkpointId: input.checkpointId,
-            cause: new Error("The thread's repositories could not be read."),
-          });
-        }
+          restoreFiles && taskFolder !== null ? yield* repositoriesFrom(worktreePath) : [];
         const recorded =
           found.length === 0
             ? []
