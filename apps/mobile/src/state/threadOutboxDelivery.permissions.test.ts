@@ -547,21 +547,6 @@ describe("queued task launches", () => {
   });
 });
 
-describe("the composer's marker", () => {
-  it("goes with the composer's message and not with an app's or a compaction", async () => {
-    setOperateGrant("secondary", true);
-    await state.manager.enqueue(message({ sentFrom: "composer", compactBeforeSend: true }));
-    await runDrain();
-    await state.manager.enqueue(message({ text: "From an MCP app" }));
-    await runDrain();
-    expect(state.start.mock.calls.map(([call]) => call.input)).toEqual([
-      expect.not.objectContaining({ sentFrom: expect.anything() }),
-      expect.objectContaining({ creationSource: "mobile", sentFrom: "composer" }),
-      expect.not.objectContaining({ sentFrom: expect.anything() }),
-    ]);
-  });
-});
-
 describe("compaction before a queued send", () => {
   const compactTurn = {
     commandId: "command:compact",

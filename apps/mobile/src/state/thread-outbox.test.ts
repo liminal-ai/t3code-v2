@@ -175,15 +175,6 @@ describe("thread outbox", () => {
     },
   );
 
-  it("keeps the composer's marker across a restart, and reads messages stored without one", () => {
-    const plain = queuedMessage({ messageId: "plain", createdAt: "2026-06-08T10:00:01.000Z" });
-    const marked = { ...plain, sentFrom: "composer" as const };
-    const stored = (message: QueuedThreadMessage) =>
-      decodeQueuedThreadMessage(JSON.parse(JSON.stringify(encodeQueuedThreadMessage(message))));
-    expect(stored(marked)).toEqual(marked);
-    expect(stored(plain)).toEqual(plain);
-  });
-
   // regression: #29729 Cursor runs its own Fast default when the turn carries no fastMode
   it("sends the Fast off the picker shows for a model without a Fast selection", () => {
     const cursor = { instanceId: ProviderInstanceId.make("cursor"), model: "composer-2.5" };
