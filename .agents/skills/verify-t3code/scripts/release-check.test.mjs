@@ -527,6 +527,33 @@ NodeTest.test("archiving touches only this run's threads and notes leftovers", a
   NodeAssert.deepEqual(notes, ["Left alone 1 unarchived threads this run did not start: old"]);
 });
 
+NodeTest.test("a reserved account is compared but never signed in, prompted or counted as passed", async () => {
+  const id = "codexSecurity";
+  const both = [provider("claudeAgent", "claudeAgent"), provider(id, "codex")];
+  const rows = planRows(both, both, prod);
+  const turns = [];
+  await runTurns(rows, async (row) => {
+    turns.push(row.instance);
+    return { stdout: JSON.stringify({ threadId: "t", status: "completed", reply: "pong" }) };
+  });
+  NodeAssert.deepEqual(turns, ["claudeAgent"]);
+  rows[0].archived = true;
+  NodeAssert.ok(passed(rows));
+  NodeAssert.match(renderTable(rows), /\| codexSecurity \|.*\| NOT TESTED \| not tested: Lee keeps/);
+  NodeAssert.match(tally(rows), /^pong 1\/1 passed, codexSecurity not tested$/);
+  NodeAssert.ok(!passed(rows.slice(1)));
+
+  rows[0].pass = false;
+  NodeAssert.ok(!passed(rows));
+
+  const [, missing] = planRows(both, both.slice(0, 1), prod);
+  const [, disabled] = planRows(both, [both[0], provider(id, "codex", false)], prod);
+  for (const row of [missing, disabled]) {
+    NodeAssert.ok(row.error);
+    NodeAssert.ok(!passed([{ pass: true, archived: true }, row]));
+  }
+});
+
 NodeTest.test("an archive failure fails its own row with the reason", async () => {
   const rows = [{ instance: "a", threadId: "t-a", pass: true, reply: "pong" }];
   await archiveOwn(rows, {
