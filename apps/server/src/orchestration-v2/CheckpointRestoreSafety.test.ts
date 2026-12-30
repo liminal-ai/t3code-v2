@@ -250,6 +250,7 @@ const makeRealGitRollbackLayer = (options: {
           IdAllocator.layer,
           layerNoTaskFolders,
           gitDriverLayer,
+          databaseLayer,
           workflowLayer,
           projectStoreLayer,
           runtimeLayer,

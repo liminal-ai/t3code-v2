@@ -251,6 +251,7 @@ const layerFor = (state: State, linkedWorktrees = false) => {
           layerEventSink,
           layerGit,
           layerWorkflow,
+          layerDatabase,
           IdAllocator.layer,
           layerProjects,
           layerTaskFolders,

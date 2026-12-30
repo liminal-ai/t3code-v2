@@ -23,9 +23,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as ServerConfig from "../config.ts";
+import { MovedThreadError, refuseRewindPastMove } from "../fork/MovedThread.ts";
 import {
   checkoutAround,
   refuseReplacedRepositories,
@@ -96,15 +98,18 @@ const isVcsProcessExitError = Schema.is(VcsProcessExitError);
 const isCheckpointRestoreError = Schema.is(CheckpointRestoreError);
 const isRuntimePolicyAboveCeilingError = Schema.is(RuntimePolicyAboveCeilingError);
 const isReplacedRepositoryError = Schema.is(ReplacedRepositoryError);
+const isMovedThreadError = Schema.is(MovedThreadError);
 
 /**
- * The message clients see when a rollback fails. Only a held Git index lock
- * and a replaced repository get their own explanation; other reasons carry
- * internal ids or raw Git output, so they fall back to the generic message.
+ * The message clients see when a rollback fails. Only a held Git index lock,
+ * a replaced repository and a moved thread get their own explanation; other
+ * reasons carry internal ids or raw Git output, so they fall back to the
+ * generic message.
  */
 export function rollbackFailureClientMessage(error: CheckpointRollbackExecutionError): string {
   if (isRuntimePolicyAboveCeilingError(error.cause)) return error.cause.message;
   if (isReplacedRepositoryError(error.cause)) return error.cause.message;
+  if (isMovedThreadError(error.cause)) return error.cause.message;
   const restoreCause = isCheckpointRestoreError(error.cause) ? error.cause.cause : undefined;
   return isVcsProcessExitError(restoreCause) && restoreCause.detail === GIT_INDEX_LOCKED_DETAIL
     ? GIT_INDEX_LOCKED_DETAIL
@@ -152,6 +157,7 @@ export const layer: Layer.Layer<
   | ProjectStore.ProjectStoreV2
   | ServerConfig.ServerConfig
   | ServerSettings.ServerSettingsService
+  | SqlClient.SqlClient
   | TaskFolders.TaskFolders
   | ThreadCommandExecutor.ThreadCommandExecutor
 > = Layer.effect(
@@ -159,6 +165,7 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const checkpoints = yield* CheckpointServiceV2;
     const git = yield* GitVcsDriver.GitVcsDriver;
+    const sql = yield* SqlClient.SqlClient;
     const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
     const eventSink = yield* EventSinkV2;
     const ids = yield* IdAllocator.IdAllocatorV2;
@@ -520,8 +527,14 @@ export const layer: Layer.Layer<
         };
       });
 
-      // Before anything changes, and again below: putting worktrees back can turn up more folders.
-      if (restoreFiles) yield* readRepositories;
+      if (restoreFiles) {
+        yield* refuseRewindPastMove({
+          threadId: input.threadId,
+          snapshotNodeId: checkpoint.nodeId,
+        }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+        // Before anything changes, and again below: putting worktrees back can turn up more folders.
+        yield* readRepositories;
+      }
 
       if (taskFolder !== null && branch != null) {
         yield* ensureProviderCanOpen;
