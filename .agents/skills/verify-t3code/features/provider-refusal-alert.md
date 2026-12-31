@@ -6,7 +6,7 @@ When a provider's own safety check refuses an agent's turn, one fixed thread get
 
 - `refusal-notice` puts one message in the receiving thread, with ids only.
 - `refusal-streak` sends nothing for a second refusal in a row, and sends again after a turn that ended another way.
-- `refusal-other` sends nothing for a failure without the refusal sentence, such as a usage limit, a plain provider error or an ACP `refusal` stop.
+- `refusal-other` sends nothing for a failure that matches no row of the signature table, such as a usage limit, a plain provider error or an ACP `refusal` stop.
 - `refusal-self` sends nothing when the receiving thread is refused, or when it answers a notice.
 - `refusal-archived` sends nothing to an archived receiving thread.
 - `refusal-child` names the parent thread when the refused thread is a delegated child.
@@ -87,5 +87,6 @@ Preconditions:
 - `thread send --wait` exits 1 for a failed run, which is the expected end of every `case:` turn.
 - Each refused run gets at most one attempt and one alert line in the dev log per server process, although a project with Git writes the run again when its checkpoint lands. A notice that could not be delivered is not tried again. After a restart, a write within 10 minutes of the run's end can try again, and the receiver still gets one message.
 - A refusal from before the setting was on sends nothing at start. It sends its notice only if the server writes that run again within 10 minutes of its end, such as when a delegated child of the refused thread finishes.
+- The stand-in runs on the `acpRegistry` driver, so it can drive only the `openai-cyber` row. The three `claude-` rows need the `claudeAgent` driver, and `providerRefusalSignatures.test.ts` and `ProviderRefusalAlert.test.ts` cover them. Never ask Claude for a real refusal.
 - The refusal sentence is in the stand-in agent, so a provider can refuse the verifier's own turn for reading it. Do not retry that turn. Hand the drive to another provider's model.
 - The delegated child needs a real parent, because the stand-in and `Replay (dev)` never call T3's MCP tools.

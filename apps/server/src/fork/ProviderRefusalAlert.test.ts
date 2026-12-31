@@ -41,14 +41,18 @@ const REFUSAL =
   "Secret detail. This content was flagged for possible cybersecurity risk. Try again.";
 const refused = (threadId: ThreadId) => Provider.turnFailed(threadId, { message: REFUSAL });
 
-const makeServer = (turns: Map<ThreadId, StubAdapter.StubTurn>, logs: Array<string>) =>
+const makeServer = (
+  driver: string,
+  turns: Map<ThreadId, StubAdapter.StubTurn>,
+  logs: Array<string>,
+) =>
   Effect.gen(function* () {
     const threads = yield* ThreadManagement.ThreadManagementService;
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     let ids = 0;
     const context: CommandContext = {
       orchestrator,
-      defaultModel: { instanceId: ProviderInstanceId.make("pi"), model: "gpt-test" },
+      defaultModel: { instanceId: ProviderInstanceId.make(driver), model: "gpt-test" },
       defaultProjectId: ProjectId.make("project:refusal-alert"),
       nextCommandId: (prefix) => CommandId.make(`${prefix}:${++ids}`),
       nextMessageId: (prefix) => MessageId.make(`${prefix}:${++ids}`),
@@ -195,14 +199,19 @@ const withServer = <A, E>(
   {
     recipient = RECIPIENT,
     startsLater = false,
-  }: { readonly recipient?: string | null; readonly startsLater?: boolean } = {},
+    driver = "pi",
+  }: {
+    readonly recipient?: string | null;
+    readonly startsLater?: boolean;
+    readonly driver?: string;
+  } = {},
 ) => {
   const turns = new Map<ThreadId, StubAdapter.StubTurn>();
   const logs: Array<string> = [];
   let subscriptions = 0;
   const adapter = StubAdapter.make({
-    key: "pi",
-    config: { driver: "pi" },
+    key: driver,
+    config: { driver },
     calls: {
       ...Calls.make(Quiescence.makeController().tracker),
       suspend: () => Effect.undefined,
@@ -231,7 +240,7 @@ const withServer = <A, E>(
   const env = recipient === null ? {} : { T3CODE_PROVIDER_REFUSAL_ALERT_THREAD: recipient };
   const layerConfig = ConfigProvider.layer(ConfigProvider.fromEnv({ env }));
   return Effect.gen(function* () {
-    const server = yield* makeServer(turns, logs);
+    const server = yield* makeServer(driver, turns, logs);
     if (!startsLater) yield* (yield* ProviderRefusalAlert).start();
     const layerRestarted = Layer.fresh(alertLayer).pipe(
       Layer.provide(Layer.succeed(ThreadManagement.ThreadManagementService, server.threads)),
@@ -451,6 +460,51 @@ it.effect("sends nothing for a usage limit, a plain provider error or a generic 
       }
       assert.deepEqual(yield* server.noticedRuns, []);
     }),
+  ),
+);
+
+it.effect(
+  "names the matched row, and none of the failure's text, when Claude's safeguards flag",
+  () =>
+    withServer(
+      (server) =>
+        Effect.gen(function* () {
+          const runId = yield* server.runTurn(
+            Provider.turnFailed(SOURCE, {
+              message: "API Error: Example 9.1's safeguards flagged this message. Secret detail.",
+              code: "api_error",
+            }),
+          );
+          assert.equal(
+            (yield* server.noticeOf(runId)).text,
+            [
+              "Automated notice from T3 Code. The user did not send this.",
+              "A provider's safety check refused a turn.",
+              `Thread: ${SOURCE}`,
+              `Run: 1 (${runId})`,
+              "Time: 1970-01-01T00:00:00.000Z",
+              "Provider: claudeAgent (claudeAgent), model gpt-test",
+              "Matched: claude-safeguard-flag",
+            ].join("\n"),
+          );
+        }),
+      { driver: "claudeAgent" },
+    ),
+);
+
+it.effect("sends nothing for an ordinary Claude failure", () =>
+  withServer(
+    (server) =>
+      Effect.gen(function* () {
+        yield* server.runTurn(
+          Provider.turnFailed(SOURCE, {
+            message: "API Error: Connection error.",
+            code: "api_error",
+          }),
+        );
+        assert.deepEqual(yield* server.noticedRuns, []);
+      }),
+    { driver: "claudeAgent" },
   ),
 );
 
